@@ -1,0 +1,8 @@
+# Build outputs & vendored dependency patches
+target/
+patches/
+
+# Lockfile & static assets
+Cargo.lock
+img/
+*.log

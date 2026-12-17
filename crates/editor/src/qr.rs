@@ -1,0 +1,232 @@
+//! Built-in QR code and barcode scanning + QR card generation via `rxing`.
+
+use anyhow::Result;
+use image::RgbaImage;
+use notify_rust::Notification;
+use rxing::{BarcodeFormat, DecodeHints, MultiFormatWriter, Writer};
+
+pub fn is_available() -> bool {
+    true
+}
+
+pub fn decode_image(image: &RgbaImage) -> Result<Option<String>> {
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+
+    let luma = rgba_to_luma(image);
+    let mut hints = DecodeHints {
+        TryHarder: Some(true),
+        AlsoInverted: Some(true),
+        ..Default::default()
+    };
+
+    let mut texts = Vec::new();
+    if let Ok(results) =
+        rxing::helpers::detect_multiple_in_luma_with_hints(luma.clone(), width, height, &mut hints)
+    {
+        for result in results {
+            let text = clean_decoded_text(result.getText());
+            if !text.is_empty() && !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+    }
+
+    // Fallback to filtered single-code reader for rotated or noisy captures.
+    if texts.is_empty()
+        && let Ok(result) = rxing::helpers::detect_in_luma_filtered_with_hints(
+            luma, width, height, None, &mut hints,
+        )
+    {
+        let text = clean_decoded_text(result.getText());
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+
+    if texts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(texts.join("\n")))
+    }
+}
+
+/// Generates a crisp square QR code image with a clean white quiet zone and no caption text.
+pub fn encode_qr_card(text: &str) -> Result<RgbaImage> {
+    let content = text.trim();
+    anyhow::ensure!(!content.is_empty(), "二维码内容不能为空");
+    let matrix = MultiFormatWriter
+        .encode(content, &BarcodeFormat::QR_CODE, 260, 260)
+        .map_err(|e| anyhow::anyhow!("生成二维码失败: {e}"))?;
+
+    const PAD: u32 = 24;
+    let qr_w = matrix.getWidth().max(260);
+    let qr_h = matrix.getHeight().max(260);
+    let side = qr_w.max(qr_h) + PAD * 2;
+
+    let mut img = RgbaImage::from_pixel(side, side, image::Rgba([255, 255, 255, 255]));
+    let ox = (side - matrix.getWidth()) / 2;
+    let oy = (side - matrix.getHeight()) / 2;
+    for y in 0..matrix.getHeight() {
+        for x in 0..matrix.getWidth() {
+            if matrix.get(x, y) {
+                img.put_pixel(ox + x, oy + y, image::Rgba([20, 23, 31, 255]));
+            }
+        }
+    }
+
+    Ok(img)
+}
+
+fn rgba_to_luma(image: &RgbaImage) -> Vec<u8> {
+    let mut luma = Vec::with_capacity((image.width() * image.height()) as usize);
+    for [r, g, b, a] in image.pixels().map(|p| p.0) {
+        // Composite transparency onto white so dark QR modules over alpha stay high-contrast.
+        let alpha = a as u32;
+        let inv = 255 - alpha;
+        let r = (r as u32 * alpha + 255 * inv) / 255;
+        let g = (g as u32 * alpha + 255 * inv) / 255;
+        let b = (b as u32 * alpha + 255 * inv) / 255;
+        luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+    }
+    luma
+}
+
+pub fn scan_and_notify(
+    image: &RgbaImage,
+    show_notification: bool,
+    timeout_ms: u32,
+) -> Result<Option<String>> {
+    let Some(decoded) = decode_image(image)? else {
+        if show_notification {
+            let _ = Notification::new()
+                .summary("未识别到二维码")
+                .body("选区内没有可解码的二维码或条形码")
+                .timeout(timeout_ms as i32)
+                .appname("Hyshot")
+                .show();
+        }
+        return Ok(None);
+    };
+
+    let _ = crate::clipboard::copy_text_to_clipboard(&decoded);
+
+    if show_notification {
+        let preview = truncate_preview(&decoded, 120);
+        if is_http_url(&decoded) {
+            crate::notify::spawn_url_notification(
+                "二维码链接已复制",
+                &preview,
+                &decoded,
+                timeout_ms,
+            );
+        } else {
+            let _ = Notification::new()
+                .summary("二维码内容已复制")
+                .body(&preview)
+                .timeout(timeout_ms as i32)
+                .appname("Hyshot")
+                .show();
+        }
+    }
+
+    Ok(Some(decoded))
+}
+
+fn clean_decoded_text(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn is_http_url(text: &str) -> bool {
+    let t = text.trim();
+    !t.contains('\n') && (t.starts_with("https://") || t.starts_with("http://"))
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_and_url_detection_handle_multiline_and_links() {
+        assert_eq!(
+            clean_decoded_text("  https://example.com/a  \n"),
+            "https://example.com/a"
+        );
+        assert!(is_http_url("https://example.com/path?q=1"));
+        assert!(is_http_url("http://localhost:8080"));
+        assert!(!is_http_url("https://a.com\nhttps://b.com"));
+        assert!(!is_http_url("WIFI:S:Home;T:WPA;P:pass;;"));
+    }
+
+    #[test]
+    fn built_in_decoder_reads_qr_inverted_qr_and_returns_none_for_blank() {
+        use rxing::{BarcodeFormat, MultiFormatWriter, Writer};
+
+        let writer = MultiFormatWriter;
+        let matrix = writer
+            .encode(
+                "https://example.com/hyshot-qr",
+                &BarcodeFormat::QR_CODE,
+                220,
+                220,
+            )
+            .unwrap();
+        let w = matrix.getWidth();
+        let h = matrix.getHeight();
+        let normal = RgbaImage::from_fn(w, h, |x, y| {
+            if matrix.get(x, y) {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        });
+        assert_eq!(
+            decode_image(&normal).unwrap().as_deref(),
+            Some("https://example.com/hyshot-qr")
+        );
+
+        let inverted = RgbaImage::from_fn(w, h, |x, y| {
+            if matrix.get(x, y) {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            }
+        });
+        assert_eq!(
+            decode_image(&inverted).unwrap().as_deref(),
+            Some("https://example.com/hyshot-qr")
+        );
+
+        let blank = RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]));
+        assert_eq!(decode_image(&blank).unwrap(), None);
+    }
+
+    #[test]
+    fn encode_qr_card_roundtrips_through_decode_image() {
+        let card = encode_qr_card("https://example.com/hyshot-card").unwrap();
+        assert_eq!(card.width(), card.height());
+        assert_eq!(
+            decode_image(&card).unwrap().as_deref(),
+            Some("https://example.com/hyshot-card")
+        );
+    }
+}

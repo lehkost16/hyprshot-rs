@@ -1,0 +1,605 @@
+//! Fullscreen interactive capture studio and clipboard pinning workflows.
+
+use anyhow::{Context, Result};
+use chrono::Local;
+use hyshot_core::{ImageDocument, ImageSource};
+use hyshot_editor::{
+    CaptureMode, CaptureMonitorOverlay, CaptureOutcome, CaptureOverlayOptions, CaptureRuntimePrefs,
+    GlobalRect,
+};
+use image::RgbaImage;
+use notify_rust::Notification;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::cli::default_filename_for;
+use crate::compositor::MonitorInfo;
+use crate::config::{self, Config};
+use crate::external::{self, ExternalOptions};
+use crate::geometry::Geometry;
+use crate::save;
+use crate::workflow;
+
+pub fn run_smart_capture(mode: CaptureMode, debug: bool, config: &Config) -> Result<()> {
+    let (raw_app, raw_title) = crate::compositor::active_window_info();
+    // Ignore Hyshot's own Hub window when triggered from Studio so %a/%t stay clean.
+    let (active_app, active_title) = if raw_app.eq_ignore_ascii_case("hyshot")
+        || raw_app.eq_ignore_ascii_case("hyshot-studio")
+    {
+        (String::new(), String::new())
+    } else {
+        (raw_app, raw_title)
+    };
+    let (monitors, initial_monitor) = capture_session_monitors()?;
+    let external_tools: Vec<String> = config.external.keys().cloned().collect();
+    let qr_available = hyshot_editor::qr::is_available();
+    let ocr_available = hyshot_editor::ocr::is_available_for(&config.ocr);
+    let state_path = crate::editor_state::path()?;
+    let initial_tool_state = crate::editor_state::load(&state_path).unwrap_or_default();
+    let initial_prefs = to_capture_prefs(config);
+
+    let (outcome, updated_tool_state, updated_prefs) =
+        hyshot_editor::run_capture_overlay(CaptureOverlayOptions {
+            mode,
+            monitors,
+            initial_monitor,
+            external_tools,
+            qr_available,
+            ocr_available,
+            editor_preferences: config.editor.clone(),
+            tool_state: initial_tool_state.clone(),
+            prefs: initial_prefs.clone(),
+        })?;
+    let _ =
+        crate::editor_state::save_changes(&state_path, &initial_tool_state, &updated_tool_state);
+
+    let Some(outcome) = outcome else {
+        return Ok(());
+    };
+
+    let effective_config = apply_and_persist_capture_prefs(config, &initial_prefs, &updated_prefs);
+    let config = &effective_config;
+
+    let silent = !config.capture.notification;
+    let notif_timeout = config.capture.notification_timeout;
+
+    match outcome {
+        CaptureOutcome::ScanQr { image } => {
+            let _ = hyshot_editor::qr::scan_and_notify(&image, !silent, notif_timeout)?;
+            Ok(())
+        }
+        CaptureOutcome::Ocr { image } => {
+            let primary = config.ocr.primary_preset();
+            if !hyshot_editor::ocr::is_preset_installed(primary)
+                && config.ocr.auto_download
+                && !silent
+            {
+                let _ = Notification::new()
+                    .summary("正在下载 OCR 模型")
+                    .body(&format!("首次使用 {}，正在自动下载…", primary.label()))
+                    .timeout(notif_timeout as i32)
+                    .appname("Hyshot")
+                    .show();
+            }
+            match hyshot_editor::ocr::recognize_image_with_prefs(&image, &config.ocr) {
+                Ok(lines) if lines.is_empty() => {
+                    if !silent {
+                        let _ = Notification::new()
+                            .summary("未识别到文字")
+                            .body("所选区域内没有检测到可识别的文本")
+                            .timeout(notif_timeout as i32)
+                            .appname("Hyshot")
+                            .show();
+                    }
+                    Ok(())
+                }
+                Ok(lines) => {
+                    let joined = lines.join("\n");
+                    let _ = hyshot_editor::clipboard::copy_text_to_clipboard(&joined);
+                    run_ocr_result_action(lines, debug, config)
+                }
+                Err(err) => {
+                    if !silent {
+                        let _ = Notification::new()
+                            .summary("OCR 识别失败")
+                            .body(&err.to_string())
+                            .timeout(notif_timeout as i32)
+                            .appname("Hyshot")
+                            .show();
+                    }
+                    Err(err)
+                }
+            }
+        }
+        CaptureOutcome::PickColor(color_str) => {
+            hyshot_editor::color_history::record_color_str(&color_str);
+            let copy_res = hyshot_editor::clipboard::copy_text_to_clipboard(&color_str);
+            if !silent {
+                let (summary, body) = match &copy_res {
+                    Ok(()) => ("色值已复制", color_str.clone()),
+                    Err(err) => ("复制色值失败", format!("{color_str} ({err})")),
+                };
+                let _ = Notification::new()
+                    .summary(summary)
+                    .body(&body)
+                    .timeout(notif_timeout as i32)
+                    .appname("Hyshot")
+                    .show();
+            }
+            copy_res
+        }
+        CaptureOutcome::PinClipboard => spawn_detached_self(&["pin"], None, debug),
+        CaptureOutcome::OpenGallery => spawn_detached_self(&["gallery"], None, debug),
+        CaptureOutcome::OpenSettings => spawn_detached_self(&["settings"], None, debug),
+        CaptureOutcome::Copy { image, .. } => {
+            let png = encode_fast_png(&image)?;
+            save::save_image(&png, None, silent, notif_timeout)
+        }
+        CaptureOutcome::Save { image, .. } => {
+            let encoded = encode_rgba_for_config(&image, &config.capture)?;
+            let clipboard_png = if config.capture.file_type.eq_ignore_ascii_case("png") {
+                None
+            } else {
+                encode_fast_png(&image).ok()
+            };
+            let save_dir = config::get_screenshots_dir(config, debug)?;
+            let save_dir = config::ensure_directory(&save_dir.to_string_lossy())?;
+            let filename = default_filename_for(
+                Local::now(),
+                &config.capture,
+                &active_app,
+                &active_title,
+                Some(&save_dir),
+            );
+            let save_fullpath = save_dir.join(filename);
+            save::save_image_with_clipboard(
+                &encoded,
+                clipboard_png.as_deref(),
+                Some(&save_fullpath),
+                silent,
+                notif_timeout,
+            )
+        }
+        CaptureOutcome::Pin { image, rect } => {
+            let path = write_handoff_png(&image)?;
+            spawn_pin_at_rect(&path, &image, rect, debug)
+        }
+        CaptureOutcome::Record(rect) => {
+            let geom_arg = format!("{},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
+            spawn_detached_self(&["record", "--geometry", &geom_arg], None, debug)
+        }
+        CaptureOutcome::Longshot(rect) => {
+            let geom_arg = format!("{},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
+            spawn_detached_self(&["longshot", "--geometry", &geom_arg], None, debug)
+        }
+        CaptureOutcome::External { name, image, rect } => {
+            let tool = config
+                .external
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("Unknown external tool '{name}'"))?;
+            let png = encode_fast_png(&image)?;
+            let geo = global_to_geometry(rect)?;
+            external::run(
+                &tool.command,
+                &png,
+                geo,
+                ExternalOptions {
+                    debug,
+                    silent,
+                    notification_timeout: notif_timeout,
+                },
+            )
+        }
+    }
+}
+
+/// Opens the fullscreen Capture Studio as a region picker for Recording or Longshot,
+/// returning the selected geometry along with any inline preference updates.
+pub fn pick_region_via_studio(
+    mode: CaptureMode,
+    config: &Config,
+) -> Result<Option<(Geometry, Config)>> {
+    let (monitors, initial_monitor) = capture_session_monitors()?;
+    let external_tools: Vec<String> = config.external.keys().cloned().collect();
+    let initial_prefs = to_capture_prefs(config);
+
+    let (outcome, _, updated_prefs) = hyshot_editor::run_capture_overlay(CaptureOverlayOptions {
+        mode,
+        monitors,
+        initial_monitor,
+        external_tools,
+        qr_available: false,
+        ocr_available: false,
+        editor_preferences: config.editor.clone(),
+        tool_state: hyshot_editor::EditorToolState::default(),
+        prefs: initial_prefs.clone(),
+    })?;
+
+    match outcome {
+        Some(CaptureOutcome::Record(rect)) | Some(CaptureOutcome::Longshot(rect)) => {
+            let effective = apply_and_persist_capture_prefs(config, &initial_prefs, &updated_prefs);
+            Ok(Some((global_to_geometry(rect)?, effective)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn to_capture_prefs(config: &Config) -> CaptureRuntimePrefs {
+    CaptureRuntimePrefs {
+        file_type: config.capture.file_type.clone(),
+        record_format: config.record.format.clone(),
+        record_quality: config.record.quality.clone(),
+        record_fps: config.record.fps,
+        record_hide_cursor: config.record.hide_cursor,
+        record_audio: config.record.audio,
+        record_show_keys: config.record.show_keys,
+        record_keys_position: config.record.keys_position.clone(),
+        record_after_save: config.record.after_save.clone(),
+        longshot_fps: config.longshot.fps,
+        longshot_after_save: config.longshot.after_save.clone(),
+    }
+}
+
+fn apply_and_persist_capture_prefs(
+    base: &Config,
+    initial: &CaptureRuntimePrefs,
+    updated: &CaptureRuntimePrefs,
+) -> Config {
+    let mut cfg = base.clone();
+    if updated == initial {
+        return cfg;
+    }
+    cfg.capture.file_type = hyshot_editor::normalize_file_type_key(&updated.file_type).to_string();
+    cfg.record.format = updated.record_format.clone();
+    cfg.record.quality = updated.record_quality.clone();
+    cfg.record.fps = updated.record_fps;
+    cfg.record.hide_cursor = updated.record_hide_cursor;
+    cfg.record.audio = updated.record_audio;
+    cfg.record.show_keys = updated.record_show_keys;
+    cfg.record.keys_position = updated.record_keys_position.clone();
+    cfg.record.after_save = updated.record_after_save.clone();
+    cfg.record.sanitize();
+    cfg.longshot.fps = hyshot_editor::effective_longshot_fps(updated.longshot_fps);
+    cfg.longshot.after_save = config::normalize_longshot_after_save(&updated.longshot_after_save);
+    if let Err(err) = cfg.save() {
+        eprintln!("Warning: failed to persist inline capture preferences: {err:#}");
+    }
+    cfg
+}
+
+pub fn run_pin(
+    image_path: Option<PathBuf>,
+    text: Option<String>,
+    target_monitor: Option<&str>,
+    debug: bool,
+    config: &Config,
+) -> Result<()> {
+    if let Some(path) = image_path {
+        return workflow::pin_file(path, target_monitor, debug, config);
+    }
+
+    if let Some(text) = text {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let rgba = hyshot_editor::renderer::render_text_card(trimmed);
+            let doc = ImageDocument::new(rgba, ImageSource::File(PathBuf::from("pin-text.png")))?;
+            return workflow::pin_document(doc, debug, config);
+        }
+    }
+
+    if let Some(bytes) = read_clipboard_image() {
+        let dyn_img = image::load_from_memory(&bytes).context("剪贴板图片格式无法解析")?;
+        let rgba = dyn_img.to_rgba8();
+        let gif_bytes = hyshot_editor::renderer::is_gif_magic(&bytes).then_some(bytes);
+        let doc = ImageDocument::new(rgba, ImageSource::File(PathBuf::from("clipboard.png")))?;
+        return workflow::pin_document_with_gif(doc, gif_bytes, debug, config);
+    }
+
+    if let Some(text) = hyshot_editor::clipboard::read_text_from_clipboard() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let rgba = hyshot_editor::renderer::render_text_card(trimmed);
+            let doc =
+                ImageDocument::new(rgba, ImageSource::File(PathBuf::from("clipboard-text.png")))?;
+            return workflow::pin_document(doc, debug, config);
+        }
+    }
+
+    if config.capture.notification {
+        let _ = Notification::new()
+            .summary("剪贴板为空")
+            .body("请先复制图片或文字后再使用贴图功能")
+            .timeout(config.capture.notification_timeout as i32)
+            .appname("Hyshot")
+            .show();
+    }
+    Ok(())
+}
+
+pub fn run_ocr_result_from_file(
+    file: &std::path::Path,
+    delete_after: bool,
+    debug: bool,
+    config: &Config,
+) -> Result<()> {
+    let lines = if file.extension().and_then(|s| s.to_str()) == Some("txt") {
+        let text = fs::read_to_string(file)
+            .with_context(|| format!("无法读取识别结果文件: {}", file.display()))?;
+        if delete_after {
+            let _ = fs::remove_file(file);
+        }
+        text.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        let rgba = image::open(file)
+            .with_context(|| format!("无法读取待识别图片: {}", file.display()))?
+            .to_rgba8();
+        if delete_after {
+            let _ = fs::remove_file(file);
+        }
+        hyshot_editor::ocr::recognize_image_with_prefs(&rgba, &config.ocr)?
+    };
+    if lines.is_empty() {
+        if config.capture.notification {
+            let _ = Notification::new()
+                .summary("未识别到文字")
+                .body("当前图像中没有检测到可识别的文本")
+                .timeout(config.capture.notification_timeout as i32)
+                .appname("Hyshot")
+                .show();
+        }
+        return Ok(());
+    }
+
+    let joined = lines.join("\n");
+    let _ = hyshot_editor::clipboard::copy_text_to_clipboard(&joined);
+    run_ocr_result_action(lines, debug, config)
+}
+
+fn run_ocr_result_action(lines: Vec<String>, debug: bool, config: &Config) -> Result<()> {
+    match hyshot_editor::run_ocr_result_window(lines)? {
+        Some(hyshot_editor::OcrWindowAction::PinQr(text)) => run_qr_pin(Some(text), debug, config),
+        None => Ok(()),
+    }
+}
+
+pub fn run_qr_pin(text: Option<String>, debug: bool, config: &Config) -> Result<()> {
+    let content = match text {
+        Some(t) => t,
+        None => match hyshot_editor::clipboard::read_text_from_clipboard() {
+            Some(t) => t,
+            None => {
+                if config.capture.notification {
+                    let _ = Notification::new()
+                        .summary("剪贴板中没有文本")
+                        .body("请先复制文本或传入参数再生成二维码")
+                        .timeout(config.capture.notification_timeout as i32)
+                        .appname("Hyshot")
+                        .show();
+                }
+                return Ok(());
+            }
+        },
+    };
+
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("无法为空文本生成二维码");
+    }
+
+    let rgba = hyshot_editor::qr::encode_qr_card(trimmed)?;
+    let doc = ImageDocument::new(rgba, ImageSource::File(PathBuf::from("qr-code.png")))?;
+    workflow::pin_document(doc, debug, config)
+}
+
+fn read_clipboard_image() -> Option<Vec<u8>> {
+    hyshot_editor::clipboard::read_image_from_clipboard()
+}
+
+fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
+    let monitors = crate::compositor::query_all_monitors()?;
+    let initial_monitor = crate::compositor::focused_monitor_in(&monitors)
+        .map(|m| m.name)
+        .unwrap_or_else(|| monitors.first().map(|m| m.name.clone()).unwrap_or_default());
+
+    let (captured_res, mut candidates_map) = std::thread::scope(|s| {
+        let win_handle = s.spawn(|| crate::compositor::window_candidates(&monitors));
+        let cap_res = crate::screen_capture::capture_monitors(&monitors);
+        let candidates = win_handle.join().unwrap_or_default();
+        (cap_res, candidates)
+    });
+    let mut captured_map = captured_res?;
+    let mut overlays = Vec::with_capacity(monitors.len());
+
+    for monitor in &monitors {
+        let Some(background) = captured_map.remove(&monitor.name) else {
+            continue;
+        };
+        overlays.push(CaptureMonitorOverlay {
+            name: monitor.name.clone(),
+            background: Arc::new(background),
+            monitor_x: monitor.x,
+            monitor_y: monitor.y,
+            logical_width: monitor.width as f32,
+            logical_height: monitor.height as f32,
+            window_candidates: candidates_map.remove(&monitor.name).unwrap_or_default(),
+        });
+    }
+
+    if overlays.is_empty() {
+        anyhow::bail!("Failed to capture any enabled Wayland output");
+    }
+    Ok((overlays, initial_monitor))
+}
+
+fn global_to_geometry(rect: GlobalRect) -> Result<Geometry> {
+    Geometry::new(rect.x, rect.y, rect.w.max(1), rect.h.max(1))
+}
+
+fn encode_fast_png(image: &RgbaImage) -> Result<Vec<u8>> {
+    crate::utils::encode_captured_rgba(image.as_raw(), image.width(), image.height(), "png", 100, 1)
+}
+
+fn encode_rgba_for_config(
+    image: &RgbaImage,
+    capture: &crate::config::CaptureConfig,
+) -> Result<Vec<u8>> {
+    crate::utils::encode_captured_rgba(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        &capture.file_type,
+        capture.jpeg_quality,
+        capture.png_level,
+    )
+}
+
+fn write_handoff_png(image: &RgbaImage) -> Result<PathBuf> {
+    let dir = crate::utils::runtime_state_path("handoff");
+    fs::create_dir_all(&dir)?;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let m = e.metadata().ok()?.modified().ok()?;
+                Some((m, p))
+            })
+            .collect();
+        files.sort_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, old) in files.into_iter().skip(8) {
+            let _ = fs::remove_file(old);
+        }
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("capture-{}-{stamp}.png", std::process::id()));
+    let bytes = encode_fast_png(image)?;
+    fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn spawn_pin_at_rect(
+    path: &std::path::Path,
+    image: &RgbaImage,
+    rect: GlobalRect,
+    debug: bool,
+) -> Result<()> {
+    let geo = global_to_geometry(rect)?;
+    let target_monitor = crate::compositor::query_all_monitors()
+        .ok()
+        .and_then(|monitors| {
+            crate::compositor::find_best_monitor_for_geometry(&monitors, &geo).cloned()
+        });
+
+    if let Some(monitor) = target_monitor.as_ref() {
+        let (local_x, local_y) =
+            compute_pin_monitor_position(monitor, rect, image.width(), image.height());
+        let exe = std::env::current_exe().context("Cannot locate hyshot executable")?;
+        if crate::compositor::spawn_pin_at_rect(&exe, path, monitor, local_x, local_y, debug) {
+            return Ok(());
+        }
+    }
+
+    if let Some(monitor) = target_monitor.as_ref() {
+        spawn_detached_self(&["pin", "--monitor", &monitor.name], Some(path), debug)
+    } else {
+        spawn_detached_self(&["pin"], Some(path), debug)
+    }
+}
+
+fn compute_pin_monitor_position(
+    monitor: &MonitorInfo,
+    rect: GlobalRect,
+    image_w: u32,
+    image_h: u32,
+) -> (i32, i32) {
+    let scale = monitor.scale.max(0.25);
+    let pin_w = (image_w as f64 / scale).round().max(1.0) as i32;
+    let pin_h = (image_h as f64 / scale).round().max(1.0) as i32;
+    // If beautify padding enlarged the image beyond `rect`, keep the screenshot aligned with `rect`.
+    let pad_x = (pin_w - rect.w).max(0) / 2;
+    let pad_y = (pin_h - rect.h).max(0) / 2;
+    let max_x = (monitor.width - pin_w).max(0);
+    let max_y = (monitor.height - pin_h).max(0);
+    let local_x = (rect.x - monitor.x - pad_x).clamp(0, max_x);
+    let local_y = (rect.y - monitor.y - pad_y).clamp(0, max_y);
+    (local_x, local_y)
+}
+
+fn spawn_detached_self(
+    sub_args: &[&str],
+    file_arg: Option<&std::path::Path>,
+    debug: bool,
+) -> Result<()> {
+    let exe = std::env::current_exe().context("Cannot locate hyshot executable")?;
+    let mut cmd = Command::new(exe);
+    if debug {
+        cmd.arg("--debug");
+    }
+    cmd.args(sub_args);
+    if let Some(path) = file_arg {
+        cmd.arg(path);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(if debug {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .context("Failed to launch follow-up hyshot action")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_monitor_position_maps_negative_origin_and_beautify_padding() {
+        let dp2 = MonitorInfo {
+            name: "DP-2".into(),
+            scale: 1.5,
+            x: -256,
+            y: -1440,
+            width: 2560,
+            height: 1440,
+        };
+        let rect = GlobalRect {
+            x: -56,
+            y: -1240,
+            w: 400,
+            h: 200,
+        };
+        // Normal 1:1 pin at 1.5x -> image is 600x300, lands at exact monitor-local (200, 200).
+        assert_eq!(
+            compute_pin_monitor_position(&dp2, rect, 600, 300),
+            (200, 200)
+        );
+        // Beautify adds 60 logical px on each side (image 780x480 -> logical 520x320): shifts by -60,-60.
+        assert_eq!(
+            compute_pin_monitor_position(&dp2, rect, 780, 480),
+            (140, 140)
+        );
+        // Edge selection clamps safely inside the monitor instead of going negative.
+        let top_left = GlobalRect {
+            x: -246,
+            y: -1430,
+            w: 400,
+            h: 200,
+        };
+        assert_eq!(
+            compute_pin_monitor_position(&dp2, top_left, 780, 480),
+            (0, 0)
+        );
+    }
+}

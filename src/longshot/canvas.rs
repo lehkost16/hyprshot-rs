@@ -65,9 +65,15 @@ impl Canvas {
         );
         let grew = new_bytes > self.pixels.len();
         if new_bytes > self.pixels.len() {
-            self.pixels
-                .try_reserve_exact(new_bytes - self.pixels.len())
-                .context("Unable to grow long screenshot")?;
+            if new_bytes > self.pixels.capacity() {
+                // Grow geometrically (capped at max_bytes) to avoid O(N^2) realloc/memcpy during live scrolling.
+                let target_cap = new_bytes
+                    .max(self.pixels.capacity().saturating_mul(2))
+                    .min(self.max_bytes);
+                self.pixels
+                    .try_reserve_exact(target_cap - self.pixels.len())
+                    .context("Unable to grow long screenshot")?;
+            }
             let old_len = self.pixels.len();
             self.pixels.resize(new_bytes, 0);
             if origin < self.origin && old_len > 0 {
@@ -101,6 +107,17 @@ mod tests {
             &[1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3]
         );
     }
+    #[test]
+    fn geometric_growth_stays_within_max_bytes() {
+        let mut canvas = Canvas::new(10, 3000).unwrap();
+        let row = vec![7u8; 30];
+        for y in 0..100i64 {
+            canvas.place(&row, y).unwrap();
+            assert!(canvas.pixels.capacity() <= 3000);
+        }
+        assert_eq!(canvas.height(), 100);
+    }
+
     #[test]
     fn exceeding_limit_is_an_error_not_silent_truncation() {
         let mut canvas = Canvas::new(1, 6).unwrap();

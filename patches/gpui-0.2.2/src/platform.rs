@@ -280,6 +280,11 @@ pub trait PlatformDisplay: Send + Sync + Debug {
     /// Get the ID for this display
     fn id(&self) -> DisplayId;
 
+    /// Optional platform output name (e.g. "eDP-1", "DP-2" on Wayland).
+    fn name(&self) -> Option<String> {
+        None
+    }
+
     /// Returns a stable identifier for this display that can be persisted and used
     /// across system restarts.
     fn uuid(&self) -> Result<Uuid>;
@@ -535,6 +540,15 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
+    fn set_input_region(&self, _rects: Option<&[Bounds<Pixels>]>) {}
+    fn start_file_drag(
+        &self,
+        _uri_list: &str,
+        _gnome_uri_list: &str,
+        _icon: Option<FileDragIcon>,
+    ) -> bool {
+        false
+    }
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
@@ -1133,6 +1147,9 @@ pub struct WindowOptions {
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
+
+    /// Optional Wayland `zwlr_layer_shell_v1` configuration. Falls back to `xdg_toplevel` if unavailable.
+    pub layer_shell: Option<LayerShellOptions>,
 }
 
 /// The variables that can be configured when creating a new window
@@ -1182,6 +1199,8 @@ pub(crate) struct WindowParams {
     pub window_min_size: Option<Size<Pixels>>,
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    pub layer_shell: Option<LayerShellOptions>,
 }
 
 /// Represents the status of how a window should be opened.
@@ -1240,8 +1259,100 @@ impl Default for WindowOptions {
             window_min_size: None,
             window_decorations: None,
             tabbing_identifier: None,
+            layer_shell: None,
         }
     }
+}
+
+/// Stacking layer for a Wayland `zwlr_layer_shell_v1` surface.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LayerShellLayer {
+    /// Background layer below normal windows.
+    Background,
+    /// Bottom layer below normal windows.
+    Bottom,
+    /// Top layer above normal windows.
+    Top,
+    /// Overlay layer above fullscreen windows and panels.
+    #[default]
+    Overlay,
+}
+
+/// Keyboard interactivity policy for a Wayland `zwlr_layer_shell_v1` surface.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum LayerShellKeyboardInteractivity {
+    /// Surface never receives keyboard focus.
+    None,
+    /// Surface exclusively grabs keyboard focus while mapped.
+    #[default]
+    Exclusive,
+    /// Surface receives keyboard focus on demand.
+    OnDemand,
+}
+
+/// Output edges to anchor a Wayland `zwlr_layer_shell_v1` surface to.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerShellAnchor {
+    /// Anchor to the top edge.
+    pub top: bool,
+    /// Anchor to the bottom edge.
+    pub bottom: bool,
+    /// Anchor to the left edge.
+    pub left: bool,
+    /// Anchor to the right edge.
+    pub right: bool,
+}
+
+impl LayerShellAnchor {
+    /// Anchor to all four edges to fill the output.
+    pub const fn all() -> Self {
+        Self {
+            top: true,
+            bottom: true,
+            left: true,
+            right: true,
+        }
+    }
+
+    /// Anchor to the top-left corner for explicit `(left, top)` margin placement.
+    pub const fn top_left() -> Self {
+        Self {
+            top: true,
+            bottom: false,
+            left: true,
+            right: false,
+        }
+    }
+}
+
+/// Premultiplied BGRA drag icon buffer for native Wayland file drags.
+#[derive(Clone, Debug)]
+pub struct FileDragIcon {
+    /// Physical pixel width of the drag icon.
+    pub width: u32,
+    /// Physical pixel height of the drag icon.
+    pub height: u32,
+    /// Integer Wayland buffer scale for the drag icon surface.
+    pub scale: u32,
+    /// Premultiplied BGRA8 pixel buffer (`width * height * 4` bytes).
+    pub premultiplied_bgra: Vec<u8>,
+}
+
+/// Configuration for a Wayland `zwlr_layer_shell_v1` surface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerShellOptions {
+    /// Surface namespace passed to the compositor.
+    pub namespace: String,
+    /// Stacking layer.
+    pub layer: LayerShellLayer,
+    /// Edge anchors.
+    pub anchor: LayerShellAnchor,
+    /// Margins `(top, right, bottom, left)` in logical pixels.
+    pub margin: (i32, i32, i32, i32),
+    /// Exclusive zone (`-1` ignores panels' exclusive zones).
+    pub exclusive_zone: i32,
+    /// Keyboard interactivity policy.
+    pub keyboard_interactivity: LayerShellKeyboardInteractivity,
 }
 
 /// The options that can be configured for a window's titlebar

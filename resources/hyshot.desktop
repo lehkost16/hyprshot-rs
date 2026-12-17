@@ -1,14 +1,70 @@
 [Desktop Entry]
 Name=Hyshot
-GenericName=Image Editor
-GenericName[zh_CN]=图片标注
-Comment=Open and annotate images
-Comment[zh_CN]=打开图片并标注
-Exec=/home/nana/.cargo/bin/hyshot edit %F
-TryExec=/home/nana/.cargo/bin/hyshot
+GenericName=Screenshot & Screen Recorder
+GenericName[zh_CN]=截图与录屏工作室
+Comment=Standalone Wayland screenshot, annotation, pin, longshot, and screen recording app
+Comment[zh_CN]=独立的 Wayland 截图、标注、贴图、长截图与录屏应用
+Exec=hyshot %F
+TryExec=hyshot
 Icon=hyshot
 Terminal=false
 Type=Application
-Categories=Graphics;
-MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;
-StartupWMClass=site.nullable.annotator
+Categories=Graphics;Utility;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/x-icon;
+StartupWMClass=hyshot
+Actions=Studio;Gallery;Tray;Pin;Color;Ocr;Scan;Qr;Record;Longshot;Settings;
+
+[Desktop Action Studio]
+Name=Open Studio
+Name[zh_CN]=打开工作台
+Exec=hyshot studio
+
+[Desktop Action Gallery]
+Name=Media Gallery
+Name[zh_CN]=媒体画廊
+Exec=hyshot gallery
+
+[Desktop Action Tray]
+Name=Start System Tray
+Name[zh_CN]=启动系统托盘
+Exec=hyshot tray
+
+[Desktop Action Pin]
+Name=Pin Clipboard Image
+Name[zh_CN]=贴图剪贴板
+Exec=hyshot pin
+
+[Desktop Action Color]
+Name=Screen Color Picker
+Name[zh_CN]=屏幕取色
+Exec=hyshot color
+
+[Desktop Action Ocr]
+Name=Screen OCR
+Name[zh_CN]=文字识别 (OCR)
+Exec=hyshot ocr
+
+[Desktop Action Scan]
+Name=Scan QR Code
+Name[zh_CN]=扫码识别
+Exec=hyshot scan
+
+[Desktop Action Qr]
+Name=Generate QR Code
+Name[zh_CN]=剪贴板转二维码
+Exec=hyshot qr
+
+[Desktop Action Record]
+Name=Record Region
+Name[zh_CN]=区域录屏
+Exec=hyshot record
+
+[Desktop Action Longshot]
+Name=Scrolling Screenshot
+Name[zh_CN]=滚动长截图
+Exec=hyshot longshot
+
+[Desktop Action Settings]
+Name=Settings
+Name[zh_CN]=应用设置
+Exec=hyshot settings

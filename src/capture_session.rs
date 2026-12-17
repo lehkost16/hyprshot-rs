@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(target_os = "macos")]
+#[path = "macos/process.rs"]
 mod process;
 use process::ProcessIdentity;
 
@@ -38,23 +42,51 @@ pub struct StartedCapture {
 impl StartedCapture {
     pub fn start(
         mut recorder: Command,
+        output: &Path,
         geometry: &Geometry,
         monitor: &MonitorInfo,
         kind: CaptureKind,
         debug: bool,
     ) -> Result<Self> {
+        let log_path = crate::utils::runtime_state_path(&format!("{}-recorder.log", kind.as_arg()));
         let mut capture = Self {
             recorder: recorder
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::from(std::fs::File::create(&log_path)?))
                 .spawn()
-                .context("Failed to start wl-screenrec")?,
+                .context("Failed to start screen recorder")?,
             overlay: None,
             committed: false,
         };
+        // Encoder setup errors (e.g. no VA-API entrypoint) exit within ~100ms; catch them
+        // before the overlay and pill appear instead of failing later as an empty file.
+        // WebM muxers may buffer >3s before the first write, so a short grace window is the signal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        loop {
+            if capture.recorder.try_wait()?.is_some() {
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let reason = log
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("no diagnostic output")
+                    .trim()
+                    .to_string();
+                if std::fs::metadata(output).is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(output);
+                }
+                anyhow::bail!("Screen recorder exited during startup: {reason}");
+            }
+            if std::fs::metadata(output).is_ok_and(|m| m.len() > 0)
+                || std::time::Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
         let stderr = if debug {
             Stdio::from(std::fs::File::create(crate::utils::runtime_state_path(
-                "overlay.log",
+                &format!("{}-overlay.log", kind.as_arg()),
             ))?)
         } else {
             Stdio::null()
@@ -96,6 +128,8 @@ impl StartedCapture {
             overlay: ProcessIdentity::capture(
                 self.overlay.as_ref().context("Overlay not started")?.id(),
             )?,
+            pill: None,
+            input_overlay: None,
         })
     }
 
@@ -114,6 +148,186 @@ impl StartedCapture {
         self.committed = true;
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PillPlacement {
+    pub monitor: String,
+    pub local_x: i32,
+    pub local_y: i32,
+    pub global_x: i32,
+    pub global_y: i32,
+}
+
+/// Computes a target output and monitor-local `(local_x, local_y)` placement for the Control Pill
+/// that stays strictly outside `selection` (plus the 16px overlay border).
+/// Preference order: below -> above -> right -> left -> another monitor -> corner.
+pub(crate) fn compute_safe_pill_placement(
+    selection: &Geometry,
+    monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
+) -> PillPlacement {
+    // Match the unified floating Control Pill surface (`PILL_WIDTH` × `PILL_HEIGHT` + 4px vertical buffer).
+    const PILL_W: i32 = 236;
+    const PILL_H: i32 = 44;
+    // Overlay draws PADDING(10) + BORDER_THICK(6) = 16px outside selection.
+    const CLEARANCE: i32 = 24;
+    const EDGE_MARGIN: i32 = 14;
+    const TOP_SAFE: i32 = 48;
+
+    let sx = selection.x - monitor.x;
+    let sy = selection.y - monitor.y;
+    let sw = selection.width;
+    let sh = selection.height;
+    let mw = monitor.width;
+    let mh = monitor.height;
+
+    let clamp_x = |x: i32| x.clamp(EDGE_MARGIN, (mw - PILL_W - EDGE_MARGIN).max(EDGE_MARGIN));
+    let clamp_y = |y: i32| y.clamp(TOP_SAFE, (mh - PILL_H - EDGE_MARGIN).max(TOP_SAFE));
+    let on_monitor = |m: &MonitorInfo, lx: i32, ly: i32| PillPlacement {
+        monitor: m.name.clone(),
+        local_x: lx,
+        local_y: ly,
+        global_x: m.x + lx,
+        global_y: m.y + ly,
+    };
+
+    // 1. Centered below selection
+    let below_y = sy + sh + CLEARANCE;
+    if below_y + PILL_H <= mh - EDGE_MARGIN {
+        let lx = clamp_x(sx + (sw - PILL_W) / 2);
+        return on_monitor(monitor, lx, below_y);
+    }
+
+    // 2. Centered above selection
+    let above_y = sy - CLEARANCE - PILL_H;
+    if above_y >= TOP_SAFE {
+        let lx = clamp_x(sx + (sw - PILL_W) / 2);
+        return on_monitor(monitor, lx, above_y);
+    }
+
+    // 3. To the right of selection
+    let right_x = sx + sw + CLEARANCE;
+    if right_x + PILL_W <= mw - EDGE_MARGIN {
+        let ly = clamp_y(sy);
+        return on_monitor(monitor, right_x, ly);
+    }
+
+    // 4. To the left of selection
+    let left_x = sx - CLEARANCE - PILL_W;
+    if left_x >= EDGE_MARGIN {
+        let ly = clamp_y(sy);
+        return on_monitor(monitor, left_x, ly);
+    }
+
+    // 5. Escape onto another enabled monitor if selection fills this entire monitor
+    if let Some(other) = all_monitors.iter().find(|m| m.name != monitor.name) {
+        let lx = ((other.width - PILL_W) / 2).max(EDGE_MARGIN);
+        return on_monitor(other, lx, TOP_SAFE);
+    }
+
+    // 6. Single-monitor full-screen fallback
+    on_monitor(
+        monitor,
+        (mw - PILL_W - EDGE_MARGIN).max(EDGE_MARGIN),
+        TOP_SAFE,
+    )
+}
+
+/// Spawns the floating GPUI recording/longshot control pill positioned strictly
+/// outside the capture selection via `zwlr_layer_shell_v1` (with `xdg_toplevel` fallback).
+pub(crate) fn spawn_control_pill(
+    kind: CaptureKind,
+    state_file: &Path,
+    status_file: Option<&Path>,
+    geometry: &Geometry,
+    monitor: &MonitorInfo,
+    debug: bool,
+) -> Option<ProcessIdentity> {
+    let Ok(exe) = std::env::current_exe() else {
+        return None;
+    };
+    let all_monitors = crate::compositor::query_all_monitors().unwrap_or_default();
+    let placement = compute_safe_pill_placement(geometry, monitor, &all_monitors);
+    let stderr = if debug {
+        std::fs::File::create(crate::utils::runtime_state_path(&format!(
+            "{}-pill.log",
+            kind.as_arg()
+        )))
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null())
+    } else {
+        Stdio::null()
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("control-pill")
+        .arg("--kind")
+        .arg(kind.as_arg())
+        .arg("--state-file")
+        .arg(state_file);
+    if let Some(status) = status_file {
+        cmd.arg("--status-file").arg(status);
+    }
+    let child = cmd
+        .arg("--monitor")
+        .arg(&placement.monitor)
+        .arg("--x")
+        .arg(placement.local_x.to_string())
+        .arg("--y")
+        .arg(placement.local_y.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .ok()?;
+    ProcessIdentity::capture(child.id()).ok()
+}
+
+/// Spawns the native Wayland click-through keystroke & mouse overlay strictly inside
+/// the recording selection rectangle so screen recorders capture it directly.
+pub(crate) fn spawn_input_overlay(
+    geometry: &Geometry,
+    monitor: &MonitorInfo,
+    position: &str,
+    debug: bool,
+) -> Option<ProcessIdentity> {
+    let Ok(exe) = std::env::current_exe() else {
+        return None;
+    };
+    let stderr = if debug {
+        std::fs::File::create(crate::utils::runtime_state_path("record-input-overlay.log"))
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    } else {
+        Stdio::null()
+    };
+    let child = Command::new(exe)
+        .arg("input-overlay")
+        .arg("--x")
+        .arg(geometry.x.to_string())
+        .arg("--y")
+        .arg(geometry.y.to_string())
+        .arg("--w")
+        .arg(geometry.width.to_string())
+        .arg("--h")
+        .arg(geometry.height.to_string())
+        .arg("--scale")
+        .arg(monitor.scale.to_string())
+        .arg("--monitor")
+        .arg(&monitor.name)
+        .arg("--ox")
+        .arg(monitor.x.to_string())
+        .arg("--oy")
+        .arg(monitor.y.to_string())
+        .arg("--position")
+        .arg(hyshot_editor::normalize_record_keys_position_key(position))
+        .args(debug.then_some("--debug"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .ok()?;
+    ProcessIdentity::capture(child.id()).ok()
 }
 
 impl Drop for StartedCapture {
@@ -141,20 +355,52 @@ pub struct Session {
     pub phase: Phase,
     recorder: ProcessIdentity,
     overlay: ProcessIdentity,
+    #[serde(default)]
+    pill: Option<ProcessIdentity>,
+    #[serde(default)]
+    input_overlay: Option<ProcessIdentity>,
 }
 
 impl Session {
+    pub(crate) fn attach_pill(&mut self, pill: Option<ProcessIdentity>) {
+        self.pill = pill;
+    }
+
+    pub(crate) fn attach_input_overlay(&mut self, input_overlay: Option<ProcessIdentity>) {
+        self.input_overlay = input_overlay;
+    }
+
+    /// A session is only genuinely live while its recorder/worker is still running;
+    /// if the recorder crashed, stale overlay/pill helpers must be reaped instead of lingering.
+    pub fn is_any_process_alive(&self) -> bool {
+        self.phase == Phase::Recording && self.recorder.open().ok().flatten().is_some()
+    }
+
+    /// Terminates surviving overlay/pill/input-overlay helper processes after a recorder crash.
+    pub fn reap_helpers(&self) {
+        if let Ok(Some(handle)) = self.overlay.open() {
+            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.wait(1000);
+        }
+        if let Some(pill) = &self.pill
+            && let Ok(Some(handle)) = pill.open()
+        {
+            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.wait(800);
+        }
+        if let Some(input_ov) = &self.input_overlay
+            && let Ok(Some(handle)) = input_ov.open()
+        {
+            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.wait(800);
+        }
+    }
+
     pub fn stop(&mut self) -> Result<()> {
         if self.phase != Phase::Recording {
             return Ok(());
         }
 
-        // Signalling must be best-effort for BOTH processes. Opening a handle
-        // can fail (the process was reaped, the boot id differs, /proc is
-        // unreadable) and a `?` here would return before the other process is
-        // even asked to stop — leaving a recorder writing to disk forever with
-        // nothing tracking it. Collect the errors and report them only after
-        // both have been signalled and reaped.
         let mut first_error: Option<Error> = None;
         let recorder = match self.recorder.open() {
             Ok(handle) => handle,
@@ -170,26 +416,47 @@ impl Session {
                 None
             }
         };
+        let pill = self
+            .pill
+            .as_ref()
+            .and_then(|identity| identity.open().ok().flatten());
+        let input_ov = self
+            .input_overlay
+            .as_ref()
+            .and_then(|identity| identity.open().ok().flatten());
 
-        if let Some(process) = &recorder {
-            if let Err(error) = process.signal(libc::SIGINT) {
-                first_error.get_or_insert(error);
-            }
+        if let Some(process) = &recorder
+            && let Err(error) = process.signal(libc::SIGINT)
+        {
+            first_error.get_or_insert(error);
         }
-        if let Some(process) = &overlay {
-            if let Err(error) = process.signal(libc::SIGTERM) {
-                first_error.get_or_insert(error);
-            }
+        if let Some(process) = &overlay
+            && let Err(error) = process.signal(libc::SIGTERM)
+        {
+            first_error.get_or_insert(error);
         }
-        if let Some(process) = recorder {
-            if let Err(error) = process.wait(5000) {
-                first_error.get_or_insert(error);
-            }
+        if let Some(process) = &pill {
+            let _ = process.signal(libc::SIGTERM);
         }
-        if let Some(process) = overlay {
-            if let Err(error) = process.wait(1000) {
-                first_error.get_or_insert(error);
-            }
+        if let Some(process) = &input_ov {
+            let _ = process.signal(libc::SIGTERM);
+        }
+        // Allow up to 15s for large muxed recordings or stitched PNGs to flush cleanly.
+        if let Some(process) = recorder
+            && let Err(error) = process.wait(15000)
+        {
+            first_error.get_or_insert(error);
+        }
+        if let Some(process) = overlay
+            && let Err(error) = process.wait(1000)
+        {
+            first_error.get_or_insert(error);
+        }
+        if let Some(process) = pill {
+            let _ = process.wait(800);
+        }
+        if let Some(process) = input_ov {
+            let _ = process.wait(800);
         }
 
         self.phase = Phase::Finalizing;
@@ -210,20 +477,15 @@ pub fn write_state(path: &Path, state: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-
-/// Names of the capture sessions whose processes outlive their state file.
-///
-/// The state file is the only thing that remembers the recorder and overlay
-/// PIDs. If it is deleted or found corrupt, those processes keep running with
-/// nothing pointing at them: the next hotkey press would start a second
-/// recorder while the first one still owns the screen area. A side-channel
-/// journal records the identities next to the state file so a later run can
-/// reap anything the state file no longer accounts for.
-const ORPHAN_JOURNAL: &str = "orphans.json";
-
 /// Records the process identities of a live session, replacing any previous entry.
 pub fn journal_processes(path: &Path, session: &Session) -> Result<()> {
-    let identities = [session.recorder.clone(), session.overlay.clone()];
+    let mut identities = vec![session.recorder.clone(), session.overlay.clone()];
+    if let Some(pill) = &session.pill {
+        identities.push(pill.clone());
+    }
+    if let Some(input_ov) = &session.input_overlay {
+        identities.push(input_ov.clone());
+    }
     let mut all = read_journal(path).unwrap_or_default();
     all.retain(|identity| identity.open().map(|h| h.is_some()).unwrap_or(false));
     for identity in identities {
@@ -241,9 +503,8 @@ pub fn clear_journal(path: &Path) -> Result<()> {
 
 /// Kills any journaled capture process still alive and clears the journal.
 ///
-/// Called before a new capture starts: whatever is still running at that point
-/// cannot belong to a session the user can still stop, because starting a
-/// capture requires the lock the owning session would hold.
+/// Called only before starting a fresh capture (when no live state file exists),
+/// so stopping an active session still sends SIGINT cleanly via `Session::stop`.
 pub fn reap_orphans(path: &Path, debug: bool) {
     let identities = read_journal(path).unwrap_or_default();
     for identity in identities {
@@ -258,8 +519,11 @@ pub fn reap_orphans(path: &Path, debug: bool) {
     let _ = clear_journal(path);
 }
 
+/// Each capture state file gets its own side-channel orphan journal
+/// (`record.orphans.json`, `longshot.orphans.json`) so starting one kind of
+/// capture never reaps live processes belonging to the other.
 fn journal_path(state: &Path) -> std::path::PathBuf {
-    state.with_file_name(ORPHAN_JOURNAL)
+    state.with_extension("orphans.json")
 }
 
 fn read_journal(state: &Path) -> Result<Vec<ProcessIdentity>> {
@@ -278,33 +542,88 @@ fn write_journal(state: &Path, identities: &[ProcessIdentity]) -> Result<()> {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let mut file = tempfile::NamedTempFile::new_in(
-        path.parent().context("Journal path has no parent")?,
-    )?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("Journal path has no parent")?)?;
     serde_json::to_writer_pretty(&mut file, identities)?;
     file.flush()?;
     file.as_file().sync_all()?;
-    file.persist(&path).context("Cannot publish capture journal")?;
+    file.persist(&path)
+        .context("Cannot publish capture journal")?;
     Ok(())
 }
 
-pub fn state_path(filename: &str) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .context("XDG_RUNTIME_DIR is required for capture sessions")?;
-    let directory = std::path::PathBuf::from(runtime).join("hyshot");
+pub fn state_dir_from(runtime_dir: Option<std::path::PathBuf>) -> Result<std::path::PathBuf> {
+    let base = runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("hyshot-runtime-{uid}"))
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join("hyshot-runtime")
+            }
+        });
+    let directory = base.join("hyshot");
+    if let Ok(meta) = base.symlink_metadata() {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "Capture runtime base directory must not be a symlink"
+        );
+    }
     if !directory.exists() {
-        match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("Cannot create capture runtime directory"),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&directory)
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(error).context("Cannot create capture runtime directory");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(&directory)
+                .context("Cannot create capture runtime directory")?;
         }
     }
     ensure!(
         !directory.symlink_metadata()?.file_type().is_symlink(),
         "Capture runtime directory must not be a symlink"
     );
-    Ok(directory.join(filename))
+    Ok(directory)
+}
+
+pub fn state_path(filename: &str) -> Result<std::path::PathBuf> {
+    let runtime = dirs::runtime_dir()
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from));
+    Ok(state_dir_from(runtime)?.join(filename))
+}
+
+/// Returns true only when the state file describes a live Recording session
+/// whose recorder process is still running.
+pub fn has_live_session(filename: &str) -> bool {
+    let Ok(path) = state_path(filename) else {
+        return false;
+    };
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    #[derive(Deserialize)]
+    struct Wrapper {
+        session: Session,
+    }
+    serde_json::from_str::<Wrapper>(&data).is_ok_and(|w| {
+        w.session.phase == Phase::Recording && w.session.recorder.open().ok().flatten().is_some()
+    })
 }
 
 pub struct SessionLock(std::fs::File);
@@ -349,6 +668,8 @@ mod tests {
             phase: Phase::Failed,
             recorder: identity.clone(),
             overlay: identity,
+            pill: None,
+            input_overlay: None,
         };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.json");
@@ -361,6 +682,45 @@ mod tests {
         result.unwrap();
         assert!(alive);
         assert_eq!(loaded.phase, Phase::Failed);
+    }
+
+    #[test]
+    fn orphan_journals_are_isolated_per_capture_kind_and_liveness_detects_dead_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let record_state = directory.path().join("record.json");
+        let longshot_state = directory.path().join("longshot.json");
+        assert_ne!(journal_path(&record_state), journal_path(&longshot_state));
+
+        let mut live = Command::new("sleep").arg("30").spawn().unwrap();
+        let live_id = ProcessIdentity::capture(live.id()).unwrap();
+        let dead_id = ProcessIdentity::for_test(u32::MAX);
+
+        let live_session = Session {
+            phase: Phase::Recording,
+            recorder: live_id,
+            overlay: dead_id.clone(),
+            pill: None,
+            input_overlay: None,
+        };
+        assert!(live_session.is_any_process_alive());
+
+        // Journaling a live longshot must not be reaped by starting a record session.
+        journal_processes(&longshot_state, &live_session).unwrap();
+        reap_orphans(&record_state, false);
+        assert!(live.try_wait().unwrap().is_none());
+
+        live.kill().unwrap();
+        live.wait().unwrap();
+        assert!(!live_session.is_any_process_alive());
+
+        let dead_session = Session {
+            phase: Phase::Recording,
+            recorder: dead_id.clone(),
+            overlay: dead_id,
+            pill: None,
+            input_overlay: None,
+        };
+        assert!(!dead_session.is_any_process_alive());
     }
 
     #[test]
@@ -408,6 +768,8 @@ mod tests {
             phase: Phase::Recording,
             recorder: identity.clone(),
             overlay: identity,
+            pill: None,
+            input_overlay: None,
         };
 
         journal_processes(&state, &session).unwrap();
@@ -438,6 +800,8 @@ mod tests {
             phase: Phase::Recording,
             recorder: identity.clone(),
             overlay: identity,
+            pill: None,
+            input_overlay: None,
         };
         journal_processes(&state, &session).unwrap();
 
@@ -470,6 +834,8 @@ mod tests {
             phase: Phase::Recording,
             recorder: recorder_identity,
             overlay: missing_overlay,
+            pill: None,
+            input_overlay: None,
         };
 
         session.stop().unwrap();
@@ -482,5 +848,86 @@ mod tests {
             "recorder must have been stopped, got {status:?}"
         );
         assert_eq!(session.phase, Phase::Finalizing);
+    }
+
+    #[test]
+    fn control_pill_avoids_selection_on_every_side_and_escapes_to_other_monitor() {
+        let edp = MonitorInfo {
+            name: "eDP-1".into(),
+            scale: 1.25,
+            x: 0,
+            y: 0,
+            width: 2048,
+            height: 1280,
+        };
+        let dp2 = MonitorInfo {
+            name: "DP-2".into(),
+            scale: 1.0,
+            x: -256,
+            y: -1440,
+            width: 2560,
+            height: 1440,
+        };
+        let all = [edp.clone(), dp2.clone()];
+
+        // 1. Center selection -> strictly below selection + border on eDP-1
+        let center = Geometry::new(400, 200, 600, 400).unwrap();
+        let p1 = compute_safe_pill_placement(&center, &edp, &all);
+        assert_eq!(p1.monitor, "eDP-1");
+        assert!(p1.global_y >= center.y + center.height + 24);
+        assert_eq!(p1.local_y, p1.global_y);
+
+        // 2. Selection hugging bottom -> strictly above
+        let bottom = Geometry::new(400, 820, 600, 440).unwrap();
+        let p2 = compute_safe_pill_placement(&bottom, &edp, &all);
+        assert_eq!(p2.monitor, "eDP-1");
+        assert!(p2.global_y + 44 <= bottom.y - 24);
+
+        // 3. Tall selection spanning top-to-bottom -> strictly to the right
+        let tall = Geometry::new(100, 20, 800, 1240).unwrap();
+        let p3 = compute_safe_pill_placement(&tall, &edp, &all);
+        assert_eq!(p3.monitor, "eDP-1");
+        assert!(p3.global_x >= tall.x + tall.width + 24);
+
+        // 4. Fullscreen selection on eDP-1 -> escapes onto DP-2 with non-negative local margins
+        let full = Geometry::new(0, 0, 2048, 1280).unwrap();
+        let p4 = compute_safe_pill_placement(&full, &edp, &all);
+        assert_eq!(p4.monitor, "DP-2");
+        assert!(p4.local_x >= 0 && p4.local_y >= 0);
+        assert!(
+            p4.global_y < 0,
+            "full-screen pill should escape to DP-2, got y={}",
+            p4.global_y
+        );
+    }
+
+    #[test]
+    fn reap_helpers_terminates_surviving_overlay_and_pill_when_recorder_is_dead() {
+        let mut overlay = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut pill = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut input_ov = Command::new("sleep").arg("30").spawn().unwrap();
+        let session = Session {
+            phase: Phase::Recording,
+            recorder: ProcessIdentity::for_test(u32::MAX),
+            overlay: ProcessIdentity::capture(overlay.id()).unwrap(),
+            pill: Some(ProcessIdentity::capture(pill.id()).unwrap()),
+            input_overlay: Some(ProcessIdentity::capture(input_ov.id()).unwrap()),
+        };
+        assert!(!session.is_any_process_alive());
+        session.reap_helpers();
+        assert!(overlay.wait().is_ok());
+        assert!(pill.wait().is_ok());
+        assert!(input_ov.wait().is_ok());
+    }
+
+    #[test]
+    fn state_dir_falls_back_cleanly_without_xdg_runtime_dir() {
+        let fallback = state_dir_from(None).expect("fallback state dir");
+        assert!(fallback.is_dir());
+        let custom = tempfile::tempdir().unwrap();
+        let explicit =
+            state_dir_from(Some(custom.path().to_path_buf())).expect("explicit state dir");
+        assert_eq!(explicit, custom.path().join("hyshot"));
+        assert!(explicit.is_dir());
     }
 }

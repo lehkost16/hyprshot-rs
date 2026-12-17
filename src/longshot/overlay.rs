@@ -22,14 +22,14 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-const PADDING: i32 = 10;
-const BORDER_THICK: i32 = 6;
+const PADDING: i32 = 5;
+const BORDER_THICK: i32 = 5;
 
 /// Border colour for the selection overlay, per capture kind.
 ///
-/// The old value was pure `#FF0000`, which reads as an alarm rather than a
-/// selection and fights everything on screen. These are desaturated accents
-/// that stay legible over both light and dark content.
+/// Unified with Studio semantics: Rose for recording, Cyan-Teal for longshot,
+/// keeping channels balanced (`1..=254`) so the ring stays legible over both
+/// light and dark surfaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorderColor {
     pub r: u8,
@@ -37,28 +37,44 @@ pub struct BorderColor {
     pub b: u8,
 }
 
-/// Screen recording: calm blue, the same family as the desktop's active accent.
+/// Screen recording border: soft rose matching Studio & floating pill.
 pub const BORDER_RECORD: BorderColor = BorderColor {
-    r: 122,
-    g: 162,
-    b: 247,
+    r: 228,
+    g: 86,
+    b: 73,
 };
 
-/// Long screenshot: teal, so the two capture modes stay tellable apart.
+/// Long screenshot border: cyan-teal so both capture modes stay clearly distinct.
 pub const BORDER_LONGSHOT: BorderColor = BorderColor {
-    r: 115,
-    g: 218,
-    b: 202,
+    r: 16,
+    g: 136,
+    b: 188,
 };
 
 impl BorderColor {
-    /// Resolves a CLI kind string into its border colour. Unknown values fall
-    /// back to the recording colour rather than silently drawing something
-    /// unexpected.
+    /// Resolves a CLI kind string into its deterministic default border colour.
     pub fn for_kind(kind: &str) -> Self {
         match kind {
             "longshot" => BORDER_LONGSHOT,
             _ => BORDER_RECORD,
+        }
+    }
+
+    /// Resolves the active border colour from the detected desktop theme.
+    pub fn for_kind_desktop(kind: &str) -> Self {
+        let fallback = Self::for_kind(kind);
+        let theme = hyshot_editor::ui::theme::StudioTheme::detect();
+        if !theme.is_dark && theme.accent == hyshot_editor::ui::theme::ACCENT_BLUE {
+            return fallback;
+        }
+        let hex = match kind {
+            "longshot" => theme.teal,
+            _ => theme.danger,
+        };
+        Self {
+            r: (((hex >> 16) & 0xFF) as u8).clamp(1, 254),
+            g: (((hex >> 8) & 0xFF) as u8).clamp(1, 254),
+            b: ((hex & 0xFF) as u8).clamp(1, 254),
         }
     }
 }
@@ -95,10 +111,6 @@ struct BorderTarget {
 #[derive(Debug)]
 struct OutputKey(usize);
 
-#[derive(Debug)]
-#[allow(dead_code)]
-struct SurfaceKey(usize);
-
 struct OutputEntry {
     output: WlOutput,
     name: Option<String>,
@@ -122,10 +134,9 @@ struct State {
 
 struct SurfaceEntry {
     surface: WlSurface,
-    #[allow(dead_code)]
-    layer_surface: ZwlrLayerSurfaceV1,
+    _layer_surface: ZwlrLayerSurfaceV1,
     buffer: WlBuffer,
-    _tmp: tempfile::NamedTempFile,
+    _shm_file: std::fs::File,
     mmap: memmap2::MmapMut,
 }
 
@@ -218,12 +229,12 @@ impl Dispatch<WlOutput, OutputKey> for State {
     }
 }
 
-impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKey> for State {
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
     fn event(
         state: &mut Self,
         surface: &ZwlrLayerSurfaceV1,
         event: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::Event,
-        _: &SurfaceKey,
+        _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -246,83 +257,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, SurfaceKey> for State {
     }
 }
 
-impl Dispatch<WlCompositor, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlCompositor,
-        _: wayland_client::protocol::wl_compositor::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShm, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlShm,
-        _: wayland_client::protocol::wl_shm::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlShmPool, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlShmPool,
-        _: wayland_client::protocol::wl_shm_pool::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlSurface, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlSurface,
-        _: wayland_client::protocol::wl_surface::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlBuffer, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlBuffer,
-        _: wayland_client::protocol::wl_buffer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<WlRegion, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlRegion,
-        _: wayland_client::protocol::wl_region::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-impl Dispatch<ZwlrLayerShellV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrLayerShellV1,
-        _: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore WlCompositor);
+wayland_client::delegate_noop!(State: ignore WlShm);
+wayland_client::delegate_noop!(State: ignore WlShmPool);
+wayland_client::delegate_noop!(State: ignore WlSurface);
+wayland_client::delegate_noop!(State: ignore WlBuffer);
+wayland_client::delegate_noop!(State: ignore WlRegion);
+wayland_client::delegate_noop!(State: ignore ZwlrLayerShellV1);
 
 /// Geometry of the border ring, extracted so damage accounting and drawing
 /// always agree. No drawing behaviour depends on this being separate.
@@ -357,66 +298,107 @@ fn border_geometry(target: &BorderTarget) -> Option<BorderGeometry> {
     })
 }
 
-fn draw_selection_border(
-    mmap: &mut [u8],
-    target: BorderTarget,
-    color: BorderColor,
-    alpha: u8,
-) {
-    let thick = ((BORDER_THICK as f64) * target.scale).round() as i32;
-    let padding = ((PADDING as f64) * target.scale).round() as i32;
-
-    let border_l = ((target.rect.x as f64 * target.scale) as i32 - padding).max(0);
-    let border_r = (((target.rect.x + target.rect.w) as f64 * target.scale) as i32 + padding)
-        .min(target.surface_w);
-    let border_t = ((target.rect.y as f64 * target.scale) as i32 - padding).max(0);
-    let border_b = (((target.rect.y + target.rect.h) as f64 * target.scale) as i32 + padding)
-        .min(target.surface_h);
-
-    if border_l >= border_r || border_t >= border_b {
+fn draw_selection_border(mmap: &mut [u8], target: BorderTarget, color: BorderColor, alpha: u8) {
+    let Some(geo) = border_geometry(&target) else {
+        return;
+    };
+    let span_x = geo.right - geo.left;
+    let span_y = geo.bottom - geo.top;
+    let band = geo.thick.min(span_x).min(span_y);
+    if band <= 0 {
         return;
     }
 
-    // Ranges for the four border stripes
-    let top_range = border_t..std::cmp::min(border_t + thick, border_b);
-    let bottom_range = std::cmp::max(border_b - thick, border_t)..border_b;
-    let left_range = border_l..std::cmp::min(border_l + thick, border_r);
-    let right_range = std::cmp::max(border_r - thick, border_l)..border_r;
+    let radius = band as f32;
+    let corner_boost_len = (16.0 * target.scale).round() as i32;
+    let inner_x0 = (target.rect.x as f64 * target.scale).floor() as i32;
+    let inner_y0 = (target.rect.y as f64 * target.scale).floor() as i32;
+    let inner_x1 = ((target.rect.x + target.rect.w) as f64 * target.scale).ceil() as i32;
+    let inner_y1 = ((target.rect.y + target.rect.h) as f64 * target.scale).ceil() as i32;
 
-    // ARGB8888 (little-endian): bytes are [B, G, R, A].
-    // Premultiplied: each channel is scaled by alpha/255 up front.
-    let scale_alpha = |c: u8| ((c as u32 * alpha as u32) / 255) as u8;
-    let pr = scale_alpha(color.r);
-    let pg = scale_alpha(color.g);
-    let pb = scale_alpha(color.b);
+    let write_pixel = |mmap: &mut [u8], x: i32, y: i32| {
+        // Never paint inside the captured region even when the selection touches monitor edges.
+        if x >= inner_x0 && x < inner_x1 && y >= inner_y0 && y < inner_y1 {
+            return;
+        }
+        let dl = x - geo.left;
+        let dr = geo.right - 1 - x;
+        let dt = y - geo.top;
+        let db = geo.bottom - 1 - y;
+        let min_edge = dl.min(dr).min(dt).min(db);
+        if min_edge >= band {
+            return;
+        }
 
-    let paint = |mmap: &mut [u8], y: i32, x_start: i32, x_end: i32| {
-        for x in x_start..x_end {
-            let off = ((y * target.surface_w + x) * 4) as usize;
-            if off + 3 < mmap.len() {
-                mmap[off] = pb; // B
-                mmap[off + 1] = pg; // G
-                mmap[off + 2] = pr; // R
-                mmap[off + 3] = alpha; // A
+        // Round the outer corner arc strictly inside `[0..band, 0..band]` so every
+        // drawn pixel remains inside the 4 damage strips.
+        let cx = dl.min(dr);
+        let cy = dt.min(db);
+        let mut coverage = 1.0f32;
+        let mut is_outer_rim = min_edge == 0;
+        if cx < band && cy < band {
+            let dx = radius - (cx as f32 + 0.5);
+            let dy = radius - (cy as f32 + 0.5);
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > radius + 0.45 {
+                return;
             }
+            if dist > radius - 0.55 {
+                coverage = (radius + 0.45 - dist).clamp(0.0, 1.0);
+                is_outer_rim = true;
+            } else if dist > radius - 1.35 {
+                is_outer_rim = true;
+            }
+        }
+
+        // L-shaped corner accents hold stronger alpha than side spans for instant legibility.
+        let in_corner_bracket = (dl < corner_boost_len || dr < corner_boost_len)
+            && (dt < corner_boost_len || db < corner_boost_len);
+        let base_alpha = if in_corner_bracket {
+            alpha.max(230)
+        } else {
+            alpha
+        };
+
+        // 1px dark contrast outer hairline keeps colored selection crisp against light walls.
+        let (cr, cg, cb, eff_alpha) = if is_outer_rim && band >= 3 {
+            let rim_a = ((base_alpha as f32 * 0.45 * coverage).round() as u32).min(255) as u8;
+            (22u8, 24u8, 30u8, rim_a)
+        } else {
+            let eff_a = ((base_alpha as f32 * coverage).round() as u32).min(255) as u8;
+            (color.r, color.g, color.b, eff_a)
+        };
+
+        let scale_alpha = |c: u8| ((c as u32 * eff_alpha as u32) / 255) as u8;
+        let off = ((y * target.surface_w + x) * 4) as usize;
+        if off + 3 < mmap.len() {
+            mmap[off] = scale_alpha(cb);
+            mmap[off + 1] = scale_alpha(cg);
+            mmap[off + 2] = scale_alpha(cr);
+            mmap[off + 3] = eff_alpha;
         }
     };
 
-    // Top stripe
-    for y in top_range {
-        paint(mmap, y, border_l, border_r);
+    for y in geo.top..(geo.top + band) {
+        for x in geo.left..geo.right {
+            write_pixel(mmap, x, y);
+        }
     }
-    // Bottom stripe
-    for y in bottom_range {
-        paint(mmap, y, border_l, border_r);
+    let bot_start = (geo.bottom - band).max(geo.top + band);
+    for y in bot_start..geo.bottom {
+        for x in geo.left..geo.right {
+            write_pixel(mmap, x, y);
+        }
     }
-    // Left stripe (between top and bottom)
-    for y in border_t..border_b {
-        paint(mmap, y, left_range.start, left_range.end);
-    }
-    // Right stripe
-    for y in border_t..border_b {
-        paint(mmap, y, right_range.start, right_range.end);
+    let left_end = (geo.left + band).min(geo.right);
+    let right_start = (geo.right - band).max(left_end);
+    for y in (geo.top + band)..bot_start {
+        for x in geo.left..left_end {
+            write_pixel(mmap, x, y);
+        }
+        for x in right_start..geo.right {
+            write_pixel(mmap, x, y);
+        }
     }
 }
 
@@ -489,7 +471,7 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
         Layer::Overlay,
         "shot-overlay".to_string(),
         &qh,
-        SurfaceKey(0),
+        (),
     );
 
     // Full screen overlay
@@ -539,17 +521,13 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
     let stride = w_buf * 4;
     let size = (stride * h_buf) as usize;
 
-    // Create shm buffer at logical dimensions
-    let mut tmp_file =
-        tempfile::NamedTempFile::new().context("Failed to create temporary file for shm")?;
-    tmp_file
-        .as_file_mut()
-        .set_len(size as u64)
-        .context("Failed to resize shm file")?;
-    let mmap = unsafe { memmap2::MmapMut::map_mut(&tmp_file).context("Failed to map shm")? };
+    // Create memfd-backed SHM buffer so SIGTERM termination never leaks /tmp files.
+    let shm_file = crate::screen_capture::create_shm_file(size)
+        .context("Failed to create memfd shm for overlay")?;
+    let mmap = unsafe { memmap2::MmapMut::map_mut(&shm_file).context("Failed to map shm")? };
 
     let pool = shm.create_pool(
-        unsafe { BorrowedFd::borrow_raw(tmp_file.as_file().as_raw_fd()) },
+        unsafe { BorrowedFd::borrow_raw(shm_file.as_raw_fd()) },
         size as i32,
         &qh,
         (),
@@ -562,9 +540,9 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
 
     state.surface = Some(SurfaceEntry {
         surface,
-        layer_surface,
+        _layer_surface: layer_surface,
         buffer,
-        _tmp: tmp_file,
+        _shm_file: shm_file,
         mmap,
     });
 
@@ -593,9 +571,9 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
     let start_time = std::time::Instant::now();
     loop {
         let elapsed = start_time.elapsed().as_secs_f32();
-        // Breathing alpha: 1.5 Hz oscillation between ~55 and ~255
-        let alpha =
-            (((elapsed * 2.0 * std::f32::consts::PI * 1.5).sin() + 1.0) * 0.5 * 200.0 + 55.0) as u8;
+        // Calm pulse between ~145 and 255 so the active frame always reads clearly.
+        let alpha = (((elapsed * 2.0 * std::f32::consts::PI * 1.4).sin() + 1.0) * 0.5 * 110.0
+            + 145.0) as u8;
 
         let surface_entry = state.surface.as_mut().unwrap();
         let target = BorderTarget {
@@ -630,15 +608,30 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
             }
         }
         surface_entry.surface.commit();
-        conn.flush().ok();
+        if conn.flush().is_err() {
+            break;
+        }
 
-        // Non-blocking: drain whatever the compositor already queued instead
-        // of forcing a blocking round-trip on every frame.
-        event_queue.dispatch_pending(&mut state).ok();
+        // Non-blocking socket read so compositor Closed / disconnect events exit cleanly.
+        if let Some(guard) = conn.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready > 0 && guard.read().is_err() {
+                break;
+            }
+        }
+        if event_queue.dispatch_pending(&mut state).is_err() || !state.configured {
+            break;
+        }
 
         // ~10 FPS is plenty for a breathing outline.
         thread::sleep(Duration::from_millis(100));
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -734,7 +727,9 @@ mod tests {
         draw_selection_border(&mut buf, t, BORDER_RECORD, 255);
 
         let geo = border_geometry(&t).expect("geometry");
-        let off = ((geo.top * t.surface_w + geo.left) * 4) as usize;
+        let mid_x = (geo.left + geo.right) / 2;
+        let core_y = geo.top + geo.thick / 2;
+        let off = ((core_y * t.surface_w + mid_x) * 4) as usize;
         assert_eq!(buf[off], BORDER_RECORD.b, "blue channel");
         assert_eq!(buf[off + 1], BORDER_RECORD.g, "green channel");
         assert_eq!(buf[off + 2], BORDER_RECORD.r, "red channel");
@@ -751,7 +746,9 @@ mod tests {
         draw_selection_border(&mut buf, t, BORDER_RECORD, alpha);
 
         let geo = border_geometry(&t).expect("geometry");
-        let off = ((geo.top * t.surface_w + geo.left) * 4) as usize;
+        let mid_x = (geo.left + geo.right) / 2;
+        let core_y = geo.top + geo.thick / 2;
+        let off = ((core_y * t.surface_w + mid_x) * 4) as usize;
         let expect = |c: u8| ((c as u32 * alpha as u32) / 255) as u8;
         assert_eq!(buf[off], expect(BORDER_RECORD.b));
         assert_eq!(buf[off + 1], expect(BORDER_RECORD.g));
@@ -772,6 +769,22 @@ mod tests {
 
     /// Pure saturated primaries read as alarms rather than selections, and the
     /// old #FF0000 in particular. Guard against regressing back to it.
+    #[test]
+    fn edge_touching_selection_never_draws_inside_capture_rect() {
+        let t = target(0, 0, 400, 300, 1920, 1080);
+        let mut buf = vec![0u8; (t.surface_w * t.surface_h * 4) as usize];
+        draw_selection_border(&mut buf, t, BORDER_RECORD, 255);
+        for y in 0..300 {
+            for x in 0..400 {
+                let alpha = buf[((y * t.surface_w + x) * 4 + 3) as usize];
+                assert_eq!(alpha, 0, "border bled into capture rect at ({x},{y})");
+            }
+        }
+        // Outside right/bottom edges still render the border ring.
+        let right_edge_alpha = buf[((150 * t.surface_w + 402) * 4 + 3) as usize];
+        assert!(right_edge_alpha > 0, "outer right border should be drawn");
+    }
+
     #[test]
     fn border_colours_are_not_harsh_primaries() {
         for c in [BORDER_RECORD, BORDER_LONGSHOT] {

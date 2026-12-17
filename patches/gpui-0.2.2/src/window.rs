@@ -948,6 +948,11 @@ impl Window {
             window_decorations,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             tabbing_identifier,
+            #[cfg_attr(
+                not(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland")),
+                allow(unused_variables)
+            )]
+            layer_shell,
         } = options;
 
         let bounds = window_bounds
@@ -968,6 +973,8 @@ impl Window {
                 window_min_size,
                 #[cfg(target_os = "macos")]
                 tabbing_identifier,
+                #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+                layer_shell,
             },
         )?;
 
@@ -1116,6 +1123,9 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
+                        if active {
+                            window.mouse_position = window.platform_window.mouse_position();
+                        }
                         window.refresh();
                     })
                     .log_err();
@@ -1676,6 +1686,9 @@ impl Window {
         self.scale_factor = self.platform_window.scale_factor();
         self.viewport_size = self.platform_window.content_size();
         self.display_id = self.platform_window.display().map(|display| display.id());
+        if self.hovered.get() {
+            self.mouse_position = self.platform_window.mouse_position();
+        }
 
         self.refresh();
 
@@ -1752,6 +1765,22 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Sets the Wayland surface input region (`None` restores full-window input).
+    pub fn set_input_region(&self, rects: Option<&[Bounds<Pixels>]>) {
+        self.platform_window.set_input_region(rects)
+    }
+
+    /// Initiates a native Wayland `wl_data_device` file drag (`text/uri-list`) from the current pointer press.
+    pub fn start_file_drag(
+        &self,
+        uri_list: &str,
+        gnome_uri_list: &str,
+        icon: Option<crate::FileDragIcon>,
+    ) -> bool {
+        self.platform_window
+            .start_file_drag(uri_list, gnome_uri_list, icon)
     }
 
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)

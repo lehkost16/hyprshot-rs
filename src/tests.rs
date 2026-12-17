@@ -1,28 +1,8 @@
-use crate::{Args, default_filename, resolve_delay, resolve_notif_timeout};
+use crate::cli::default_filename_for;
+use crate::config::CaptureConfig;
 use chrono::TimeZone;
-use clap::Parser;
 use std::str::FromStr;
-use std::time::Duration;
 use std::{env, path::PathBuf};
-
-#[test]
-fn notif_timeout_cli_overrides_config() {
-    let mut config = crate::config::Config::default();
-    config.capture.notification_timeout = 7000;
-
-    let args = Args::parse_from(["hyshot", "--notif-timeout", "5000", "area"]);
-
-    assert_eq!(resolve_notif_timeout(&args, &config), 5000);
-}
-
-#[test]
-fn delay_uses_milliseconds_from_config() {
-    let mut config = crate::config::Config::default();
-    config.advanced.delay_ms = 250;
-
-    let args = Args::parse_from(["hyshot", "area"]);
-    assert_eq!(resolve_delay(&args, &config), Duration::from_millis(250));
-}
 
 #[test]
 fn filename_includes_milliseconds() {
@@ -33,7 +13,7 @@ fn filename_includes_milliseconds() {
         Some(v) => v,
         None => panic!("Failed to construct timestamp for test"),
     };
-    let name = default_filename(now);
+    let name = default_filename_for(now, &CaptureConfig::default(), "", "", None);
     assert!(name.ends_with("-123_shot.png"));
 }
 
@@ -53,8 +33,9 @@ fn filenames_differ_for_distinct_timestamps() {
         Some(v) => v,
         None => panic!("Failed to construct second timestamp for test"),
     };
-    let a = default_filename(first);
-    let b = default_filename(second);
+    let cfg = CaptureConfig::default();
+    let a = default_filename_for(first, &cfg, "", "", None);
+    let b = default_filename_for(second, &cfg, "", "", None);
     assert_ne!(a, b);
 }
 
@@ -75,144 +56,21 @@ fn geometry_parses_and_validates() {
 }
 
 #[test]
-fn geometry_slurp_rect_roundtrip_preserves_values() {
-    let rect = slurp_rs::Rect {
-        x: 12,
-        y: 34,
-        width: 56,
-        height: 78,
-    };
-    let parsed = match crate::geometry::from_slurp_rect(&rect) {
-        Ok(v) => v,
-        Err(err) => panic!("Failed to parse slurp rect: {}", err),
-    };
-    assert_eq!(parsed.x, 12);
-    assert_eq!(parsed.y, 34);
-    assert_eq!(parsed.width, 56);
-    assert_eq!(parsed.height, 78);
-}
-
-#[test]
-fn freeze_module_does_not_depend_on_selector() {
-    let freeze_src = include_str!("freeze.rs");
-    assert!(!freeze_src.contains("crate::selector"));
-    assert!(!freeze_src.contains("selector::"));
-}
-
-#[test]
-fn region_cancel_detection_is_typed() {
-    let typed_region_cancel: anyhow::Error =
-        crate::selector::SelectorError::Cancelled(crate::selector::SelectionTarget::Region).into();
-    assert!(crate::capture::is_region_selection_cancelled(
-        &typed_region_cancel
-    ));
-
-    let typed_output_cancel: anyhow::Error =
-        crate::selector::SelectorError::Cancelled(crate::selector::SelectionTarget::Output).into();
-    assert!(!crate::capture::is_region_selection_cancelled(
-        &typed_output_cancel
-    ));
-
-    let legacy_string_error = anyhow::anyhow!("slurp failed to select region");
-    assert!(!crate::capture::is_region_selection_cancelled(
-        &legacy_string_error
-    ));
-}
-
-#[test]
-fn selector_parse_choice_boxes_parses_labels_and_blank_lines() {
-    let input = "\n10,20 300x400 Terminal App\n1,2 3x4\n";
-    let parsed = match crate::selector::parse_choice_boxes(input) {
-        Ok(v) => v,
-        Err(err) => panic!("Expected parsed boxes, got error: {err}"),
-    };
-
-    assert_eq!(parsed.len(), 2);
-    assert_eq!(
-        parsed[0].rect,
-        slurp_rs::Rect {
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 400
-        }
-    );
-    assert_eq!(parsed[0].label.as_deref(), Some("Terminal App"));
-
-    assert_eq!(
-        parsed[1].rect,
-        slurp_rs::Rect {
-            x: 1,
-            y: 2,
-            width: 3,
-            height: 4
-        }
-    );
-    assert_eq!(parsed[1].label, None);
-}
-
-#[test]
-fn selector_parse_choice_boxes_rejects_invalid_input() {
-    let err = match crate::selector::parse_choice_boxes("10,20\n") {
-        Ok(_) => panic!("Expected parse error for invalid input"),
-        Err(err) => err,
-    };
-    assert!(err.to_string().contains("missing dimensions"));
-}
-
-#[test]
-fn selector_map_api_error_maps_cancel_to_typed_cancel() {
-    let err = crate::selector::map_api_error(
-        slurp_rs::SlurpError::Cancelled,
-        crate::selector::SelectionTarget::Region,
-    );
-    assert!(crate::selector::is_cancelled(
-        &err,
-        crate::selector::SelectionTarget::Region
-    ));
-    assert!(!crate::selector::is_cancelled(
-        &err,
-        crate::selector::SelectionTarget::Output
-    ));
-    assert_eq!(err.to_string(), "slurp failed to select region");
-}
-
-#[test]
-fn selector_map_api_error_maps_non_cancel_to_failed() {
-    let err = crate::selector::map_api_error(
-        slurp_rs::SlurpError::InvalidInput("bad".to_string()),
-        crate::selector::SelectionTarget::Window,
-    );
-    assert!(!crate::selector::is_cancelled(
-        &err,
-        crate::selector::SelectionTarget::Window
-    ));
-
-    let typed = match err.downcast_ref::<crate::selector::SelectorError>() {
-        Some(v) => v,
-        None => panic!("Expected SelectorError"),
-    };
-    match typed {
-        crate::selector::SelectorError::Cancelled(_) => panic!("Expected failed error"),
-        crate::selector::SelectorError::Failed { target, message } => {
-            assert_eq!(*target, crate::selector::SelectionTarget::Window);
-            assert!(message.contains("invalid input: bad"));
-        }
-    }
-}
-
-#[test]
 fn test_default_config() {
     let config = crate::config::Config::default();
-    assert_eq!(config.paths.screenshots_dir, "~/Pictures");
+    let screens = crate::config::resolve_managed_media_dir(None, "screenshots", false).unwrap();
+    let videos = crate::config::resolve_managed_media_dir(None, "recordings", false).unwrap();
+    let data_root = crate::config::app_data_dir().unwrap();
+    assert_eq!(screens, data_root.join("media").join("screenshots"));
+    assert_eq!(videos, data_root.join("media").join("recordings"));
     assert!(config.capture.notification);
     assert_eq!(config.capture.notification_timeout, 3000);
-    assert!(config.advanced.freeze_on_area);
-    assert!(!config.advanced.freeze_on_annotate);
-    assert_eq!(config.advanced.delay_ms, 0);
     assert_eq!(config.longshot.fps, 24);
     assert_eq!(config.record.quality, "balanced");
     assert!(!config.record.audio);
+    assert!(!config.record.show_keys);
+    assert_eq!(config.record.keys_position, "bottom-center");
+    assert!(!config.editor.auto_deactivate_tool_after_draw);
 }
 
 #[test]
@@ -223,56 +81,78 @@ fn record_config_normalizes_simple_options() {
         crate::config::normalize_record_quality("whatever"),
         "balanced"
     );
-    assert_eq!(crate::config::normalize_record_format("MP4"), "mp4");
-    assert_eq!(crate::config::normalize_record_format("strange"), "webm");
+    assert_eq!(crate::config::normalize_record_format("GIF"), "gif");
+    assert_eq!(crate::config::normalize_record_format("webm"), "mp4");
+    assert_eq!(crate::config::normalize_record_format("strange"), "mp4");
 }
 
 #[test]
 fn test_config_serialization() {
     let config = crate::config::Config::default();
-    let toml_str = match toml::to_string(&config) {
-        Ok(v) => v,
-        Err(err) => panic!("Failed to serialize config: {}", err),
-    };
-    assert!(toml_str.contains("[paths]"));
+    let toml_str = toml::to_string(&config).expect("Failed to serialize config");
+    assert!(!toml_str.contains("[paths]"));
+    assert!(!toml_str.contains("save_dir"));
     assert!(toml_str.contains("[capture]"));
-    assert!(toml_str.contains("[advanced]"));
+    assert!(toml_str.contains("[editor]"));
+    assert!(!toml_str.contains("[advanced]"));
 }
 
 #[test]
-fn test_config_deserialization() {
+fn test_config_deserialization_and_legacy_field_tolerance() {
     let toml_str = r#"
         [paths]
         screenshots_dir = "~/Documents"
 
         [capture]
         notification = false
+        save_file = false
 
         [advanced]
         delay_ms = 500
+
+        [editor]
+        auto_activate_default_tool = false
+        active_tool = "Arrow"
+
+        [record]
+        save_dir = "~/Videos/Old"
+        format = "webm"
+        codec = "vp9"
+        hwaccel = "none"
+        gif_encoder = "ffmpeg"
+        command_args = ["--foo"]
     "#;
 
-    let config: crate::config::Config = match toml::from_str(toml_str) {
-        Ok(v) => v,
-        Err(err) => panic!("Failed to deserialize config: {}", err),
-    };
-    assert_eq!(config.paths.screenshots_dir, "~/Documents");
+    let mut config: crate::config::Config =
+        toml::from_str(toml_str).expect("Failed to deserialize config");
+    config.record.sanitize();
     assert!(!config.capture.notification);
-    assert_eq!(config.advanced.delay_ms, 500);
+    assert_eq!(config.editor.active_tool, "Arrow");
+    assert_eq!(config.record.format, "mp4");
+}
+
+#[test]
+fn example_config_parses_cleanly() {
+    let example = include_str!("../config.example.toml");
+    let config: crate::config::Config =
+        toml::from_str(example).expect("config.example.toml must parse cleanly");
+    assert_eq!(config.capture.file_type, "png");
+    assert_eq!(config.editor.active_tool, "Rectangle");
+    assert!(!config.editor.auto_deactivate_tool_after_draw);
 }
 
 #[test]
 fn test_partial_config() {
     let toml_str = r#"
-        [paths]
-        screenshots_dir = "~/Custom"
+        [record]
+        show_keys = true
     "#;
 
     let config: crate::config::Config = match toml::from_str(toml_str) {
         Ok(v) => v,
         Err(err) => panic!("Failed to deserialize partial config: {}", err),
     };
-    assert_eq!(config.paths.screenshots_dir, "~/Custom");
+    assert!(config.record.show_keys);
     assert!(config.capture.notification);
 }
 
@@ -317,6 +197,11 @@ fn test_expand_path_xdg_pictures() {
         };
         assert_eq!(result, home.join("Pictures/screenshots"));
     }
+
+    let vid_result = crate::config::expand_path("$XDG_VIDEOS_DIR/Screenrecords").unwrap();
+    if let Some(videos_dir) = dirs::video_dir() {
+        assert_eq!(vid_result, videos_dir.join("Screenrecords"));
+    }
 }
 
 #[test]
@@ -353,56 +238,21 @@ fn test_expand_path_undefined_var() {
 }
 
 #[test]
-fn test_get_screenshots_dir_priority_cli() {
-    let config = crate::config::Config::default();
-    let cli_path = Some(PathBuf::from("/cli/path"));
+fn test_managed_media_dir_respects_env_override_and_defaults_to_app_data() {
+    let overridden =
+        crate::config::resolve_managed_media_dir(Some("/env/path"), "screenshots", false)
+            .expect("Failed to resolve screenshots dir (env)");
+    assert_eq!(overridden, PathBuf::from("/env/path"));
 
-    let result =
-        match crate::config::resolve_screenshots_dir(cli_path, Some("/env/path"), &config, false) {
-            Ok(v) => v,
-            Err(err) => panic!("Failed to resolve screenshots dir (cli): {}", err),
-        };
-    assert_eq!(result, PathBuf::from("/cli/path"));
-}
-
-#[test]
-fn test_get_screenshots_dir_priority_env() {
-    let config = crate::config::Config::default();
-
-    let result =
-        match crate::config::resolve_screenshots_dir(None, Some("/env/path"), &config, false) {
-            Ok(v) => v,
-            Err(err) => panic!("Failed to resolve screenshots dir (env): {}", err),
-        };
-    assert_eq!(result, PathBuf::from("/env/path"));
-}
-
-#[test]
-fn test_get_screenshots_dir_priority_config() {
-    let mut config = crate::config::Config::default();
-    config.paths.screenshots_dir = "/config/path".to_string();
-
-    let result = match crate::config::resolve_screenshots_dir(None, None, &config, false) {
-        Ok(v) => v,
-        Err(err) => panic!("Failed to resolve screenshots dir (config): {}", err),
-    };
-    assert_eq!(result, PathBuf::from("/config/path"));
-}
-
-#[test]
-fn test_get_screenshots_dir_with_tilde() {
-    let mut config = crate::config::Config::default();
-    config.paths.screenshots_dir = "~/Screenshots".to_string();
-
-    let result = match crate::config::resolve_screenshots_dir(None, None, &config, false) {
-        Ok(v) => v,
-        Err(err) => panic!("Failed to resolve screenshots dir (tilde): {}", err),
-    };
-    let home = match dirs::home_dir() {
-        Some(v) => v,
-        None => panic!("Failed to resolve home directory"),
-    };
-    assert_eq!(result, home.join("Screenshots"));
+    let managed = crate::config::resolve_managed_media_dir(None, "recordings", false)
+        .expect("Failed to resolve managed recordings dir");
+    assert_eq!(
+        managed,
+        crate::config::app_data_dir()
+            .unwrap()
+            .join("media")
+            .join("recordings")
+    );
 }
 #[test]
 fn built_in_editor_cli_and_default() {
@@ -436,35 +286,6 @@ fn explicit_editor_preferences_roundtrip_without_style_memory() {
     assert_eq!(decoded.editor, config.editor);
 }
 
-/// Whether to open the editor is a config decision (`after_save = "edit"`),
-/// not a per-invocation flag. `--edit` must be gone from both entry points:
-/// an accepted-but-ignored flag would silently do nothing, and an accepted
-/// flag that overrides config is the confusion this change removed.
-#[test]
-fn longshot_and_stitch_no_longer_accept_edit_flag() {
-    use clap::Parser;
-    for argv in [
-        vec!["hyshot", "longshot", "--edit"],
-        vec!["hyshot", "stitch", "video.mp4", "--edit"],
-    ] {
-        assert!(
-            crate::cli::Args::try_parse_from(&argv).is_err(),
-            "{argv:?} must be rejected now that after_save decides"
-        );
-    }
-    // Both subcommands still parse without the removed flag.
-    let args = crate::cli::Args::try_parse_from(["hyshot", "longshot"]).unwrap();
-    assert!(matches!(
-        args.subcommand,
-        Some(crate::cli::Subcommands::Longshot)
-    ));
-    let args = crate::cli::Args::try_parse_from(["hyshot", "stitch", "video.mp4"]).unwrap();
-    assert!(matches!(
-        args.subcommand,
-        Some(crate::cli::Subcommands::Stitch { .. })
-    ));
-}
-
 #[test]
 fn config_save_replaces_complete_document() {
     let directory = tempfile::tempdir().unwrap();
@@ -472,14 +293,300 @@ fn config_save_replaces_complete_document() {
     let mut config = crate::config::Config::default();
     config.save_to(&path).unwrap();
     config.editor.exit_after_copy = true;
-    config.paths.screenshots_dir = "/tmp/images #1".into();
+    config.record.show_keys = true;
     config.save_to(&path).unwrap();
     let loaded: crate::config::Config =
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(loaded.editor.exit_after_copy);
-    assert_eq!(loaded.paths.screenshots_dir, "/tmp/images #1");
+    assert!(loaded.record.show_keys);
     assert_eq!(
         std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
         1
     );
+}
+
+#[test]
+fn overlay_subcommand_accepts_negative_monitor_and_selection_coords() {
+    use clap::Parser;
+    let args = crate::cli::Args::try_parse_from([
+        "hyshot",
+        "overlay",
+        "--x",
+        "-100",
+        "--y",
+        "-500",
+        "--w",
+        "300",
+        "--h",
+        "200",
+        "--scale",
+        "1",
+        "--monitor",
+        "DP-2",
+        "--ox",
+        "-256",
+        "--oy",
+        "-1440",
+        "--kind",
+        "record",
+    ])
+    .unwrap();
+    match args.subcommand.unwrap() {
+        crate::cli::Subcommands::Overlay {
+            x,
+            y,
+            w,
+            h,
+            monitor,
+            ox,
+            oy,
+            kind,
+            ..
+        } => {
+            assert_eq!((x, y, w, h), (-100, -500, 300, 200));
+            assert_eq!((ox, oy), (-256, -1440));
+            assert_eq!(monitor, "DP-2");
+            assert_eq!(kind, "record");
+        }
+        other => panic!("expected overlay subcommand, got {other:?}"),
+    }
+}
+
+#[test]
+fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
+    use clap::Parser;
+    let empty = crate::cli::Args::try_parse_from(["hyshot"]).unwrap();
+    assert!(empty.subcommand.is_none());
+    assert!(empty.files.is_empty());
+
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "capture"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Capture { delay: None })
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "capture", "--delay", "5"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Capture { delay: Some(5) })
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "longshot"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Longshot { geometry: None })
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "tray"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Tray)
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "studio"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Studio)
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "gallery"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Gallery)
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "settings"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Settings)
+    ));
+    assert!(matches!(
+        crate::cli::Args::try_parse_from(["hyshot", "pin"])
+            .unwrap()
+            .subcommand,
+        Some(crate::cli::Subcommands::Pin {
+            image: None,
+            text: None,
+            monitor: None
+        })
+    ));
+
+    let open_img = crate::cli::Args::try_parse_from(["hyshot", "/tmp/demo.png"]).unwrap();
+    assert!(open_img.subcommand.is_none());
+    assert_eq!(
+        open_img.files,
+        vec![std::path::PathBuf::from("/tmp/demo.png")]
+    );
+
+    let rec_geom =
+        crate::cli::Args::try_parse_from(["hyshot", "record", "--geometry", "-100,-500 300x200"])
+            .unwrap();
+    match rec_geom.subcommand.unwrap() {
+        crate::cli::Subcommands::Record { geometry } => {
+            assert_eq!(geometry.as_deref(), Some("-100,-500 300x200"));
+        }
+        other => panic!("expected Record, got {other:?}"),
+    }
+
+    let pill = crate::cli::Args::try_parse_from([
+        "hyshot",
+        "control-pill",
+        "--kind",
+        "record",
+        "--state-file",
+        "/tmp/record.json",
+        "--monitor",
+        "DP-2",
+        "--x",
+        "120",
+        "--y",
+        "48",
+    ])
+    .unwrap();
+    match pill.subcommand.unwrap() {
+        crate::cli::Subcommands::ControlPill {
+            kind,
+            state_file,
+            status_file,
+            monitor,
+            x,
+            y,
+        } => {
+            assert_eq!(kind, "record");
+            assert_eq!(state_file, std::path::PathBuf::from("/tmp/record.json"));
+            assert!(status_file.is_none());
+            assert_eq!(monitor.as_deref(), Some("DP-2"));
+            assert_eq!((x, y), (Some(120), Some(48)));
+        }
+        other => panic!("expected ControlPill, got {other:?}"),
+    }
+
+    // Legacy CLI flags and terminal-only subcommands are removed.
+    assert!(crate::cli::Args::try_parse_from(["hyshot", "longshot", "--edit"]).is_err());
+    assert!(crate::cli::Args::try_parse_from(["hyshot", "--raw", "now"]).is_err());
+}
+
+#[test]
+fn internal_clipboard_and_notify_helpers_parse_cleanly() {
+    use clap::Parser;
+    let clip =
+        crate::cli::Args::try_parse_from(["hyshot", "clipboard-serve", "--mime", "image/png"])
+            .unwrap();
+    match clip.subcommand.unwrap() {
+        crate::cli::Subcommands::ClipboardServe { mime } => {
+            assert_eq!(mime.as_deref(), Some("image/png"));
+        }
+        other => panic!("expected ClipboardServe, got {other:?}"),
+    }
+
+    let notify = crate::cli::Args::try_parse_from([
+        "hyshot",
+        "notify-wait",
+        "--summary",
+        "-leading-hyphen",
+        "--body",
+        "-body-text",
+        "--timeout",
+        "9000",
+        "--file",
+        "/tmp/shot.png",
+    ])
+    .unwrap();
+    match notify.subcommand.unwrap() {
+        crate::cli::Subcommands::NotifyWait {
+            summary,
+            body,
+            timeout,
+            file,
+            url,
+        } => {
+            assert_eq!(summary, "-leading-hyphen");
+            assert_eq!(body, "-body-text");
+            assert_eq!(timeout, 9000);
+            assert_eq!(file, Some(PathBuf::from("/tmp/shot.png")));
+            assert_eq!(url, None);
+        }
+        other => panic!("expected NotifyWait, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_capture_encoder_handles_png_jpeg_and_ppm() {
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let png = crate::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 6).unwrap();
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+    let fast_png = crate::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 1).unwrap();
+    assert_eq!(&fast_png[..8], b"\x89PNG\r\n\x1a\n");
+
+    let jpg = crate::utils::encode_captured_rgba(&rgba, 2, 2, "jpeg", 90, 6).unwrap();
+    assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+
+    let ppm = crate::utils::encode_captured_rgba(&rgba, 2, 2, "ppm", 100, 6).unwrap();
+    assert!(ppm.starts_with(b"P6"));
+}
+
+#[test]
+fn new_tool_subcommands_parse_cleanly() {
+    use clap::Parser;
+    let color = crate::cli::Args::try_parse_from(["hyshot", "color"]).unwrap();
+    assert!(matches!(
+        color.subcommand,
+        Some(crate::cli::Subcommands::Color)
+    ));
+
+    let ocr = crate::cli::Args::try_parse_from(["hyshot", "ocr"]).unwrap();
+    assert!(matches!(ocr.subcommand, Some(crate::cli::Subcommands::Ocr)));
+
+    let scan = crate::cli::Args::try_parse_from(["hyshot", "scan"]).unwrap();
+    assert!(matches!(
+        scan.subcommand,
+        Some(crate::cli::Subcommands::Scan)
+    ));
+
+    let pin_text = crate::cli::Args::try_parse_from(["hyshot", "pin", "--text", "hello"]).unwrap();
+    match pin_text.subcommand {
+        Some(crate::cli::Subcommands::Pin { image, text, .. }) => {
+            assert!(image.is_none());
+            assert_eq!(text.as_deref(), Some("hello"));
+        }
+        other => panic!("expected Pin, got {other:?}"),
+    }
+
+    let qr = crate::cli::Args::try_parse_from(["hyshot", "qr", "https://example.com"]).unwrap();
+    match qr.subcommand {
+        Some(crate::cli::Subcommands::Qr { text }) => {
+            assert_eq!(text.as_deref(), Some("https://example.com"));
+        }
+        other => panic!("expected Qr, got {other:?}"),
+    }
+
+    let ocr_keep =
+        crate::cli::Args::try_parse_from(["hyshot", "ocr-result", "--file", "/tmp/a.png"]).unwrap();
+    match ocr_keep.subcommand {
+        Some(crate::cli::Subcommands::OcrResult { file, delete_after }) => {
+            assert_eq!(file, std::path::PathBuf::from("/tmp/a.png"));
+            assert!(!delete_after);
+        }
+        other => panic!("expected OcrResult, got {other:?}"),
+    }
+
+    let ocr_del = crate::cli::Args::try_parse_from([
+        "hyshot",
+        "ocr-result",
+        "--delete-after",
+        "--file",
+        "/tmp/tmp.txt",
+    ])
+    .unwrap();
+    match ocr_del.subcommand {
+        Some(crate::cli::Subcommands::OcrResult { file, delete_after }) => {
+            assert_eq!(file, std::path::PathBuf::from("/tmp/tmp.txt"));
+            assert!(delete_after);
+        }
+        other => panic!("expected OcrResult, got {other:?}"),
+    }
 }

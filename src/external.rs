@@ -15,11 +15,6 @@ pub struct ExternalOptions {
     pub notification_timeout: u32,
 }
 
-/// Quotes a value for safe interpolation into a POSIX shell command.
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
-}
-
 /// The process adapter owns temporary files, never selection or screen capture.
 pub fn run(
     template: &str,
@@ -43,7 +38,7 @@ pub fn run(
     let temp_path = temp_file.path().to_path_buf();
     // The template is a shell command: every substituted value is quoted so a
     // path or monitor name containing shell metacharacters stays one word.
-    let temp_path_str = shell_quote(&temp_path.to_string_lossy());
+    let temp_path_str = crate::utils::shell_quote(&temp_path.to_string_lossy());
 
     // Build the configured OCR command.
     let mut cmd_str = template.to_owned();
@@ -72,7 +67,7 @@ pub fn run(
     cmd_str = cmd_str.replace("{h}", &geometry.height.to_string());
     if let Some(monitor) = monitor_info {
         cmd_str = cmd_str.replace("{scale}", &monitor.scale.to_string());
-        cmd_str = cmd_str.replace("{monitor}", &shell_quote(&monitor.name));
+        cmd_str = cmd_str.replace("{monitor}", &crate::utils::shell_quote(&monitor.name));
     }
 
     if debug {
@@ -115,18 +110,7 @@ pub fn run(
         println!("{cleaned_txt}");
 
         // Copy to clipboard
-        let mut wl_copy = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .context("Failed to start wl-copy")?;
-        let written = wl_copy
-            .stdin
-            .take()
-            .context("Missing wl-copy stdin")?
-            .write_all(cleaned_txt.as_bytes());
-        let status = wl_copy.wait().context("Failed waiting for wl-copy")?;
-        written.context("Failed to write to wl-copy")?;
-        anyhow::ensure!(status.success(), "wl-copy exited with {status}");
+        hyshot_editor::clipboard::copy_text_to_clipboard(&cleaned_txt)?;
 
         // Send notification
         if !silent {
@@ -171,22 +155,22 @@ fn clean_ocr_text(input: &str) -> String {
         let mut s = t;
 
         // Strip leading "[digits] " index prefix if present
-        if s.starts_with('[') {
-            if let Some(close_idx) = s.find(']') {
-                let inside = &s[1..close_idx];
-                if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
-                    s = s[close_idx + 1..].trim_start();
-                }
+        if s.starts_with('[')
+            && let Some(close_idx) = s.find(']')
+        {
+            let inside = &s[1..close_idx];
+            if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
+                s = s[close_idx + 1..].trim_start();
             }
         }
 
         // Strip trailing " (digits%)" confidence suffix if present
-        if s.ends_with("%)") {
-            if let Some(open_idx) = s.rfind('(') {
-                let inside = &s[open_idx + 1..s.len() - 2];
-                if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
-                    s = s[..open_idx].trim_end();
-                }
+        if s.ends_with("%)")
+            && let Some(open_idx) = s.rfind('(')
+        {
+            let inside = &s[open_idx + 1..s.len() - 2];
+            if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
+                s = s[..open_idx].trim_end();
             }
         }
 

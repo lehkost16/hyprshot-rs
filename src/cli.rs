@@ -1,124 +1,133 @@
 use chrono::{DateTime, Local};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::time::Duration;
 
-use crate::config;
-
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
-    name = "shot",
-    about = "Utility to easily take screenshots in Hyprland"
+    name = "hyshot",
+    about = "Hyshot Studio — native Wayland screenshot, annotation, pin, longshot, and screen recording app"
 )]
 pub struct Args {
     #[command(subcommand)]
     pub subcommand: Option<Subcommands>,
 
-    #[arg(short, long, help = "Directory to save screenshot")]
-    pub output_folder: Option<PathBuf>,
+    /// Image files to open directly in the built-in annotation editor.
+    #[arg(value_name = "IMAGE")]
+    pub files: Vec<PathBuf>,
 
-    #[arg(short, long, help = "Filename of the screenshot")]
-    pub filename: Option<String>,
-
-    #[arg(short = 'D', long, help = "Delay before taking screenshot (seconds)")]
-    pub delay: Option<u64>,
-
-    #[arg(short, long, help = "Print debug information")]
+    #[arg(short, long, help = "Print debug diagnostics")]
     pub debug: bool,
-
-    #[arg(short, long, help = "Don't send notification")]
-    pub silent: bool,
-
-    #[arg(short, long, help = "Output raw image data to stdout")]
-    pub raw: bool,
-
-    #[arg(short, long, help = "Notification timeout (ms)")]
-    pub notif_timeout: Option<u32>,
-
-    #[arg(long, help = "Copy to clipboard and don't save to disk")]
-    pub clipboard_only: bool,
-
-    #[arg(
-        short,
-        long,
-        help = "Upload captured screenshot using configured upload command"
-    )]
-    pub upload: bool,
-
-    #[arg(long, help = "Initialize default config file")]
-    pub init_config: bool,
-
-    #[arg(long, help = "Show current configuration")]
-    pub show_config: bool,
-
-    #[arg(long, help = "Show path to config file")]
-    pub config_path: bool,
-
-    #[arg(
-        long,
-        value_names = ["KEY", "VALUE"],
-        num_args = 2,
-        help = "Set config value (e.g., --set paths.screenshots_dir ~/Screenshots)"
-    )]
-    pub set: Option<Vec<String>>,
-
-    #[arg(short, long, help = "Launch interactive configuration menu")]
-    pub interactive: bool,
-
-    #[arg(
-        long,
-        help = "Print recommended Hyprland shortcuts/binds configuration"
-    )]
-    pub print_binds: bool,
-
-    #[arg(
-        long,
-        help = "Don't load configuration file (use defaults and CLI args only)"
-    )]
-    pub no_config: bool,
 }
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum Subcommands {
-    #[command(about = "Open existing images in the built-in annotation window")]
+    #[command(about = "Launch fullscreen interactive Smart Capture")]
+    Capture {
+        #[arg(
+            short = 'd',
+            long,
+            help = "Delay capture by N seconds with a click-through countdown"
+        )]
+        delay: Option<u32>,
+    },
+    #[command(about = "Run the native Wayland system tray icon and menu")]
+    Tray,
+    #[command(
+        about = "Open the Hyshot Studio dashboard (default without arguments; [app] launch = \"tray\" keeps it in the tray)"
+    )]
+    Studio,
+    #[command(about = "Open the Hyshot media gallery")]
+    Gallery,
+    #[command(about = "Open graphical application settings")]
+    Settings,
+    #[command(about = "Pin clipboard image (or an image file / text card) as a floating window")]
+    Pin {
+        #[arg(value_name = "IMAGE")]
+        image: Option<PathBuf>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long, hide = true)]
+        monitor: Option<String>,
+    },
+    #[command(about = "Open images in the built-in annotation window")]
     Edit {
         #[arg(value_name = "IMAGE")]
         images: Vec<PathBuf>,
     },
-    #[command(about = "Screenshot of current monitor")]
-    Now,
-    #[command(about = "Screenshot of active or selected window")]
-    Win,
-    #[command(about = "Screenshot of selected region")]
-    Area,
-    #[command(about = "Screenshot of selected region and open in annotation tool")]
-    Annotate,
-    #[command(about = "Run a configured external tool on a selected region")]
-    External { name: String },
-    #[command(about = "Screenshot of current monitor after 5 seconds delay")]
-    In5,
-    #[command(about = "Screenshot of current monitor after 10 seconds delay")]
-    In10,
-    #[command(about = "Scroll recording and stitch long screenshot")]
-    Longshot,
-    #[command(about = "Stitch an existing video into a long screenshot")]
-    Stitch {
-        #[arg(help = "Path to the recorded video file (MP4)")]
-        input: PathBuf,
-        #[arg(
-            short,
-            long,
-            help = "Output PNG path (default: input path with .png extension)"
-        )]
-        output: Option<PathBuf>,
+    #[command(about = "Start or stop scrolling screenshot capture")]
+    Longshot {
+        #[arg(long, allow_hyphen_values = true)]
+        geometry: Option<String>,
     },
-    #[command(about = "Record a selected screen region to video (toggle start/stop)")]
-    Record,
+    #[command(about = "Start or stop region screen recording")]
+    Record {
+        #[arg(long, allow_hyphen_values = true)]
+        geometry: Option<String>,
+    },
+    #[command(about = "Pick a pixel color from the frozen screen (HEX / RGB / HSL)")]
+    Color,
+    #[command(about = "Select a screen region for built-in OCR text recognition")]
+    Ocr,
+    #[command(about = "Select a screen region to scan a QR code or barcode")]
+    Scan,
+    #[command(about = "Generate and pin a QR code card from text or clipboard")]
+    Qr {
+        #[arg(value_name = "TEXT")]
+        text: Option<String>,
+    },
+    #[command(about = "Run a configured external tool (e.g. ocr, translate) on a selected region")]
+    External { name: String },
+    #[command(hide = true)]
+    OcrResult {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        delete_after: bool,
+    },
+    #[command(hide = true)]
+    ControlPill {
+        #[arg(long, default_value = "record")]
+        kind: String,
+        #[arg(long)]
+        state_file: PathBuf,
+        #[arg(long)]
+        status_file: Option<PathBuf>,
+        #[arg(long)]
+        monitor: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        x: Option<i32>,
+        #[arg(long, allow_negative_numbers = true)]
+        y: Option<i32>,
+    },
+    #[command(hide = true)]
+    AbortSession {
+        #[arg(long, default_value = "record")]
+        kind: String,
+    },
+    #[command(hide = true)]
+    ClipboardServe {
+        #[arg(long)]
+        mime: Option<String>,
+    },
+    #[command(hide = true)]
+    NotifyWait {
+        #[arg(long, allow_hyphen_values = true)]
+        summary: String,
+        #[arg(long, allow_hyphen_values = true)]
+        body: String,
+        #[arg(long, default_value_t = 8000)]
+        timeout: u32,
+        #[arg(long, allow_hyphen_values = true)]
+        file: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true)]
+        url: Option<String>,
+    },
     #[command(hide = true)]
     Overlay {
-        #[arg(long)]
+        // Monitors positioned left/above origin (0, 0) produce negative coordinates.
+        #[arg(long, allow_negative_numbers = true)]
         x: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         y: i32,
         #[arg(long)]
         w: i32,
@@ -128,62 +137,165 @@ pub enum Subcommands {
         scale: f64,
         #[arg(long)]
         monitor: String,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         ox: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         oy: i32,
-        /// Capture kind: "record" or "longshot", selects the border colour.
         #[arg(long, default_value = "record")]
         kind: String,
         #[arg(long)]
         debug: bool,
     },
-}
-
-impl std::fmt::Debug for Args {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Args")
-            .field("subcommand", &self.subcommand)
-            .field("output_folder", &self.output_folder)
-            .field("filename", &self.filename)
-            .field("delay", &self.delay)
-            .field("debug", &self.debug)
-            .field("silent", &self.silent)
-            .field("raw", &self.raw)
-            .field("notif_timeout", &self.notif_timeout)
-            .field("clipboard_only", &self.clipboard_only)
-            .field("upload", &self.upload)
-            .finish()
-    }
-}
-
-pub fn resolve_notif_timeout(args: &Args, config: &config::Config) -> u32 {
-    args.notif_timeout
-        .unwrap_or(config.capture.notification_timeout)
-}
-
-pub fn resolve_delay(args: &Args, config: &config::Config) -> Duration {
-    if let Some(d) = args.delay {
-        Duration::from_secs(d)
-    } else if config.advanced.delay_ms > 0 {
-        Duration::from_millis(config.advanced.delay_ms as u64)
-    } else {
-        Duration::from_secs(0)
-    }
+    #[command(hide = true)]
+    InputOverlay {
+        #[arg(long, allow_negative_numbers = true)]
+        x: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        y: i32,
+        #[arg(long)]
+        w: i32,
+        #[arg(long)]
+        h: i32,
+        #[arg(long)]
+        scale: f64,
+        #[arg(long)]
+        monitor: String,
+        #[arg(long, allow_negative_numbers = true)]
+        ox: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        oy: i32,
+        #[arg(long, default_value = "bottom-center")]
+        position: String,
+        #[arg(long)]
+        debug: bool,
+    },
+    #[command(hide = true)]
+    LongshotWorker {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        status_file: PathBuf,
+        #[arg(long)]
+        monitor: String,
+        #[arg(long, allow_negative_numbers = true)]
+        x: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        y: i32,
+        #[arg(long)]
+        w: i32,
+        #[arg(long)]
+        h: i32,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        ox: i32,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        oy: i32,
+        #[arg(long, default_value_t = 0)]
+        ow: i32,
+        #[arg(long, default_value_t = 0)]
+        oh: i32,
+        #[arg(long, default_value_t = 24)]
+        fps: u32,
+        #[arg(long)]
+        debug: bool,
+    },
+    #[command(hide = true)]
+    RecordWorker {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        monitor: String,
+        #[arg(long, allow_negative_numbers = true)]
+        x: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        y: i32,
+        #[arg(long)]
+        w: i32,
+        #[arg(long)]
+        h: i32,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        ox: i32,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        oy: i32,
+        #[arg(long, default_value_t = 0)]
+        ow: i32,
+        #[arg(long, default_value_t = 0)]
+        oh: i32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value = "mp4")]
+        format: String,
+        #[arg(long, default_value = "balanced")]
+        quality: String,
+        #[arg(long)]
+        poster: Option<PathBuf>,
+        #[arg(long, default_value = "5 MB")]
+        bitrate: String,
+        #[arg(long)]
+        no_cursor: bool,
+        #[arg(long)]
+        hw: bool,
+        #[arg(long)]
+        audio: bool,
+        #[arg(long)]
+        debug: bool,
+    },
 }
 
 pub fn default_filename(now: DateTime<Local>) -> String {
     let config = crate::config::Config::load().unwrap_or_default();
-    let ext = match config.capture.file_type.as_str() {
+    default_filename_for(now, &config.capture, "", "", None)
+}
+
+pub fn default_filename_for(
+    now: DateTime<Local>,
+    capture: &crate::config::CaptureConfig,
+    app_name: &str,
+    window_title: &str,
+    save_dir: Option<&std::path::Path>,
+) -> String {
+    use chrono::{Datelike, Timelike};
+    let ext = match capture.file_type.as_str() {
         "jpeg" => "jpeg",
         "jpg" => "jpg",
         "ppm" => "ppm",
         _ => "png",
     };
-    format!(
-        "{}-{:03}_shot.{}",
-        now.format("%Y-%m-%d-%H%M%S"),
-        now.timestamp_subsec_millis(),
-        ext
-    )
+    let template = if capture.filename_template.trim().is_empty() {
+        crate::config::DEFAULT_FILENAME_TEMPLATE
+    } else {
+        capture.filename_template.as_str()
+    };
+    let random = format!(
+        "{:06x}",
+        (now.timestamp_subsec_nanos() ^ std::process::id()) & 0xFF_FFFF
+    );
+    let mut increment = 1u64;
+    loop {
+        let stem = hyshot_kernels::naming::expand_template(
+            template,
+            &hyshot_kernels::naming::NamingInputs {
+                year: now.year(),
+                month: now.month(),
+                day: now.day(),
+                hour: now.hour(),
+                minute: now.minute(),
+                second: now.second(),
+                millis: now.timestamp_subsec_millis(),
+                app_name,
+                window_title,
+                increment,
+                random: &random,
+            },
+        );
+        let candidate = if increment == 1 || template.contains("%i") {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}_{increment}.{ext}")
+        };
+        let exists = save_dir.is_some_and(|dir| dir.join(&candidate).exists());
+        if !exists || increment >= 9999 {
+            return candidate;
+        }
+        increment += 1;
+    }
 }

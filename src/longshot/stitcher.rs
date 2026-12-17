@@ -1,50 +1,23 @@
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::{path::Path, process::Command};
 
 // ── Configuration ────────────────────────────────────────────────────
 
 /// Number of column groups for 1D sampling (3 regions × 3 columns each).
+#[cfg(test)]
 const COL_GROUPS: usize = 9;
 /// Minimum overlap fraction for matching.
 const MIN_OVERLAP_FRAC: f32 = 0.10;
 /// Number of frames of history for velocity estimation.
+#[cfg(test)]
 const VELOCITY_HISTORY: usize = 5;
 /// Acceptable match: SAD < threshold * this → reliable.
 const RELIABLE_MULTIPLIER: f32 = 2.5;
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-pub fn get_video_dimensions(video_path: &Path) -> Result<(usize, usize)> {
-    let output = Command::new("ffprobe")
-        .arg("-v")
-        .arg("error")
-        .arg("-select_streams")
-        .arg("v:0")
-        .arg("-show_entries")
-        .arg("stream=width,height")
-        .arg("-of")
-        .arg("csv=p=0")
-        .arg(video_path)
-        .output()
-        .context("ffprobe failed")?;
-    if !output.status.success() {
-        anyhow::bail!("ffprobe: {}", String::from_utf8_lossy(&output.stderr));
-    }
-    let s = String::from_utf8_lossy(&output.stdout);
-    let parts: Vec<&str> = s.trim().split(',').collect();
-    if parts.len() != 2 {
-        anyhow::bail!("invalid ffprobe output");
-    }
-    let dimensions = (parts[0].parse::<usize>()?, parts[1].parse::<usize>()?);
-    anyhow::ensure!(
-        dimensions.0 > 0 && dimensions.1 > 0,
-        "Video has empty dimensions"
-    );
-    Ok(dimensions)
-}
-
 /// Detect static top (Header) and bottom (Footer) borders by analyzing row variance across frames.
+#[cfg(test)]
 pub fn detect_static_borders(y_planes: &[&[u8]], w: usize, h: usize) -> (usize, usize) {
     if y_planes.len() < 2 || w == 0 || h == 0 {
         return (0, 0);
@@ -102,6 +75,7 @@ pub fn detect_static_borders(y_planes: &[&[u8]], w: usize, h: usize) -> (usize, 
 }
 
 /// Column sampling within active content bounds [top_border, H - bottom_border].
+#[cfg(test)]
 fn column_sample(
     gray: &[u8],
     w: usize,
@@ -114,10 +88,14 @@ fn column_sample(
         return Vec::new();
     }
 
-    let cw = (w as f32) / 12.0;
+    // Sample 9 evenly spaced 3px-wide strips across [10%..88%] of width,
+    // staying clear of left margins and right-edge scrollbars.
+    let left_margin = (w as f32) * 0.10;
+    let span = (w as f32) * 0.78;
     let mut col_ranges = Vec::with_capacity(COL_GROUPS);
     for g in 0..COL_GROUPS {
-        let center = (cw * (g as f32 + 1.0) + cw * (g as f32 / 3.0).floor() * 9.0) as usize;
+        let frac = g as f32 / (COL_GROUPS.saturating_sub(1).max(1)) as f32;
+        let center = (left_margin + span * frac).round() as usize;
         let start = center.saturating_sub(1).min(w.saturating_sub(3));
         let end = (start + 3).min(w);
         col_ranges.push((start, end));
@@ -169,6 +147,7 @@ fn predict_offset_sequence(max: i32, predict: i32) -> Vec<i32> {
 }
 
 /// 2D patch verification to eliminate line skipping and disambiguate top candidates.
+#[cfg(test)]
 fn verify_2d_mad(
     y_a: &[u8],
     y_b: &[u8],
@@ -225,11 +204,13 @@ fn verify_2d_mad(
 }
 
 /// Coarse-to-Fine matching: 1D SAD candidates + 2D MAD verification.
+#[cfg(test)]
 struct FrameSample<'a> {
     cols: &'a [f32],
     y: &'a [u8],
 }
 
+#[cfg(test)]
 struct MatchInput<'a> {
     previous: FrameSample<'a>,
     current: FrameSample<'a>,
@@ -242,6 +223,7 @@ struct MatchInput<'a> {
     debug: bool,
 }
 
+#[cfg(test)]
 fn match_columns(input: MatchInput<'_>) -> (i32, f32) {
     let MatchInput {
         previous,
@@ -338,6 +320,7 @@ fn match_columns(input: MatchInput<'_>) -> (i32, f32) {
 }
 
 /// Velocity estimation from match history.
+#[cfg(test)]
 fn estimate_velocity(history: &[(usize, i32, f32)]) -> Option<f32> {
     if history.len() < 2 {
         return None;
@@ -357,6 +340,7 @@ fn estimate_velocity(history: &[(usize, i32, f32)]) -> Option<f32> {
 }
 
 /// Decide how many frames to skip and predict the offset.
+#[cfg(test)]
 fn calc_skip_and_predict(
     history: &[(usize, i32, f32)],
     h: usize,
@@ -387,7 +371,6 @@ fn calc_skip_and_predict(
 // incremental matching. Neither the matching engine nor its canvas owns ffmpeg.
 
 use super::canvas::{Canvas, MAX_CANVAS_BYTES};
-use super::decoder::FrameReader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StitchUpdate {
@@ -397,11 +380,13 @@ pub enum StitchUpdate {
     NoMatch,
 }
 
+#[cfg(test)]
 struct ReferenceFrame {
     gray: Vec<u8>,
     cols: Vec<f32>,
 }
 
+#[cfg(test)]
 pub struct Stitcher {
     width: usize,
     height: usize,
@@ -423,6 +408,7 @@ pub struct Stitcher {
     debug: bool,
 }
 
+#[cfg(test)]
 impl Stitcher {
     pub fn new(
         width: usize,
@@ -575,6 +561,7 @@ impl Stitcher {
     }
 }
 
+#[cfg(test)]
 fn grayscale(rgb: &[u8]) -> Vec<u8> {
     rgb.par_chunks_exact(3)
         .map(|p| ((77 * u32::from(p[0]) + 150 * u32::from(p[1]) + 29 * u32::from(p[2])) >> 8) as u8)
@@ -582,12 +569,14 @@ fn grayscale(rgb: &[u8]) -> Vec<u8> {
 }
 
 /// Keep at most five luminance frames spread through the source, never RGB history.
+#[cfg(test)]
 struct BorderSamples {
     frames: Vec<Vec<u8>>,
     seen: u64,
     random: u64,
 }
 
+#[cfg(test)]
 impl BorderSamples {
     fn new() -> Self {
         Self {
@@ -615,56 +604,450 @@ impl BorderSamples {
     }
 }
 
-pub fn stitch_to_image(
-    video: &Path,
-    debug: bool,
-    config: &crate::config::Config,
-) -> Result<image::RgbImage> {
-    let (width, height) = get_video_dimensions(video)?;
-    let fps = crate::longshot::effective_fps(config);
-    let mut reader = FrameReader::open(video, width, height, fps)?;
-    let mut samples = BorderSamples::new();
-    while let Some(rgb) = reader.next_frame()? {
-        samples.push(grayscale(&rgb));
-    }
-    let planes: Vec<&[u8]> = samples.frames.iter().map(Vec::as_slice).collect();
-    let borders = detect_static_borders(&planes, width, height);
-    drop(samples);
-    drop(reader);
-
-    let mut stitcher = Stitcher::new(width, height, borders, config, debug)?;
-    let mut reader = FrameReader::open(video, width, height, fps)?;
-    while let Some(rgb) = reader.next_frame()? {
-        let outcome = stitcher.push_frame(rgb)?;
-        if debug && outcome == StitchUpdate::NoMatch {
-            eprintln!("Longshot: frame has no trusted match");
-        }
-    }
-    stitcher.finish()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStatus {
+    Ready,
+    Stitching,
+    SlowDown,
+    Lost,
 }
 
-pub fn stitch_video(
-    video: &Path,
-    output: &Path,
+impl LiveStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready | Self::Stitching => "ok",
+            Self::SlowDown => "slow_down",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+struct LineSignatures {
+    hashes: Vec<u64>,
+    profiles: Vec<hyshot_kernels::scroll::Profile>,
+    detailed: Vec<bool>,
+}
+
+impl LineSignatures {
+    fn from_rgb(rgb: &[u8], width: usize, height: usize) -> Self {
+        let row_bytes = width * 3;
+        let rows: Vec<(u64, hyshot_kernels::scroll::Profile, bool)> = (0..height)
+            .into_par_iter()
+            .map(|r| {
+                hyshot_kernels::scroll::describe_rgb_line(&rgb[r * row_bytes..(r + 1) * row_bytes])
+            })
+            .collect();
+        let mut hashes = Vec::with_capacity(height);
+        let mut profiles = Vec::with_capacity(height);
+        let mut detailed = Vec::with_capacity(height);
+        for (h, p, d) in rows {
+            hashes.push(h);
+            profiles.push(p);
+            detailed.push(d);
+        }
+        Self {
+            hashes,
+            profiles,
+            detailed,
+        }
+    }
+}
+
+/// Real-time incremental vertical stitcher with online sticky header/footer isolation,
+/// blank-row guards, and scroll-back recovery.
+pub struct LiveStitcher {
+    work_w: usize,
+    work_h: usize,
+    canvas: Canvas,
+    first_frame: Option<Vec<u8>>,
+    previous_rgb: Option<Vec<u8>>,
+    previous_sig: Option<LineSignatures>,
+    top: usize,
+    bottom: usize,
+    borders_locked: bool,
+    header: Vec<u8>,
+    footer: Vec<u8>,
+    position: i64,
+    last_offset: i32,
+    frames: usize,
+    placed: usize,
+    consecutive_lost: usize,
+    status: LiveStatus,
+    sad_threshold: f32,
     debug: bool,
-    config: &crate::config::Config,
-) -> Result<image::RgbImage> {
-    let image = stitch_to_image(video, debug, config)?;
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    image.write_to(&mut temp, image::ImageFormat::Png)?;
-    temp.persist_noclobber(output)
-        .context("Cannot publish long screenshot; output must not already exist")?;
-    Ok(image)
+}
+
+impl LiveStitcher {
+    pub fn new(
+        width: usize,
+        height: usize,
+        config: &crate::config::Config,
+        debug: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "Empty live longshot dimensions");
+        Ok(Self {
+            work_w: width,
+            work_h: height,
+            canvas: Canvas::new(width, MAX_CANVAS_BYTES)?,
+            first_frame: None,
+            previous_rgb: None,
+            previous_sig: None,
+            top: 0,
+            bottom: 0,
+            borders_locked: false,
+            header: Vec::new(),
+            footer: Vec::new(),
+            position: 0,
+            last_offset: 0,
+            frames: 0,
+            placed: 0,
+            consecutive_lost: 0,
+            status: LiveStatus::Ready,
+            sad_threshold: config.longshot.sad_threshold.max(4.0),
+            debug,
+        })
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        self.status
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Total stitched height in pixels.
+    pub fn stitched_px(&self) -> usize {
+        if self.borders_locked {
+            self.canvas.height() + self.top + self.bottom
+        } else if self.first_frame.is_some() {
+            self.work_h
+        } else {
+            0
+        }
+    }
+
+    pub fn push_rgba(&mut self, rgba: &[u8]) -> Result<StitchUpdate> {
+        anyhow::ensure!(
+            rgba.len() == self.work_w * self.work_h * 4,
+            "Live longshot RGBA frame size mismatch"
+        );
+        let rgb = hyshot_kernels::codec::rgba_to_rgb(rgba);
+        self.push_rgb(rgb)
+    }
+
+    pub fn push_rgb(&mut self, rgb: Vec<u8>) -> Result<StitchUpdate> {
+        anyhow::ensure!(
+            rgb.len() == self.work_w * self.work_h * 3,
+            "Live longshot RGB frame size mismatch"
+        );
+        self.frames += 1;
+        let work_rgb = rgb;
+        let sig = LineSignatures::from_rgb(&work_rgb, self.work_w, self.work_h);
+
+        let (Some(prev_rgb), Some(prev_sig)) = (&self.previous_rgb, &self.previous_sig) else {
+            self.first_frame = Some(work_rgb.clone());
+            self.previous_rgb = Some(work_rgb);
+            self.previous_sig = Some(sig);
+            self.placed = 1;
+            self.status = LiveStatus::Stitching;
+            return Ok(StitchUpdate::FirstFrame);
+        };
+
+        // Ignore idle frames without disturbing the anchor or marking them lost.
+        let idle_err = hyshot_kernels::scroll::profile_error(&prev_sig.profiles, &sig.profiles, 2);
+        if idle_err < 0.75 {
+            return Ok(StitchUpdate::NoProgress);
+        }
+
+        let (top, bottom) = if self.borders_locked {
+            (self.top, self.bottom)
+        } else {
+            detect_dynamic_borders(prev_sig, &sig, self.work_h)
+        };
+        let active_h = self.work_h.saturating_sub(top + bottom);
+        if active_h < 24 {
+            return Ok(StitchUpdate::NoProgress);
+        }
+
+        let Some((offset, err)) = match_live_lines(
+            prev_rgb,
+            prev_sig,
+            &work_rgb,
+            &sig,
+            self.work_w,
+            top,
+            active_h,
+            self.last_offset,
+            self.sad_threshold,
+        ) else {
+            self.consecutive_lost += 1;
+            self.status = if self.consecutive_lost >= 2 {
+                LiveStatus::Lost
+            } else {
+                LiveStatus::SlowDown
+            };
+            if self.debug {
+                eprintln!(
+                    "Live longshot lost tracking (consecutive={}); keeping last anchor",
+                    self.consecutive_lost
+                );
+            }
+            return Ok(StitchUpdate::NoMatch);
+        };
+
+        if offset.abs() < 2 {
+            self.consecutive_lost = 0;
+            self.status = LiveStatus::Stitching;
+            return Ok(StitchUpdate::NoProgress);
+        }
+
+        let row_bytes = self.work_w * 3;
+        if !self.borders_locked {
+            self.top = top;
+            self.bottom = bottom;
+            self.borders_locked = true;
+            if let Some(first) = self.first_frame.take() {
+                self.header = first[..top * row_bytes].to_vec();
+                self.footer = first[(self.work_h - bottom) * row_bytes..].to_vec();
+                let first_body = &first[top * row_bytes..(self.work_h - bottom) * row_bytes];
+                self.canvas.place(first_body, 0)?;
+            }
+        }
+
+        let position = self
+            .position
+            .checked_add(i64::from(offset))
+            .context("Live stitch position overflow")?;
+        let old_origin = self.canvas.origin();
+        let old_end = self.canvas.end();
+        let body = &work_rgb[self.top * row_bytes..(self.work_h - self.bottom) * row_bytes];
+        let grew = self.canvas.place(body, position)?;
+        if position < old_origin {
+            self.header = work_rgb[..self.top * row_bytes].to_vec();
+        }
+        if position + active_h as i64 > old_end {
+            self.footer = work_rgb[(self.work_h - self.bottom) * row_bytes..].to_vec();
+        }
+        self.position = position;
+        self.last_offset = offset;
+        self.previous_rgb = Some(work_rgb);
+        self.previous_sig = Some(sig);
+        self.placed += 1;
+        self.consecutive_lost = 0;
+        self.status =
+            if offset.unsigned_abs() as usize > (active_h * 72) / 100 || err > self.sad_threshold {
+                LiveStatus::SlowDown
+            } else {
+                LiveStatus::Stitching
+            };
+        Ok(if grew {
+            StitchUpdate::Appended
+        } else {
+            StitchUpdate::NoProgress
+        })
+    }
+
+    pub fn finish(mut self) -> Result<image::RgbImage> {
+        if self.borders_locked {
+            if self.top > 0 {
+                self.canvas
+                    .place(&self.header, self.canvas.origin() - self.top as i64)?;
+            }
+            if self.bottom > 0 {
+                self.canvas.place(&self.footer, self.canvas.end())?;
+            }
+            self.canvas.into_image()
+        } else if let Some(first) = self.first_frame.take() {
+            image::RgbImage::from_raw(self.work_w as u32, self.work_h as u32, first)
+                .context("Invalid single-frame longshot image")
+        } else {
+            anyhow::bail!("No frames captured for longshot")
+        }
+    }
+}
+
+fn detect_dynamic_borders(prev: &LineSignatures, cur: &LineSignatures, h: usize) -> (usize, usize) {
+    let max_border = h / 3;
+    let mut top = 0;
+    while top < max_border
+        && (prev.hashes[top] == cur.hashes[top]
+            || hyshot_kernels::scroll::line_profile_max_diff(
+                &prev.profiles[top],
+                &cur.profiles[top],
+            ) <= 2)
+    {
+        top += 1;
+    }
+    let mut bottom = 0;
+    while bottom < max_border && top + bottom + 24 < h {
+        let r = h - 1 - bottom;
+        if prev.hashes[r] == cur.hashes[r]
+            || hyshot_kernels::scroll::line_profile_max_diff(&prev.profiles[r], &cur.profiles[r])
+                <= 2
+        {
+            bottom += 1;
+        } else {
+            break;
+        }
+    }
+    if top + bottom >= (h * 2) / 3 {
+        (0, 0)
+    } else {
+        (top, bottom)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_live_lines(
+    prev_rgb: &[u8],
+    prev_sig: &LineSignatures,
+    cur_rgb: &[u8],
+    cur_sig: &LineSignatures,
+    w: usize,
+    top: usize,
+    active_h: usize,
+    predict: i32,
+    sad_threshold: f32,
+) -> Option<(i32, f32)> {
+    let min_overlap =
+        ((active_h as f32 * MIN_OVERLAP_FRAC).max(20.0) as usize).min(active_h.saturating_sub(1));
+    let max_shift = active_h.saturating_sub(min_overlap);
+    if max_shift < 1 {
+        return None;
+    }
+
+    let prev_p = &prev_sig.profiles[top..top + active_h];
+    let cur_p = &cur_sig.profiles[top..top + active_h];
+    let prev_h = &prev_sig.hashes[top..top + active_h];
+    let cur_h = &cur_sig.hashes[top..top + active_h];
+    let prev_d = &prev_sig.detailed[top..top + active_h];
+    let cur_d = &cur_sig.detailed[top..top + active_h];
+
+    let offsets = predict_offset_sequence(max_shift as i32, predict);
+    let mut candidates: Vec<(i32, f32, f32)> = Vec::new();
+    let mut best_coarse = f32::MAX;
+
+    for &off in &offsets {
+        if off == 0 || off.unsigned_abs() as usize > max_shift {
+            continue;
+        }
+        let (a_start, b_start, overlap) = if off > 0 {
+            let o = off as usize;
+            (o, 0, active_h - o)
+        } else {
+            let o = (-off) as usize;
+            (0, o, active_h - o)
+        };
+        let step = (overlap / 48).clamp(1, 4);
+        let mut detailed_hits = 0usize;
+        let mut hash_hits = 0usize;
+        let mut sampled = 0usize;
+        for i in (0..overlap).step_by(step) {
+            sampled += 1;
+            if prev_d[a_start + i] || cur_d[b_start + i] {
+                detailed_hits += 1;
+                if prev_h[a_start + i] == cur_h[b_start + i] {
+                    hash_hits += 1;
+                }
+            }
+        }
+        // Blank-row guard: avoid locking onto uniform whitespace margins.
+        let min_detail = (sampled / 10).max(3).min(sampled);
+        if detailed_hits < min_detail {
+            continue;
+        }
+        let err = hyshot_kernels::scroll::profile_error(
+            &prev_p[a_start..a_start + overlap],
+            &cur_p[b_start..b_start + overlap],
+            step,
+        );
+        let hash_ratio = hash_hits as f32 / detailed_hits.max(1) as f32;
+        let score = err * (1.0 - 0.35 * hash_ratio);
+        if score < best_coarse * 1.25 || candidates.len() < 8 {
+            if score < best_coarse {
+                best_coarse = score;
+            }
+            candidates.push((off, score, hash_ratio));
+            if err < 0.4 && hash_ratio > 0.7 {
+                break;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.truncate(6);
+
+    let mut best: Option<(i32, f32)> = None;
+    for (off, _, hash_ratio) in candidates {
+        let fine = verify_rgb_mae(prev_rgb, cur_rgb, w, top, active_h, off);
+        let effective = fine * (1.0 - 0.25 * hash_ratio);
+        if best.is_none_or(|(_, b)| effective < b) {
+            best = Some((off, effective));
+        }
+    }
+
+    let (off, err) = best?;
+    if err.is_finite() && err < sad_threshold * RELIABLE_MULTIPLIER {
+        Some((off, err))
+    } else {
+        None
+    }
+}
+
+fn verify_rgb_mae(
+    prev_rgb: &[u8],
+    cur_rgb: &[u8],
+    w: usize,
+    top: usize,
+    active_h: usize,
+    off: i32,
+) -> f32 {
+    let (a_start, b_start, overlap) = if off > 0 {
+        let o = off as usize;
+        (o, 0, active_h - o)
+    } else {
+        let o = (-off) as usize;
+        (0, o, active_h - o)
+    };
+    if overlap < 10 {
+        return 255.0;
+    }
+    let (c_start, c_end) = if w >= 64 {
+        (w / 12, (w * 88) / 100)
+    } else {
+        (0, w)
+    };
+    let row_step = (overlap / 32).max(1);
+    let col_step = ((c_end - c_start) / 64).max(1);
+    let row_bytes = w * 3;
+    let mut total = 0u64;
+    let mut count = 0u64;
+    for rel in (0..overlap).step_by(row_step) {
+        let ra = (top + a_start + rel) * row_bytes;
+        let rb = (top + b_start + rel) * row_bytes;
+        for c in (c_start..c_end).step_by(col_step) {
+            let ia = ra + c * 3;
+            let ib = rb + c * 3;
+            total += u64::from(prev_rgb[ia].abs_diff(cur_rgb[ib]))
+                + u64::from(prev_rgb[ia + 1].abs_diff(cur_rgb[ib + 1]))
+                + u64::from(prev_rgb[ia + 2].abs_diff(cur_rgb[ib + 2]));
+            count += 3;
+        }
+    }
+    if count == 0 {
+        255.0
+    } else {
+        total as f32 / count as f32
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
 
     #[test]
     fn test_col_sample() {
@@ -715,6 +1098,45 @@ mod tests {
             "sad={} should be near 0 for identical signals",
             sad
         );
+    }
+
+    #[test]
+    fn column_sample_covers_center_and_ignores_static_right_scrollbar() {
+        let w = 200;
+        let h = 120;
+        let make_frame = |scroll: usize| -> Vec<u8> {
+            let mut y = vec![240u8; w * h];
+            for r in 0..h {
+                // Static left margin [0..16] and static right scrollbar [184..200]
+                for c in 184..w {
+                    y[r * w + c] = if r < 40 { 80 } else { 220 };
+                }
+                // Scrolling content concentrated in the middle [60..160]
+                let content_val =
+                    (((r + scroll) * 53 + (r + scroll) * (r + scroll) * 11) % 200) as u8;
+                for c in 60..160 {
+                    y[r * w + c] = content_val;
+                }
+            }
+            y
+        };
+        let f1 = make_frame(0);
+        let f2 = make_frame(28);
+        let c1 = column_sample(&f1, w, h, 0, 0);
+        let c2 = column_sample(&f2, w, h, 0, 0);
+        let (off, sad) = match_columns(MatchInput {
+            previous: FrameSample { cols: &c1, y: &f1 },
+            current: FrameSample { cols: &c2, y: &f2 },
+            w,
+            active_h: h,
+            top_border: 0,
+            predict: 0,
+            min_overlap: 20,
+            sad_threshold: 8.0,
+            debug: false,
+        });
+        assert_eq!(off, 28, "must recover true vertical scroll offset");
+        assert!(sad < 1.0, "expected near-zero sad, got {sad}");
     }
 
     #[test]
@@ -800,38 +1222,38 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires ffmpeg and ffprobe; run explicitly for integration verification"]
-    fn synthetic_video_pipeline_preserves_dimensions_and_colors() {
-        use std::io::Write;
-        let directory = tempfile::tempdir().unwrap();
-        let video = directory.path().join("scroll.mkv");
-        let mut encoder = Command::new("ffmpeg")
-            .args([
-                "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "24x80", "-r", "6",
-                "-i", "-", "-c:v", "ffv1",
-            ])
-            .arg(&video)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = encoder.stdin.take().unwrap();
-            for offset in [0, 10, 20, 30, 40, 50] {
-                stdin
-                    .write_all(&synthetic_frame(24, 80, offset, 5))
-                    .unwrap();
-            }
+    fn live_stitcher_handles_vertical_sticky_borders_and_lost_recovery() {
+        let config = crate::config::Config::default();
+        let mut live = LiveStitcher::new(64, 120, &config, false).unwrap();
+        assert_eq!(
+            live.push_rgb(synthetic_frame(64, 120, 0, 12)).unwrap(),
+            StitchUpdate::FirstFrame
+        );
+        assert_eq!(
+            live.push_rgb(synthetic_frame(64, 120, 30, 12)).unwrap(),
+            StitchUpdate::Appended
+        );
+        // Jump to completely unrelated content (no overlap) -> reports NoMatch & keeps last anchor
+        let mut jumped = synthetic_frame(64, 120, 90, 12);
+        for px in jumped[12 * 64 * 3..108 * 64 * 3].chunks_exact_mut(3) {
+            px[0] = 255 - px[0];
+            px[1] = px[1].wrapping_add(97);
+            px[2] ^= 0xA5;
         }
-        assert!(encoder.wait().unwrap().success());
-        let mut config = crate::config::Config::default();
-        config.longshot.fps = 6;
-        config.longshot.max_skip = 1;
-        let output = directory.path().join("result.png");
-        stitch_video(&video, &output, false, &config).unwrap();
-        let image = image::open(&output).unwrap().into_rgb8();
-        assert_eq!(image.dimensions(), (24, 130));
-        assert_eq!(image.get_pixel(0, 0).0, [255, 20, 30]);
-        assert_eq!(image.get_pixel(0, 129).0, [10, 20, 255]);
-        assert!(stitch_video(&video, &output, false, &config).is_err());
+        assert_eq!(live.push_rgb(jumped).unwrap(), StitchUpdate::NoMatch);
+        assert!(matches!(
+            live.status(),
+            LiveStatus::SlowDown | LiveStatus::Lost
+        ));
+        // Scroll back near last anchor (30 -> 60) -> recovers seamlessly
+        assert_eq!(
+            live.push_rgb(synthetic_frame(64, 120, 60, 12)).unwrap(),
+            StitchUpdate::Appended
+        );
+        assert_eq!(live.status(), LiveStatus::Stitching);
+        let img = live.finish().unwrap();
+        assert_eq!(img.dimensions(), (64, 180));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 20, 30]);
+        assert_eq!(img.get_pixel(0, 179).0, [10, 20, 255]);
     }
 }

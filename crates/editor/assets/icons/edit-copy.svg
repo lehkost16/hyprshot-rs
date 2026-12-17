@@ -1,13 +1,4 @@
-<!DOCTYPE svg>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" version="1.1" width="24" height="24">
-  <defs>
-    <style type="text/css" id="current-color-scheme">
-            .ColorScheme-Text {
-                color:#eff0f1;
-            }
-        </style>
-  </defs>
-  <g transform="translate(1,1)">
-    <path class="ColorScheme-Text" style="fill:currentColor; fill-opacity:1; stroke:none" d="M 3 3 L 3 17 L 7 17 L 7 19 L 17 19 L 17 10 L 13 6 L 12 6 L 9 3 L 3 3 Z M 4 4 L 8 4 L 8 6 L 7 6 L 7 16 L 4 16 L 4 4 Z M 8 7 L 12 7 L 12 11 L 16 11 L 16 18 L 8 18 L 8 7 Z"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9.2 9.4C12.8 9.0 16.5 9.1 19.8 9.4C20.1 13.0 20.0 16.6 19.7 19.9C16.2 20.2 12.6 20.1 9.2 19.8C8.9 16.3 9.0 12.8 9.2 9.4Z"/>
+  <path d="M5.8 15.0C4.5 14.8 4.0 14.2 4.0 12.8C3.9 10.0 3.9 7.1 4.1 4.6C6.9 4.2 10.1 4.2 13.4 4.4C14.6 4.5 15.0 5.0 15.1 6.2"/>
 </svg>

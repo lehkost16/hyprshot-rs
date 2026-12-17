@@ -1,118 +1,105 @@
-//! Capture workflows connect acquisition to an editor or an external processor.
-//! Neither the editor nor process adapters own screen-selection lifecycle.
+//! Editor and Pin launch adapters connecting host config/state with `hyshot-editor`.
 
 use anyhow::Result;
-use hyshot_core::{ImageDocument, ImageSource};
+use hyshot_core::ImageDocument;
 use hyshot_editor::{EditorInput, EditorOptions};
 use std::path::PathBuf;
 
-use crate::cli::{Args, resolve_notif_timeout};
 use crate::config::{Config, get_screenshots_dir};
-use crate::external::{self, ExternalOptions};
-use crate::geometry::Geometry;
 
-#[derive(Clone, Copy)]
-pub enum ScreenshotAction {
-    Annotate,
+pub fn pin_document(document: ImageDocument, debug: bool, config: &Config) -> Result<()> {
+    pin_document_with_gif(document, None, debug, config)
 }
 
-struct SelectedCapture {
-    geometry: Geometry,
-    png: Vec<u8>,
-}
-
-impl SelectedCapture {
-    fn acquire(args: &Args, freeze: bool) -> Result<Self> {
-        let guard = if freeze {
-            Some(crate::freeze::start_freeze(None, args.debug)?)
-        } else {
-            None
-        };
-        let geometry = crate::selector::select_region(args.debug)?;
-        let png = crate::utils::capture_region_png_with_grim_cli(&geometry)?;
-        if let Some(guard) = guard {
-            guard.stop()?;
-        }
-        Ok(Self { geometry, png })
-    }
-}
-
-fn should_freeze(advanced: &crate::config::AdvancedConfig) -> bool {
-    advanced.freeze_on_annotate
-}
-
-pub fn screenshot(action: ScreenshotAction, args: &Args, config: &Config) -> Result<()> {
-    let capture = SelectedCapture::acquire(args, should_freeze(&config.advanced))?;
-    match action {
-        ScreenshotAction::Annotate => {
-            let document =
-                ImageDocument::from_png(&capture.png, ImageSource::Capture(capture.geometry))?;
-            drop(capture.png);
-            return edit_document(document, args, config);
-        }
-    }
-}
-
-pub fn external(name: String, args: &Args, config: &Config) -> Result<()> {
-    let tool = config
-        .external
-        .get(&name)
-        .ok_or_else(|| anyhow::anyhow!("Unknown external tool '{name}'"))?;
-    let capture = SelectedCapture::acquire(args, tool.freeze)?;
-    external::run(
-        &tool.command,
-        &capture.png,
-        capture.geometry,
-        ExternalOptions {
-            debug: args.debug,
-            silent: args.silent || !config.capture.notification,
-            notification_timeout: resolve_notif_timeout(args, config),
-        },
+pub fn pin_document_with_gif(
+    document: ImageDocument,
+    animated_gif_bytes: Option<Vec<u8>>,
+    debug: bool,
+    config: &Config,
+) -> Result<()> {
+    edit(
+        EditorInput::Document(document),
+        None,
+        debug,
+        config,
+        true,
+        animated_gif_bytes,
     )
 }
 
-pub fn edit_files(paths: Vec<PathBuf>, args: &Args, config: &Config) -> Result<()> {
-    edit(EditorInput::Files(paths), args, config)
+pub fn edit_files(paths: Vec<PathBuf>, debug: bool, config: &Config) -> Result<()> {
+    edit(EditorInput::Files(paths), None, debug, config, false, None)
 }
 
-pub fn edit_document(document: ImageDocument, args: &Args, config: &Config) -> Result<()> {
-    edit(EditorInput::Document(document), args, config)
+pub fn view_files(paths: Vec<PathBuf>, debug: bool, config: &Config) -> Result<()> {
+    edit(EditorInput::Files(paths), None, debug, config, true, None)
 }
 
-fn edit(input: EditorInput, args: &Args, config: &Config) -> Result<()> {
+pub fn edit_document(document: ImageDocument, debug: bool, config: &Config) -> Result<()> {
+    edit(
+        EditorInput::Document(document),
+        None,
+        debug,
+        config,
+        false,
+        None,
+    )
+}
+
+pub fn pin_file(
+    path: PathBuf,
+    target_monitor: Option<&str>,
+    debug: bool,
+    config: &Config,
+) -> Result<()> {
+    edit(
+        EditorInput::Files(vec![path]),
+        target_monitor,
+        debug,
+        config,
+        true,
+        None,
+    )
+}
+
+fn edit(
+    input: EditorInput,
+    target_monitor: Option<&str>,
+    debug: bool,
+    config: &Config,
+    start_pinned: bool,
+    animated_gif_bytes: Option<Vec<u8>>,
+) -> Result<()> {
     let state_path = crate::editor_state::path()?;
-    let initial = if args.no_config {
-        Default::default()
-    } else {
-        crate::editor_state::load(&state_path)?
-    };
+    let initial = crate::editor_state::load(&state_path)?;
+    let monitor = target_monitor
+        .and_then(|name| {
+            crate::compositor::query_all_monitors()
+                .ok()
+                .and_then(|list| list.into_iter().find(|m| m.name == name))
+        })
+        .or_else(|| crate::compositor::focused_monitor().ok());
     let state = hyshot_editor::run(
         input,
         EditorOptions {
             preferences: config.editor.clone(),
             tool_state: initial.clone(),
-            output_directory: get_screenshots_dir(args.output_folder.clone(), config, args.debug)?,
-            notifications: !args.silent && config.capture.notification,
-            notification_timeout: resolve_notif_timeout(args, config),
+            save_preferences: hyshot_editor::SavePreferences {
+                file_type: config.capture.file_type.clone(),
+                jpeg_quality: config.capture.jpeg_quality.clamp(1, 100) as u8,
+                png_level: config.capture.png_level.clamp(0, 9) as u8,
+                filename_template: config.capture.filename_template.clone(),
+            },
+            ocr_preferences: config.ocr.clone(),
+            output_directory: get_screenshots_dir(config, debug)?,
+            notifications: config.capture.notification,
+            notification_timeout: config.capture.notification_timeout,
+            start_pinned,
+            display_scale: monitor.as_ref().map(|m| m.scale as f32),
+            screen_size: monitor.as_ref().map(|m| (m.width as f32, m.height as f32)),
+            animated_gif_bytes,
         },
     )?;
-    if !args.no_config {
-        crate::editor_state::save_changes(&state_path, &initial, &state)?;
-    }
+    crate::editor_state::save_changes(&state_path, &initial, &state)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn built_in_annotation_uses_its_freeze_setting() {
-        let advanced = crate::config::AdvancedConfig {
-            freeze_on_area: true,
-            freeze_on_annotate: true,
-            delay_ms: 0,
-        };
-        assert!(should_freeze(&advanced));
-    }
 }

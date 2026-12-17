@@ -1,295 +1,127 @@
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Main configuration structure for hyshot
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Main configuration structure for Hyshot.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Config {
-    #[serde(default)]
-    pub paths: PathsConfig,
-    #[serde(default)]
+    pub app: AppConfig,
     pub capture: CaptureConfig,
-    #[serde(default)]
-    pub advanced: AdvancedConfig,
-    #[serde(default)]
     pub editor: hyshot_editor::EditorPreferences,
-    #[serde(default)]
+    pub ocr: hyshot_editor::OcrPreferences,
     pub external: BTreeMap<String, ExternalToolConfig>,
-    #[serde(default)]
     pub longshot: LongshotConfig,
-    #[serde(default)]
     pub record: RecordConfig,
+    #[serde(skip_serializing_if = "HotkeysConfig::is_default")]
+    pub hotkeys: HotkeysConfig,
 }
 
-/// Configuration for paths
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct PathsConfig {
-    /// Directory where screenshots will be saved
-    /// Default: ~/Pictures
-    #[serde(default = "default_screenshots_dir")]
-    pub screenshots_dir: String,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub capture: String,
+    pub record: String,
+    pub longshot: String,
+    pub ocr: String,
 }
 
-/// Configuration for capture settings
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            capture: "alt+shift+a".to_string(),
+            record: "alt+shift+r".to_string(),
+            longshot: "alt+shift+l".to_string(),
+            ocr: "alt+shift+o".to_string(),
+        }
+    }
+}
+
+impl HotkeysConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// What bare `hyshot` (app launcher) does: "studio" opens the main window, "tray" only ensures the tray icon.
+    pub launch: String,
+}
+
+impl AppConfig {
+    pub fn launch_to_tray(&self) -> bool {
+        self.launch.eq_ignore_ascii_case("tray")
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            launch: "studio".to_string(),
+        }
+    }
+}
+
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "%Y-%m-%d-%H%M%S-%L_shot";
+
+fn is_default_filename_template(value: &String) -> bool {
+    value == DEFAULT_FILENAME_TEMPLATE
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct CaptureConfig {
-    /// Show notifications after capture
-    /// Default: true
-    #[serde(default = "default_notification")]
     pub notification: bool,
-
-    /// Notification timeout in milliseconds
-    /// Default: 3000
-    #[serde(default = "default_notification_timeout")]
     pub notification_timeout: u32,
-
-    /// Whether to save screenshots to disk by default
-    /// Default: true
-    #[serde(default = "default_save_file")]
-    pub save_file: bool,
-
-    /// Output file type: "png", "jpeg", or "ppm"
-    /// Default: "png"
-    #[serde(default = "default_file_type")]
     pub file_type: String,
-
-    /// JPEG quality (0-100)
-    /// Default: 100
-    #[serde(default = "default_jpeg_quality")]
     pub jpeg_quality: u32,
-
-    /// PNG compression level (0-9)
-    /// Default: 6
-    #[serde(default = "default_png_level")]
     pub png_level: u32,
-
-    /// Command to upload screenshots
-    /// Default: ""
-    #[serde(default = "default_upload_command")]
-    pub upload_command: String,
+    #[serde(skip_serializing_if = "is_default_filename_template")]
+    pub filename_template: String,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub self_timer_seconds: u32,
 }
 
-/// Advanced configuration options
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct AdvancedConfig {
-    /// Freeze screen when selecting a normal area screenshot.
-    /// Default: true
-    #[serde(default = "default_freeze")]
-    pub freeze_on_area: bool,
-
-    /// Freeze screen when selecting a region for the built-in editor.
-    /// Default: false
-    #[serde(default)]
-    pub freeze_on_annotate: bool,
-
-    /// Delay before capture in milliseconds
-    /// Default: 0
-    #[serde(default)]
-    pub delay_ms: u32,
-}
-
-/// Configuration for OCR tool
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExternalToolConfig {
-    /// Command run with a temporary PNG path substituted into {path}.
+    /// Shell command template with `{path}` substituted for the temporary PNG path.
     pub command: String,
-    #[serde(default)]
-    pub freeze: bool,
 }
 
-/// Configuration for longshot (scrolling screenshot) settings
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct LongshotConfig {
-    /// Frame rate for recording longshot
-    /// Default: 12
-    #[serde(default = "default_longshot_fps")]
     pub fps: u32,
-
-    /// Column SAD threshold for accepting a frame match (lower = stricter).
-    /// Good range: 5.0–15.0. Default: 8.0
-    #[serde(default = "default_longshot_sad_threshold")]
     pub sad_threshold: f32,
-
-    /// Maximum frames to skip when velocity is high.
-    /// Default: 6
-    #[serde(default = "default_longshot_max_skip")]
     pub max_skip: usize,
-
-    /// Target overlap as fraction of frame height (used for skip prediction).
-    /// Default: 0.30
-    #[serde(default = "default_longshot_target_overlap")]
     pub target_overlap: f32,
-
-    /// What to do once the stitched image is written: "save" keeps it on disk
-    /// silently, "open" also opens it in the default image viewer.
-    /// Default: "save"
-    #[serde(default = "default_after_save")]
     pub after_save: String,
 }
 
-// Default value functions for serde
-fn default_upload_command() -> String {
-    "".to_string()
+fn is_default_keys_position(value: &String) -> bool {
+    value == "bottom-center"
 }
 
-fn default_screenshots_dir() -> String {
-    "~/Pictures".to_string()
-}
-
-fn default_notification() -> bool {
-    true
-}
-
-fn default_after_save() -> String {
-    "save".to_string()
-}
-
-fn default_notification_timeout() -> u32 {
-    3000
-}
-
-fn default_freeze() -> bool {
-    true
-}
-
-fn default_save_file() -> bool {
-    true
-}
-
-fn default_longshot_fps() -> u32 {
-    24
-}
-
-fn default_longshot_sad_threshold() -> f32 {
-    8.0
-}
-
-fn default_longshot_max_skip() -> usize {
-    6
-}
-
-fn default_longshot_target_overlap() -> f32 {
-    0.30
-}
-
-fn default_record_fps() -> u32 {
-    30
-}
-fn default_record_crf() -> u32 {
-    25
-}
-
-fn default_record_quality() -> String {
-    "balanced".to_string()
-}
-
-fn default_record_audio() -> bool {
-    false
-}
-
-fn default_record_save_dir() -> String {
-    "~/Videos/record".to_string()
-}
-
-fn default_record_codec() -> String {
-    "vp9".to_string()
-}
-
-fn default_record_format() -> String {
-    "webm".to_string()
-}
-
-fn default_record_hwaccel() -> String {
-    "auto".to_string()
-}
-
-fn default_record_command_args() -> Vec<String> {
-    Vec::new()
-}
-
-fn is_default_record_crf(value: &u32) -> bool {
-    *value == default_record_crf()
-}
-
-fn is_default_record_codec(value: &String) -> bool {
-    value == "vp9"
-}
-
-fn is_default_record_hwaccel(value: &String) -> bool {
-    value == "auto"
-}
-
-fn default_file_type() -> String {
-    "png".to_string()
-}
-
-fn default_jpeg_quality() -> u32 {
-    100
-}
-
-fn default_png_level() -> u32 {
-    6
-}
-
-fn default_record_hide_cursor() -> bool {
-    false
-}
-
-/// Configuration for region screen recording
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct RecordConfig {
-    /// Hide mouse cursor during screen recording. Default: false
-    #[serde(default = "default_record_hide_cursor")]
     pub hide_cursor: bool,
-    /// Recording frame rate. Default: 30
-    #[serde(default = "default_record_fps")]
     pub fps: u32,
-    /// Simple quality preset: "compact", "balanced", or "high". Default: "balanced"
-    #[serde(default = "default_record_quality")]
     pub quality: String,
-    /// Record audio from the default audio source. Default: false
-    #[serde(default = "default_record_audio")]
     pub audio: bool,
-    /// Deprecated advanced quality setting retained for older configs.
-    #[serde(
-        default = "default_record_crf",
-        skip_serializing_if = "is_default_record_crf"
-    )]
-    pub crf: u32,
-    /// Directory where video recordings will be saved. Default: ~/Videos/record
-    #[serde(default = "default_record_save_dir")]
-    pub save_dir: String,
-    /// Video encoder codec for wl-screenrec: "auto", "avc", "hevc", "vp9", "vp8", "av1". Default: "vp9"
-    #[serde(
-        default = "default_record_codec",
-        skip_serializing_if = "is_default_record_codec"
-    )]
-    pub codec: String,
-    /// Output video format (determines file extension). Default: "webm"
-    /// Supported: "webm", "mp4", "mkv", "avi", etc. (must be a valid ffmpeg muxer)
-    #[serde(default = "default_record_format")]
+    pub show_keys: bool,
+    #[serde(skip_serializing_if = "is_default_keys_position")]
+    pub keys_position: String,
     pub format: String,
-    /// Hardware acceleration API. Default: "auto"
-    /// Options: "auto", "none", "vaapi", "nvenc"
-    #[serde(
-        default = "default_record_hwaccel",
-        skip_serializing_if = "is_default_record_hwaccel"
-    )]
-    pub hwaccel: String,
-    /// Additional custom arguments for wl-screenrec.
-    #[serde(
-        default = "default_record_command_args",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub command_args: Vec<String>,
-    /// What to do once the recording is finalized: "save" keeps it on disk
-    /// silently, "open" also opens it in the default video player.
-    /// Default: "save"
-    #[serde(default = "default_after_save")]
     pub after_save: String,
 }
 
@@ -297,45 +129,9 @@ impl RecordConfig {
     pub fn sanitize(&mut self) {
         self.format = normalize_record_format(&self.format);
         self.quality = normalize_record_quality(&self.quality);
-
-        if self.command_args.iter().any(|a| {
-            a == "-p"
-                || a.starts_with("preset=")
-                || a.starts_with("tune=")
-                || a.starts_with("cpu-used=")
-                || a.starts_with("deadline=")
-        }) {
-            self.command_args.retain(|arg| {
-                arg != "-p"
-                    && !arg.starts_with("preset=")
-                    && !arg.starts_with("tune=")
-                    && !arg.starts_with("cpu-used=")
-                    && !arg.starts_with("deadline=")
-            });
-        }
-        if self.codec == "libx264" {
-            self.codec = "avc".to_string();
-        } else if self.codec == "libvpx-vp9" {
-            self.codec = "vp9".to_string();
-        }
-
-        if self.codec.trim().is_empty() || self.codec == "auto" {
-            self.codec = default_codec_for_format(&self.format).to_string();
-        }
-    }
-
-    pub fn resolved_codec(&self) -> &'static str {
-        match self.format.as_str() {
-            "mp4" | "gif" => "avc",
-            "webm" => "vp9",
-            _ => match self.codec.as_str() {
-                "avc" => "avc",
-                "hevc" => "hevc",
-                "vp8" => "vp8",
-                "av1" => "av1",
-                _ => "vp9",
-            },
-        }
+        self.after_save = normalize_record_after_save(&self.after_save);
+        self.keys_position =
+            hyshot_editor::normalize_record_keys_position_key(&self.keys_position).to_string();
     }
 
     pub fn resolved_bitrate(&self) -> &'static str {
@@ -348,66 +144,31 @@ impl RecordConfig {
 }
 
 pub fn normalize_record_format(value: &str) -> String {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "mp4" => "mp4".to_string(),
-        "gif" => "gif".to_string(),
-        "mkv" => "mkv".to_string(),
-        _ => "webm".to_string(),
-    }
+    hyshot_editor::normalize_record_format_key(value).to_string()
 }
 
 pub fn normalize_record_quality(value: &str) -> String {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "low" | "small" | "compact" => "compact".to_string(),
-        "hi" | "best" | "high" => "high".to_string(),
-        _ => "balanced".to_string(),
-    }
+    hyshot_editor::normalize_record_quality_key(value).to_string()
 }
 
-fn default_codec_for_format(format: &str) -> &'static str {
-    match format {
-        "mp4" | "gif" => "avc",
-        "webm" | "mkv" => "vp9",
-        _ => "vp9",
-    }
+pub fn normalize_record_after_save(value: &str) -> String {
+    hyshot_editor::normalize_record_after_save_key(value).to_string()
 }
 
-impl Default for RecordConfig {
-    fn default() -> Self {
-        Self {
-            hide_cursor: default_record_hide_cursor(),
-            fps: default_record_fps(),
-            quality: default_record_quality(),
-            audio: default_record_audio(),
-            crf: default_record_crf(),
-            save_dir: default_record_save_dir(),
-            codec: default_record_codec(),
-            format: default_record_format(),
-            hwaccel: default_record_hwaccel(),
-            command_args: default_record_command_args(),
-            after_save: default_after_save(),
-        }
-    }
-}
-
-impl Default for PathsConfig {
-    fn default() -> Self {
-        Self {
-            screenshots_dir: default_screenshots_dir(),
-        }
-    }
+pub fn normalize_longshot_after_save(value: &str) -> String {
+    hyshot_editor::normalize_longshot_after_save_key(value).to_string()
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
-            notification: default_notification(),
-            notification_timeout: default_notification_timeout(),
-            save_file: default_save_file(),
-            file_type: default_file_type(),
-            jpeg_quality: default_jpeg_quality(),
-            png_level: default_png_level(),
-            upload_command: default_upload_command(),
+            notification: true,
+            notification_timeout: 3000,
+            file_type: "png".to_string(),
+            jpeg_quality: 100,
+            png_level: 6,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
+            self_timer_seconds: 0,
         }
     }
 }
@@ -415,56 +176,61 @@ impl Default for CaptureConfig {
 impl Default for LongshotConfig {
     fn default() -> Self {
         Self {
-            fps: default_longshot_fps(),
-            sad_threshold: default_longshot_sad_threshold(),
-            max_skip: default_longshot_max_skip(),
-            target_overlap: default_longshot_target_overlap(),
-            after_save: default_after_save(),
+            fps: 24,
+            sad_threshold: 8.0,
+            max_skip: 6,
+            target_overlap: 0.30,
+            after_save: "save".to_string(),
         }
     }
 }
 
-impl Default for AdvancedConfig {
+impl Default for RecordConfig {
     fn default() -> Self {
         Self {
-            freeze_on_area: default_freeze(),
-            freeze_on_annotate: false,
-            delay_ms: 0,
+            hide_cursor: false,
+            fps: 30,
+            quality: "balanced".to_string(),
+            audio: false,
+            show_keys: false,
+            keys_position: "bottom-center".to_string(),
+            format: "mp4".to_string(),
+            after_save: "save".to_string(),
         }
     }
 }
 
-#[allow(clippy::derivable_impls)]
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            paths: PathsConfig::default(),
-            capture: CaptureConfig::default(),
-            advanced: AdvancedConfig::default(),
-            editor: hyshot_editor::EditorPreferences::default(),
-            external: BTreeMap::new(),
-            longshot: LongshotConfig::default(),
-            record: RecordConfig::default(),
-        }
+fn resolve_xdg_dir_var(var_name: &str) -> Option<String> {
+    if let Ok(explicit) = env::var(var_name)
+        && !explicit.trim().is_empty()
+    {
+        return Some(explicit);
     }
+    let fallback = match var_name {
+        "XDG_PICTURES_DIR" => {
+            dirs::picture_dir().or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+        }
+        "XDG_VIDEOS_DIR" => {
+            dirs::video_dir().or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
+        }
+        "XDG_DOCUMENTS_DIR" => {
+            dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        }
+        "XDG_CONFIG_HOME" => dirs::config_dir(),
+        "XDG_DATA_HOME" => dirs::data_local_dir(),
+        "XDG_RUNTIME_DIR" => dirs::runtime_dir().or_else(|| Some(env::temp_dir())),
+        _ => None,
+    };
+    fallback.map(|p| p.to_string_lossy().into_owned())
 }
 
-// Utility functions for path expansion and validation
-
-/// Expand path with support for:
-/// - `~` → home directory
-/// - `$HOME` → home directory
-/// - `$XDG_PICTURES_DIR` → Pictures directory from environment or XDG config
-/// - Other `$VAR` → environment variables
+/// Expand `~`, XDG directory variables, and `$VAR` environment variables in a path.
 pub fn expand_path(path: &str) -> Result<PathBuf> {
     let path = path.trim();
-
-    // Handle empty path
     if path.is_empty() {
         return Ok(PathBuf::from("."));
     }
 
-    // Expand ~ at the beginning
     let path = if path.starts_with("~/") || path == "~" {
         let home = dirs::home_dir().context("Failed to get home directory")?;
         if path == "~" {
@@ -482,36 +248,48 @@ pub fn expand_path(path: &str) -> Result<PathBuf> {
 
     while let Some(ch) = chars.next() {
         if ch == '$' {
+            let braced = chars.peek() == Some(&'{');
+            if braced {
+                chars.next();
+            }
             let mut var_name = String::new();
             while let Some(&next_ch) = chars.peek() {
                 if next_ch.is_alphanumeric() || next_ch == '_' {
-                    var_name.push(chars.next().unwrap());
+                    var_name.push(chars.next().expect("peeked char"));
                 } else {
                     break;
                 }
             }
+            let closed_brace = if braced && chars.peek() == Some(&'}') {
+                chars.next();
+                true
+            } else {
+                false
+            };
 
-            if var_name == "XDG_PICTURES_DIR" {
-                if let Some(pictures_dir) = dirs::picture_dir() {
-                    result.push_str(&pictures_dir.to_string_lossy());
-                } else {
-                    // $HOME/Pictures
-                    if let Some(home) = dirs::home_dir() {
-                        result.push_str(&home.join("Pictures").to_string_lossy());
-                    } else {
-                        result.push_str("Pictures");
-                    }
-                }
+            if let Some(xdg_val) = resolve_xdg_dir_var(&var_name) {
+                result.push_str(&xdg_val);
             } else if !var_name.is_empty() {
                 if let Ok(value) = env::var(&var_name) {
                     result.push_str(&value);
+                } else if braced {
+                    result.push_str("${");
+                    result.push_str(&var_name);
+                    if closed_brace {
+                        result.push('}');
+                    }
                 } else {
-                    // original $VAR if not found
                     result.push('$');
                     result.push_str(&var_name);
                 }
             } else {
                 result.push('$');
+                if braced {
+                    result.push('{');
+                    if closed_brace {
+                        result.push('}');
+                    }
+                }
             }
         } else {
             result.push(ch);
@@ -521,10 +299,6 @@ pub fn expand_path(path: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(result))
 }
 
-/// Validate and prepare directory for saving screenshots
-/// - Expands path variables
-/// - Creates directory if it doesn't exist
-/// - Returns error if path is not writable
 pub fn ensure_directory(path: &str) -> Result<PathBuf> {
     let expanded_path = expand_path(path)?;
 
@@ -561,111 +335,70 @@ pub fn ensure_directory(path: &str) -> Result<PathBuf> {
     }
 }
 
-/// Get screenshot save directory with priority:
-/// 1. CLI argument (if provided)
-/// 2. Environment variable HYSHOT_DIR
-/// 3. Config file value
-/// 4. Default ~/Pictures
-pub fn get_screenshots_dir(
-    cli_path: Option<PathBuf>,
-    config: &Config,
-    debug: bool,
-) -> Result<PathBuf> {
-    resolve_screenshots_dir(
-        cli_path,
-        env::var("HYSHOT_DIR").ok().as_deref(),
-        config,
-        debug,
-    )
+/// Root application data directory (`$XDG_DATA_HOME/hyshot`, default `~/.local/share/hyshot`).
+pub fn app_data_dir() -> Result<PathBuf> {
+    if let Ok(explicit) = env::var("HYSHOT_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return expand_path(&explicit);
+    }
+    Ok(dirs::data_local_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))
+        .context("Failed to determine local data directory")?
+        .join("hyshot"))
 }
 
-pub(crate) fn resolve_screenshots_dir(
-    cli_path: Option<PathBuf>,
-    env_path: Option<&str>,
-    config: &Config,
+/// Managed media root (`~/.local/share/hyshot/media`).
+pub fn app_media_dir() -> Result<PathBuf> {
+    Ok(app_data_dir()?.join("media"))
+}
+
+/// Resolve screenshots directory inside Hyshot's managed data dir (`HYSHOT_DIR` overrides for scripts/tests).
+pub fn get_screenshots_dir(_config: &Config, debug: bool) -> Result<PathBuf> {
+    resolve_managed_media_dir(env::var("HYSHOT_DIR").ok().as_deref(), "screenshots", debug)
+}
+
+/// Resolve recordings directory inside Hyshot's managed data dir (`HYSHOT_DIR` overrides for scripts/tests).
+pub fn get_recordings_dir(_config: &Config, debug: bool) -> Result<PathBuf> {
+    resolve_managed_media_dir(env::var("HYSHOT_DIR").ok().as_deref(), "recordings", debug)
+}
+
+pub(crate) fn resolve_managed_media_dir(
+    env_override: Option<&str>,
+    subdir: &str,
     debug: bool,
 ) -> Result<PathBuf> {
-    if let Some(path) = cli_path {
-        if debug {
-            eprintln!("Using screenshot directory from CLI: {}", path.display());
-        }
-        return Ok(path);
-    }
-
-    if let Some(env_path) = env_path {
+    if let Some(env_path) = env_override.filter(|s| !s.trim().is_empty()) {
         let expanded = expand_path(env_path)?;
         if debug {
             eprintln!(
-                "Using screenshot directory from HYSHOT_DIR: {}",
+                "Using {subdir} directory from HYSHOT_DIR: {}",
                 expanded.display()
             );
         }
         return Ok(expanded);
     }
-
-    let config_path = expand_path(&config.paths.screenshots_dir)?;
+    let managed = app_media_dir()?.join(subdir);
     if debug {
-        eprintln!(
-            "Using screenshot directory from config: {}",
-            config_path.display()
-        );
+        eprintln!("Using managed {subdir} directory: {}", managed.display());
     }
-    Ok(config_path)
-}
-
-/// Get recording save directory with priority:
-/// 1. CLI argument output_folder (if provided)
-/// 2. Config file value
-/// 3. Default ~/Videos/record
-pub fn get_recordings_dir(
-    cli_path: Option<PathBuf>,
-    config: &Config,
-    debug: bool,
-) -> Result<PathBuf> {
-    if let Some(path) = cli_path {
-        if debug {
-            eprintln!("Using recording directory from CLI: {}", path.display());
-        }
-        return Ok(path);
-    }
-
-    let config_path = expand_path(&config.record.save_dir)?;
-    if debug {
-        eprintln!(
-            "Using recording directory from config: {}",
-            config_path.display()
-        );
-    }
-    Ok(config_path)
+    Ok(managed)
 }
 
 impl Config {
-    /// Get the path to the configuration file
-    /// Returns ~/.config/hyshot/config.toml
-    pub fn config_path() -> Result<PathBuf> {
-        let proj_dirs =
-            ProjectDirs::from("", "", "hyshot").context("Failed to determine config directory")?;
-
-        let config_dir = proj_dirs.config_dir();
-        Ok(config_dir.join("config.toml"))
-    }
-
-    /// Get the configuration directory
-    /// Returns ~/.config/hyshot/
     pub fn config_dir() -> Result<PathBuf> {
-        let proj_dirs =
-            ProjectDirs::from("", "", "hyshot").context("Failed to determine config directory")?;
-
-        Ok(proj_dirs.config_dir().to_path_buf())
+        Ok(dirs::config_dir()
+            .context("Failed to determine config directory")?
+            .join("hyshot"))
     }
 
-    /// Load configuration from file
-    /// If file doesn't exist, returns default configuration
+    pub fn config_path() -> Result<PathBuf> {
+        Ok(Self::config_dir()?.join("config.toml"))
+    }
+
     pub fn load() -> Result<Self> {
         let config_path = Self::config_path()?;
-
         if !config_path.exists() {
-            // Config doesn't exist, return default
             return Ok(Self::default());
         }
 
@@ -676,14 +409,24 @@ impl Config {
 
         let mut config: Config =
             toml::from_str(&content).context("Failed to parse config file. Check TOML syntax.")?;
-
         config.record.sanitize();
-
+        config.ocr.sanitize();
+        config.longshot.after_save = normalize_longshot_after_save(&config.longshot.after_save);
+        // Clamp longshot thresholds on load so invalid user edits never fail post-scroll.
+        let ls_defaults = LongshotConfig::default();
+        config.longshot.fps = config.longshot.fps.clamp(2, 60);
+        if !config.longshot.sad_threshold.is_finite() || config.longshot.sad_threshold <= 0.0 {
+            config.longshot.sad_threshold = ls_defaults.sad_threshold;
+        }
+        config.longshot.max_skip = config.longshot.max_skip.clamp(1, 30);
+        if !config.longshot.target_overlap.is_finite()
+            || !(0.05..=0.95).contains(&config.longshot.target_overlap)
+        {
+            config.longshot.target_overlap = ls_defaults.target_overlap;
+        }
         Ok(config)
     }
 
-    /// Save configuration to file
-    /// Creates config directory if it doesn't exist
     pub fn save(&self) -> Result<()> {
         let config_path = Self::config_path()?;
         self.save_to(&config_path)
@@ -696,7 +439,6 @@ impl Config {
 
         let toml_string =
             toml::to_string_pretty(self).context("Failed to serialize config to TOML")?;
-
         let commented_toml = Self::add_comments(&toml_string);
 
         let mut temp = tempfile::NamedTempFile::new_in(config_dir)
@@ -706,64 +448,35 @@ impl Config {
         temp.as_file().sync_all().context("Failed to sync config")?;
         temp.persist(config_path)
             .context("Failed to replace config")?;
-
         Ok(())
     }
 
-    /// Initialize config with default values and save to file
-    /// This creates the config directory and file if they don't exist
-    #[allow(dead_code)]
-    pub fn init() -> Result<Self> {
-        let config = Self::default();
-        config.save()?;
-        Ok(config)
-    }
-
-    /// Check if config file exists
     pub fn exists() -> bool {
         Self::config_path().map(|p| p.exists()).unwrap_or(false)
     }
 
-    /// Add helpful comments to the TOML configuration
     fn add_comments(toml: &str) -> String {
         let header = "# Hyshot configuration file\n\
-                      # Documentation & recommended config: config.example.toml\n\
-                      # Show active config: hyshot --show-config\n\
-                      # Set key-value:      hyshot --set <section>.<key> <value>\n\n";
-
+                      # Edit via GUI (`hyshot settings`) or directly in this file.\n\n";
         let mut result = String::from(header);
 
         for line in toml.lines() {
-            // Add section and field comments
-            if line.starts_with("[paths]") {
-                result.push_str("# Paths configuration\n");
+            if line.starts_with("[app]") {
+                result.push_str("# Launch behaviour: \"studio\" opens the main window, \"tray\" stays in the tray\n");
             } else if line.starts_with("[capture]") {
-                result.push_str("\n# Capture settings\n");
-            } else if line.starts_with("save_file =") {
-                result.push_str("# Save to file (true) or clipboard-only (false)\n");
-            } else if line.starts_with("upload_command =") {
-                result.push_str("# Command to upload screenshots (e.g. \"curl -F 'file=@{path}' https://tmp.link/\")\n");
-            } else if line.starts_with("[advanced]") {
-                result.push_str("\n# Advanced & screen freeze settings\n");
-            } else if line.starts_with("freeze_on_area =") {
-                result.push_str("# Freeze screen during area selection (uses hyprpicker -r -z on Hyprland)\n");
+                result.push_str("\n# Screenshot format and notification settings\n");
             } else if line.starts_with("[editor]") {
-                result.push_str("\n# Built-in GPUI editor & Pin window preferences\n");
+                result.push_str("\n# Inline annotation & floating Pin window preferences\n");
+            } else if line.starts_with("[ocr]") {
+                result.push_str("\n# Built-in offline OCR model priority & auto-download\n");
             } else if line.starts_with("[external.") {
                 result.push_str(
-                    "\n# External tool command. {path} is replaced with a temporary PNG.\n",
+                    "\n# External tool command ({path} is replaced with a temporary PNG)\n",
                 );
             } else if line.starts_with("[longshot]") {
-                result.push_str("\n# Longshot (scrolling screenshot) settings\n");
-            } else if line.starts_with("after_save =") && line.contains("longshot") {
-                result.push_str("# Action after stitching: \"save\" (quiet, no clipboard bloat), \"copy\", \"open\", \"edit\"\n");
+                result.push_str("\n# Scrolling screenshot settings\n");
             } else if line.starts_with("[record]") {
-                result.push_str("\n# Screen recording settings (powered by wl-screenrec)\n");
-                result.push_str("# Simple options:\n");
-                result.push_str("#   - format=\"mp4\" / \"webm\" / \"gif\" / \"mkv\"\n");
-                result.push_str("#   - quality=\"compact\" / \"balanced\" / \"high\"\n");
-                result.push_str("#   - audio=true/false\n");
-                result.push_str("#   - after_save=\"save\" (quiet), \"copy\" (path to clipboard), \"open\"\n");
+                result.push_str("\n# Screen recording settings\n");
             }
 
             result.push_str(line);

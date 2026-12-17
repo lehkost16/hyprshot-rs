@@ -3,20 +3,21 @@ name = "hyshot"
 version = "0.1.9"
 edition = "2024"
 authors = ["shiyuqi <shiyuqi@xiaoyingai.com>"]
-description = "Integrated Wayland screenshot, annotation, longshot, recording, OCR, and translation tool"
+description = "Standalone Wayland screenshot, annotation, pin, longshot, and screen recording app"
 license = "GPL-3.0"
 repository = "https://github.com/shikoucore/hyshot"
-keywords = ["hyprland", "screenshot", "wayland", "cli"]
-categories = ["command-line-utilities", "graphics"]
+keywords = ["hyprland", "screenshot", "wayland", "desktop"]
+categories = ["graphics", "multimedia::video"]
 readme = "README.md"
 include = ["src/**", "crates/**", "resources/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", "NOTICE.md", "LICENSE*"]
 
 [workspace]
-members = ["crates/core", "crates/editor"]
+members = ["crates/core", "crates/kernels", "crates/editor"]
 resolver = "3"
 
 [dependencies]
 hyshot-core = { path = "crates/core" }
+hyshot-kernels = { path = "crates/kernels" }
 hyshot-editor = { path = "crates/editor" }
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -27,42 +28,50 @@ anyhow = "1.0"
 env_logger = "0.11"
 libc = "0.2"
 dirs = "7.0"
-directories = "6.0"
 chrono = "0.4"
-dialoguer = "0.12"
-grim-rs = { version = "0.2", optional = true }
-memmap2 = { version = "0.9", optional = true }
 tempfile = "3.27"
-slurp-rs = "0.2.0"
 image = "0.25"
 rayon = "1.12"
+gifski = { version = "1.34", default-features = false }
 
-[dependencies.wayland-client]
-version = "0.31"
-optional = true
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19"
+grim-rs = "0.2"
+memmap2 = "0.9"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "device", "software-scaling", "software-resampling"] }
 
-[dependencies.wayland-protocols]
-version = "0.32"
-optional = true
-features = ["unstable"]
-
-[dependencies.wayland-protocols-wlr]
-version = "0.3"
-optional = true
-features = ["client"]
-
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = "0.2.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSDate", "NSArray", "NSDictionary", "NSValue", "NSURL", "NSError", "NSGeometry", "NSObject", "NSRunLoop"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSScreen", "NSWindow", "NSRunningApplication", "NSImage", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", features = ["CFBase", "CFArray", "CFData", "CFDictionary", "CFString", "CFNumber", "CFCGTypes", "CFRunLoop", "CFMachPort"] }
+objc2-core-graphics = { version = "0.3", features = ["CGDirectDisplay", "CGDisplayConfiguration", "CGGeometry", "CGWindow", "CGWindowLevel", "CGImage", "CGColorSpace", "CGDataProvider", "CGEvent", "CGEventTypes", "CGEventSource", "CGContext", "CGBitmapContext"] }
+objc2-screen-capture-kit = { version = "0.3", features = ["SCShareableContent", "SCStream", "SCScreenshotManager", "SCError", "dispatch2"] }
+objc2-av-foundation = { version = "0.3", features = ["AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings", "AVAudioSettings"] }
+objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMTime", "CMFormatDescription"] }
+objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVBase", "CVBuffer", "CVReturn"] }
+objc2-service-management = { version = "0.3", features = ["SMAppService"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+tray-icon = "0.28"
+global-hotkey = "0.11"
 
 [features]
-default = ["grim", "freeze"]
-grim = ["grim-rs"]
-freeze = [
-  "grim-rs",
-  "wayland-client",
-  "wayland-protocols",
-  "wayland-protocols-wlr",
-  "memmap2",
-]
+# Release/CI: link minimal static FFmpeg from packaging/ffmpeg (set FFMPEG_DIR).
+static-ffmpeg = ["ffmpeg-next/static"]
 
 [patch.crates-io]
 xattr = { path = "patches/xattr-0.2.3" }
 gpui = { path = "patches/gpui-0.2.2" }
+
+[profile.dev.package.hyshot-kernels]
+opt-level = 3
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

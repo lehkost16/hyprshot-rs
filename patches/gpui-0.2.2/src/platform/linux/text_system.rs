@@ -6,8 +6,9 @@ use crate::{
 use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
-    Attrs, AttrsList, CacheKey, Family, Font as CosmicTextFont, FontFeatures as CosmicFontFeatures,
-    FontSystem, ShapeBuffer, ShapeLine, SwashCache,
+    Attrs, AttrsList, CacheKey, Fallback, Family, Font as CosmicTextFont,
+    FontFeatures as CosmicFontFeatures, FontSystem, PlatformFallback, ShapeBuffer, ShapeLine,
+    SwashCache, fontdb,
 };
 
 use itertools::Itertools;
@@ -17,7 +18,174 @@ use pathfinder_geometry::{
     vector::{Vector2F, Vector2I},
 };
 use smallvec::SmallVec;
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+use unicode_script::Script;
+
+struct SystemFontconfig {
+    primary: Option<&'static str>,
+    common: &'static [&'static str],
+    han: &'static [&'static str],
+    font_files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct SystemFontconfigFallback(&'static SystemFontconfig);
+
+impl Fallback for SystemFontconfigFallback {
+    fn common_fallback(&self) -> &[&'static str] {
+        self.0.common
+    }
+
+    fn forbidden_fallback(&self) -> &[&'static str] {
+        PlatformFallback.forbidden_fallback()
+    }
+
+    fn script_fallback(&self, script: Script, locale: &str) -> &[&'static str] {
+        match script {
+            Script::Han | Script::Bopomofo => self.0.han,
+            _ => PlatformFallback.script_fallback(script, locale),
+        }
+    }
+}
+
+fn query_fc_entries(pattern: &str, max: usize) -> Vec<(String, PathBuf)> {
+    let std::result::Result::Ok(output) = std::process::Command::new("fc-match")
+        .args(["-s", "--format=%{family[0]}\t%{file}\n", pattern])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let std::result::Result::Ok(stdout) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let Some((family_raw, file_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let family = family_raw.trim();
+        let file = file_raw.trim();
+        if family.is_empty() || file.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(file);
+        if !entries
+            .iter()
+            .any(|(f, p): &(String, PathBuf)| f == family && p == &path)
+        {
+            entries.push((family.to_string(), path));
+            if entries.len() >= max {
+                break;
+            }
+        }
+    }
+    entries
+}
+
+fn collect_unique_families_and_paths(
+    entries: Vec<(String, PathBuf)>,
+    font_files: &mut Vec<PathBuf>,
+) -> Vec<String> {
+    let mut families = Vec::new();
+    for (family, path) in entries {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+        if !font_files.contains(&path) {
+            font_files.push(path);
+        }
+    }
+    families
+}
+
+fn leak_family_list(mut dynamic: Vec<String>, tail: &[&'static str]) -> &'static [&'static str] {
+    let mut out: Vec<&'static str> = Vec::with_capacity(dynamic.len() + tail.len());
+    for name in dynamic.drain(..) {
+        out.push(Box::leak(name.into_boxed_str()));
+    }
+    for &fallback in tail {
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    Box::leak(out.into_boxed_slice())
+}
+
+fn han_lang_for_locale(locale: &str) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    if lower.starts_with("ja") {
+        "ja"
+    } else if lower.starts_with("ko") {
+        "ko"
+    } else if lower.starts_with("zh-tw") || lower.starts_with("zh_tw") {
+        "zh-tw"
+    } else if lower.starts_with("zh-hk") || lower.starts_with("zh_hk") {
+        "zh-hk"
+    } else {
+        "zh-cn"
+    }
+}
+
+fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
+    static SYSTEM_FC: OnceLock<SystemFontconfig> = OnceLock::new();
+    SYSTEM_FC.get_or_init(|| {
+        let mut font_files = Vec::new();
+        let sans = collect_unique_families_and_paths(
+            query_fc_entries("sans-serif", 8),
+            &mut font_files,
+        );
+        let common = leak_family_list(sans, PlatformFallback.common_fallback());
+        let primary = common.first().copied();
+
+        for pattern in [
+            "sans-serif:weight=medium",
+            "sans-serif:weight=semibold",
+            "sans-serif:weight=bold",
+        ] {
+            let _ = collect_unique_families_and_paths(
+                query_fc_entries(pattern, 2),
+                &mut font_files,
+            );
+        }
+        let _ = collect_unique_families_and_paths(
+            query_fc_entries("monospace", 4),
+            &mut font_files,
+        );
+
+        let han_query = format!("sans-serif:lang={}", han_lang_for_locale(locale));
+        let han_dynamic = collect_unique_families_and_paths(
+            query_fc_entries(&han_query, 6),
+            &mut font_files,
+        );
+        let han = leak_family_list(
+            han_dynamic,
+            PlatformFallback.script_fallback(Script::Han, locale),
+        );
+        let han_bold_query = format!("sans-serif:lang={}:weight=bold", han_lang_for_locale(locale));
+        let _ = collect_unique_families_and_paths(
+            query_fc_entries(&han_bold_query, 2),
+            &mut font_files,
+        );
+        let _ = collect_unique_families_and_paths(
+            query_fc_entries("emoji", 2),
+            &mut font_files,
+        );
+
+        SystemFontconfig {
+            primary,
+            common,
+            han,
+            font_files,
+        }
+    })
+}
 
 pub(crate) struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
 
@@ -42,6 +210,7 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
+    full_system_fonts_loaded: bool,
 }
 
 struct LoadedFont {
@@ -52,8 +221,27 @@ struct LoadedFont {
 
 impl CosmicTextSystem {
     pub(crate) fn new() -> Self {
-        // todo(linux) make font loading non-blocking
-        let mut font_system = FontSystem::new();
+        let mut db = fontdb::Database::new();
+        let locale = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_else(|_| "en-US".to_string());
+        let fc = system_fontconfig(&locale);
+        for path in &fc.font_files {
+            let _ = db.load_font_file(path);
+        }
+        let full_system_fonts_loaded = db.is_empty();
+        if full_system_fonts_loaded {
+            db.load_system_fonts();
+        }
+        db.set_monospace_family("Noto Sans Mono");
+        db.set_sans_serif_family(fc.primary.unwrap_or("Open Sans"));
+        db.set_serif_family("DejaVu Serif");
+        let font_system = FontSystem::new_with_locale_and_db_and_fallback(
+            locale,
+            db,
+            SystemFontconfigFallback(fc),
+        );
 
         Self(RwLock::new(CosmicTextSystemState {
             font_system,
@@ -61,6 +249,7 @@ impl CosmicTextSystem {
             scratch: ShapeBuffer::default(),
             loaded_fonts: Vec::new(),
             font_ids_by_family_cache: HashMap::default(),
+            full_system_fonts_loaded,
         }))
     }
 }
@@ -212,16 +401,31 @@ impl CosmicTextSystemState {
         name: &str,
         features: &FontFeatures,
     ) -> Result<SmallVec<[FontId; 4]>> {
-        // TODO: Determine the proper system UI font.
-        let name = crate::text_system::font_name_with_fallbacks(name, "IBM Plex Sans");
+        // Resolve Linux system UI font via Fontconfig instead of hardcoding IBM Plex Sans.
+        let system_font = system_fontconfig(self.font_system.locale())
+            .primary
+            .unwrap_or("IBM Plex Sans");
+        let name = crate::text_system::font_name_with_fallbacks(name, system_font);
 
-        let families = self
+        let mut families = self
             .font_system
             .db()
             .faces()
             .filter(|face| face.families.iter().any(|family| *name == family.0))
             .map(|face| (face.id, face.post_script_name.clone()))
             .collect::<SmallVec<[_; 4]>>();
+
+        if families.is_empty() && !self.full_system_fonts_loaded {
+            self.font_system.db_mut().load_system_fonts();
+            self.full_system_fonts_loaded = true;
+            families = self
+                .font_system
+                .db()
+                .faces()
+                .filter(|face| face.families.iter().any(|family| *name == family.0))
+                .map(|face| (face.id, face.post_script_name.clone()))
+                .collect::<SmallVec<[_; 4]>>();
+        }
 
         let mut loaded_font_ids = SmallVec::new();
         for (font_id, postscript_name) in families {

@@ -1,18 +1,35 @@
+mod gif_encode;
+#[cfg(target_os = "linux")]
+pub(crate) mod input_overlay;
+#[cfg(target_os = "macos")]
+#[path = "../macos/input_overlay.rs"]
+pub(crate) mod input_overlay;
+#[allow(dead_code)]
+pub(crate) mod input_tracker;
+#[cfg(target_os = "linux")]
+pub(crate) mod libav_sink;
+pub(crate) mod sink;
+#[cfg(target_os = "linux")]
+pub(crate) mod worker;
+#[cfg(target_os = "macos")]
+#[path = "../macos/record_worker.rs"]
+pub(crate) mod worker;
+
 use anyhow::{Context, Result};
 use chrono::Local;
 use notify_rust::Notification;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use crate::capture_session::{self, Phase, Session, SessionLock};
-use crate::cli::Args;
 use crate::config;
-use crate::selector;
+
+pub(crate) use input_overlay::{InputOverlayOptions, run_input_overlay};
+pub(crate) use worker::{RecordWorkerOptions, run_record_worker};
 
 fn state_file_path() -> Result<PathBuf> {
     capture_session::state_path("record.json")
@@ -25,39 +42,58 @@ struct RecordState {
     recording_path: String,
     #[serde(default)]
     temp_video_path: Option<String>,
+    #[serde(default)]
+    gif_fps: Option<u32>,
+    #[serde(default)]
+    gif_quality: Option<String>,
+    #[serde(default)]
+    after_save: Option<String>,
 }
 
-pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
-    let debug = args.debug;
-    let silent = args.silent || !config.capture.notification;
-    let notif_timeout = args
-        .notif_timeout
-        .unwrap_or(config.capture.notification_timeout);
+pub fn handle_record(
+    debug: bool,
+    config: &config::Config,
+    preselected: Option<crate::geometry::Geometry>,
+) -> Result<()> {
+    let silent = !config.capture.notification;
+    let notif_timeout = config.capture.notification_timeout;
 
     let state_file = state_file_path()?;
     let _lock = SessionLock::acquire(&state_file)?;
-    // Anything still journaled here belongs to a session whose state file is
-    // gone; it can no longer be stopped by pressing the hotkey.
-    crate::capture_session::reap_orphans(&state_file, debug);
 
-    // Check if recording is already active
-    if state_file.exists() {
-        // Read state
-        let state_data =
-            fs::read_to_string(&state_file).context("Failed to read record state file")?;
-        // A truncated or stale state file must not wedge the hotkey forever:
-        // without this the same unparseable file is re-read on every press and
-        // the command dies before it can ever start a new recording.
-        let mut state: RecordState = match serde_json::from_str(&state_data) {
-            Ok(state) => state,
-            Err(error) => {
+    // Check if a live recording session is active; stale state files whose
+    // processes have already exited are cleared so a new recording can start.
+    let active_state: Option<RecordState> = if state_file.exists() {
+        match fs::read_to_string(&state_file)
+            .ok()
+            .and_then(|data| serde_json::from_str::<RecordState>(&data).ok())
+        {
+            Some(state) if state.session.is_any_process_alive() => Some(state),
+            Some(stale) => {
+                if debug {
+                    eprintln!(
+                        "Clearing stale record state (processes already exited): {}",
+                        stale.recording_path
+                    );
+                }
+                stale.session.reap_helpers();
+                crate::capture_session::reap_orphans(&state_file, debug);
                 let _ = fs::remove_file(&state_file);
-                return Err(error).context(
-                    "Record state was unreadable and has been cleared; run record again",
-                );
+                if fs::metadata(&stale.recording_path).is_ok_and(|m| m.len() == 0) {
+                    let _ = fs::remove_file(&stale.recording_path);
+                }
+                None
             }
-        };
+            None => {
+                let _ = fs::remove_file(&state_file);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
+    if let Some(mut state) = active_state {
         if debug {
             eprintln!("Stopping recording: {:?}", state);
         }
@@ -72,42 +108,44 @@ pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
         capture_session::write_state(&state_file, &state)?;
         if let Err(error) = finalize_recording(&state) {
             // Failure ends the session, same as longshot: finalizing the same
-            // file again would fail identically. The raw recording is kept so
-            // it can still be recovered by hand.
+            // file again would fail identically. Rename the hidden dotfile so
+            // the raw recording stays visible in file managers.
             let _ = fs::remove_file(&state_file);
             let _ = crate::capture_session::clear_journal(&state_file);
+            let kept = salvage_failed_recording(Path::new(&state.recording_path));
             if !silent {
                 let _ = Notification::new()
                     .summary("录屏保存失败")
-                    .body(&format!("{}\n原始录像保留于: {}", error, state.recording_path))
+                    .body(&format!("{error}\n原始录像保留于: {}", kept.display()))
                     .timeout(notif_timeout as i32)
                     .appname("Hyshot")
                     .show();
             }
-            return Err(error).context(format!(
-                "Raw recording retained at {}",
-                state.recording_path
-            ));
+            return Err(error).context(format!("Raw recording retained at {}", kept.display()));
         }
         fs::remove_file(&state_file).context("Cannot remove completed recording state")?;
         // Session is fully over; nothing is left to reap.
         let _ = crate::capture_session::clear_journal(&state_file);
         let final_path = &state.video_path;
+        let after_save = state
+            .after_save
+            .as_deref()
+            .unwrap_or(&config.record.after_save);
         let mut copied = None;
-        if config.record.after_save.eq_ignore_ascii_case("copy") {
-            copied = Some(copy_path(final_path));
-        } else if config.record.after_save.eq_ignore_ascii_case("open") {
+        if after_save.eq_ignore_ascii_case("copy") {
+            copied = Some(copy_file(Path::new(final_path)));
+        } else if after_save.eq_ignore_ascii_case("open") {
             crate::save::open_path(Path::new(final_path));
         }
         if !silent {
             let copy_suffix = match copied {
-                Some(true) => "\n路径已复制到剪贴板",
+                Some(true) => "\n文件已复制到剪贴板",
                 Some(false) => "\n剪贴板复制失败",
                 None => "",
             };
             let body = format!("视频已保存至: {}{}", final_path, copy_suffix);
             crate::save::spawn_notification_with_actions(
-                if state.temp_video_path.is_some() {
+                if state.gif_fps.is_some() {
                     "GIF已生成".to_string()
                 } else {
                     "录屏已完成".to_string()
@@ -125,12 +163,28 @@ pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
 
         Ok(())
     } else {
+        // Reap any orphaned recorder/overlay left without a state file before starting fresh.
+        crate::capture_session::reap_orphans(&state_file, debug);
+
         // Start recording
-        let save_dir = config::get_recordings_dir(args.output_folder.clone(), config, debug)?;
+        let save_dir = config::get_recordings_dir(config, debug)?;
         let save_dir = config::ensure_directory(&save_dir.to_string_lossy())?;
 
-        // Select region
-        let geometry = selector::select_region(debug)?;
+        // Select region via Smart Capture (or use pre-selected region)
+        let (geometry, effective_config) = match preselected {
+            Some(geo) => (geo, config.clone()),
+            None => {
+                let Some(picked) = crate::capture_studio::pick_region_via_studio(
+                    hyshot_editor::CaptureMode::Record,
+                    config,
+                )?
+                else {
+                    return Ok(());
+                };
+                picked
+            }
+        };
+        let rec_cfg = &effective_config.record;
 
         // Query the monitor containing the selected region, so the overlay border
         // is drawn in the same output coordinate space as the recording.
@@ -140,65 +194,51 @@ pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
         let filename = format!(
             "record_{}.{}",
             Local::now().format("%Y-%m-%d-%H%M%S-%3f"),
-            config.record.format
+            rec_cfg.format
         );
         let video_path = save_dir.join(filename);
         let video_path_str = video_path.to_string_lossy().to_string();
 
-        let is_gif = config.record.format == "gif";
-        let codec = config.record.resolved_codec();
-        let bitrate = config.record.resolved_bitrate();
-        let intermediate_ext = if matches!(codec, "vp9" | "vp8" | "av1") {
-            "webm"
+        let is_gif = hyshot_editor::is_gif_format(&rec_cfg.format);
+        let capture_fps = if is_gif {
+            hyshot_editor::effective_gif_fps(rec_cfg.fps)
         } else {
-            "mp4"
+            rec_cfg.fps
         };
-        let recording_path = runtime_recording_path(&video_path, intermediate_ext)?;
+        // GIF containers carry no audio track, so never attach audio capture.
+        let capture_audio = rec_cfg.audio && !is_gif;
+        let bitrate = rec_cfg.resolved_bitrate();
+        let format_key = if is_gif { "gif" } else { "mp4" };
+        let recording_path = runtime_recording_path(&video_path, format_key)?;
         let record_path_str = recording_path.to_string_lossy().to_string();
+        let poster_path = (!is_gif)
+            .then(|| hyshot_editor::video_poster_path(&video_path))
+            .flatten();
 
         if debug {
             eprintln!(
-                "Starting screen recording. Target File: {}, Recording File: {}, Region: {:?}, Scale: {}, Codec: {}, Bitrate: {}",
-                video_path_str, record_path_str, geometry, scale, codec, bitrate
+                "Starting screen recording. Target File: {}, Recording File: {}, Region: {:?}, Scale: {}, Format: {}, Bitrate: {}, FPS: {}",
+                video_path_str, record_path_str, geometry, scale, format_key, bitrate, capture_fps
             );
         }
 
-        // Spawn wl-screenrec with configured parameters
-        let fps_arg = config.record.fps.to_string();
-        let geom_str = format!(
-            "{},{} {}x{}",
-            geometry.x, geometry.y, geometry.width, geometry.height
-        );
-
-        let mut cmd = Command::new("wl-screenrec");
-        cmd.arg("-g")
-            .arg(&geom_str)
-            .arg("-f")
-            .arg(&record_path_str)
-            .arg("--max-fps")
-            .arg(&fps_arg)
-            .arg("--bitrate")
-            .arg(bitrate);
-
-        if config.record.hide_cursor {
-            cmd.arg("--no-cursor");
-        }
-
-        if config.record.hwaccel == "none" {
-            cmd.arg("--no-hw");
-        }
-
-        cmd.arg("--codec").arg(codec);
-
-        if config.record.audio {
-            cmd.arg("--audio");
-        }
-
-        cmd.args(&config.record.command_args);
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-
+        let cmd = build_record_worker_command(
+            &recording_path,
+            &geometry,
+            &monitor_info,
+            capture_fps,
+            format_key,
+            &rec_cfg.quality,
+            poster_path.as_deref(),
+            bitrate,
+            rec_cfg.hide_cursor,
+            !is_gif,
+            capture_audio,
+            debug,
+        )?;
         let capture = crate::capture_session::StartedCapture::start(
             cmd,
+            &recording_path,
             &geometry,
             &monitor_info,
             crate::capture_session::CaptureKind::Record,
@@ -207,22 +247,65 @@ pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
         let session = capture.session()?;
 
         // Write state file
-        let state = RecordState {
+        let mut state = RecordState {
             session,
             video_path: video_path_str,
             recording_path: record_path_str.clone(),
-            temp_video_path: if is_gif { Some(record_path_str) } else { None },
+            temp_video_path: None,
+            gif_fps: is_gif.then_some(capture_fps),
+            gif_quality: is_gif.then(|| rec_cfg.quality.clone()),
+            after_save: Some(rec_cfg.after_save.clone()),
         };
         // Journal the identities before committing: once the state file is the
         // only owner, losing it would orphan two processes with no way back.
         crate::capture_session::journal_processes(&state_file, &state.session)?;
         capture.commit(&state_file, &state)?;
+        let pill = crate::capture_session::spawn_control_pill(
+            crate::capture_session::CaptureKind::Record,
+            &state_file,
+            None,
+            &geometry,
+            &monitor_info,
+            debug,
+        );
+        if pill.is_some() {
+            state.session.attach_pill(pill);
+        }
+        let mut input_overlay_warning = false;
+        if rec_cfg.show_keys {
+            if input_overlay::is_evdev_readable() {
+                let input_ov = crate::capture_session::spawn_input_overlay(
+                    &geometry,
+                    &monitor_info,
+                    &rec_cfg.keys_position,
+                    debug,
+                );
+                if input_ov.is_some() {
+                    state.session.attach_input_overlay(input_ov);
+                }
+            } else {
+                input_overlay_warning = true;
+            }
+        }
+        if state.session.is_any_process_alive() {
+            let _ = crate::capture_session::journal_processes(&state_file, &state.session);
+            let _ = capture_session::write_state(&state_file, &state);
+        }
 
         // Send starting notification
         if !silent {
+            let body = if input_overlay_warning {
+                if cfg!(target_os = "macos") {
+                    "再次触发快捷键或点击控制条完成\n提示：缺少「输入监控」权限，键位显示未启用"
+                } else {
+                    "再次触发快捷键或点击控制条完成\n提示：缺少 /dev/input 权限，键位显示未启用（需加入 input 组）"
+                }
+            } else {
+                "再次触发快捷键或点击控制条完成"
+            };
             let _ = Notification::new()
-                .summary("🎥 录屏中")
-                .body("再次运行命令停止录像")
+                .summary("屏幕录制中")
+                .body(body)
                 .timeout(notif_timeout as i32)
                 .appname("Hyshot")
                 .show();
@@ -230,6 +313,95 @@ pub fn handle_record(args: &Args, config: &config::Config) -> Result<()> {
 
         Ok(())
     }
+}
+
+pub fn abort_record(silent: bool, notif_timeout: u32) -> Result<()> {
+    let state_file = state_file_path()?;
+    let _lock = SessionLock::acquire(&state_file)?;
+    if !state_file.exists() {
+        return Ok(());
+    }
+    if let Ok(data) = fs::read_to_string(&state_file)
+        && let Ok(mut state) = serde_json::from_str::<RecordState>(&data)
+    {
+        let _ = state.session.stop();
+        let _ = fs::remove_file(&state.recording_path);
+    }
+    let _ = fs::remove_file(&state_file);
+    let _ = crate::capture_session::clear_journal(&state_file);
+    if !silent {
+        let _ = Notification::new()
+            .summary("已取消录屏")
+            .body("临时录像已清理")
+            .timeout(notif_timeout as i32)
+            .appname("Hyshot")
+            .show();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_record_worker_command(
+    output: &Path,
+    geometry: &crate::geometry::Geometry,
+    monitor: &crate::compositor::MonitorInfo,
+    fps: u32,
+    format: &str,
+    quality: &str,
+    poster: Option<&Path>,
+    bitrate: &str,
+    no_cursor: bool,
+    hw: bool,
+    audio: bool,
+    debug: bool,
+) -> Result<Command> {
+    let exe = std::env::current_exe().context("Cannot locate current hyshot binary")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("record-worker")
+        .arg("--output")
+        .arg(output)
+        .arg("--monitor")
+        .arg(&monitor.name)
+        .arg("--x")
+        .arg(geometry.x.to_string())
+        .arg("--y")
+        .arg(geometry.y.to_string())
+        .arg("--w")
+        .arg(geometry.width.to_string())
+        .arg("--h")
+        .arg(geometry.height.to_string())
+        .arg("--ox")
+        .arg(monitor.x.to_string())
+        .arg("--oy")
+        .arg(monitor.y.to_string())
+        .arg("--ow")
+        .arg(monitor.width.to_string())
+        .arg("--oh")
+        .arg(monitor.height.to_string())
+        .arg("--fps")
+        .arg(fps.to_string())
+        .arg("--format")
+        .arg(format)
+        .arg("--quality")
+        .arg(quality)
+        .arg("--bitrate")
+        .arg(bitrate);
+    if let Some(poster_path) = poster {
+        cmd.arg("--poster").arg(poster_path);
+    }
+    if no_cursor {
+        cmd.arg("--no-cursor");
+    }
+    if hw {
+        cmd.arg("--hw");
+    }
+    if audio {
+        cmd.arg("--audio");
+    }
+    if debug {
+        cmd.arg("--debug");
+    }
+    Ok(cmd)
 }
 
 fn runtime_recording_path(final_path: &Path, ext: &str) -> Result<PathBuf> {
@@ -244,15 +416,26 @@ fn runtime_recording_path(final_path: &Path, ext: &str) -> Result<PathBuf> {
     Ok(parent.join(filename))
 }
 
-fn copy_path(path: &str) -> bool {
-    let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() else {
-        return false;
+fn salvage_failed_recording(video: &Path) -> PathBuf {
+    let Some(file_name) = video.file_name().and_then(|n| n.to_str()) else {
+        return video.to_path_buf();
     };
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(path.as_bytes()).is_ok());
-    child.wait().is_ok_and(|status| status.success()) && written
+    let Some(stripped) = file_name.strip_prefix('.') else {
+        return video.to_path_buf();
+    };
+    let Some((stem, ext)) = stripped.rsplit_once(".recording.") else {
+        return video.to_path_buf();
+    };
+    let stamp = stem.strip_prefix("record_").unwrap_or(stem);
+    let target = video.with_file_name(format!("record_failed_{stamp}.{ext}"));
+    match fs::rename(video, &target) {
+        Ok(()) => target,
+        Err(_) => video.to_path_buf(),
+    }
+}
+
+fn copy_file(path: &Path) -> bool {
+    hyshot_editor::clipboard::copy_file_uri_to_clipboard(path).is_ok()
 }
 
 fn finalize_recording(state: &RecordState) -> Result<()> {
@@ -260,49 +443,29 @@ fn finalize_recording(state: &RecordState) -> Result<()> {
         fs::metadata(&state.recording_path)?.len() > 0,
         "Recording is empty"
     );
-    if let Some(source) = &state.temp_video_path {
-        let output = Path::new(&state.video_path);
-        let temporary = tempfile::Builder::new().suffix(".gif").tempfile_in(
-            output
-                .parent()
-                .context("Recording has no output directory")?,
-        )?;
-        let status = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-i"])
-            .arg(source)
-            .args([
-                "-vf",
-                "fps=15,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            ])
-            .arg(temporary.path())
-            .stdout(Stdio::null())
-            .status()
-            .context("Cannot start GIF conversion")?;
-        anyhow::ensure!(status.success(), "GIF conversion failed");
-        anyhow::ensure!(
-            temporary.as_file().metadata()?.len() > 0,
-            "GIF output is empty"
-        );
-        temporary
-            .persist_noclobber(output)
-            .context("Cannot publish GIF; existing files are never overwritten")?;
-        // Publishing succeeded; cleanup must not turn a finished output into a retry.
-        if let Err(error) = fs::remove_file(source) {
-            eprintln!("Cannot remove intermediate recording: {error}");
-        }
-    } else {
-        move_finished_recording(&state.recording_path, &state.video_path)?;
-    }
+    move_finished_recording(&state.recording_path, &state.video_path)?;
     Ok(())
 }
 
 fn move_finished_recording(from: &str, to: &str) -> Result<()> {
-    fs::hard_link(from, to).with_context(|| {
-        format!(
-            "Cannot publish recording '{}' as '{}' without overwriting",
-            from, to
-        )
-    })?;
+    let dst = Path::new(to);
+    anyhow::ensure!(
+        !dst.exists(),
+        "Cannot publish recording '{}' as '{}' without overwriting",
+        from,
+        to
+    );
+    if fs::hard_link(from, to).is_ok() {
+        if let Err(error) = fs::remove_file(from) {
+            eprintln!("Cannot remove intermediate recording: {error}");
+        }
+        return Ok(());
+    }
+    // Fallback for filesystems without hardlink support (FAT32/exFAT/FUSE/cross-device).
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to).with_context(|| format!("Cannot copy recording '{}' to '{}'", from, to))?;
     if let Err(error) = fs::remove_file(from) {
         eprintln!("Cannot remove intermediate recording: {error}");
     }
@@ -342,5 +505,61 @@ mod tests {
             temp_path,
             Path::new("/tmp/videos/.record_2026-08-17-120000.recording.mp4")
         );
+    }
+
+    #[test]
+    fn salvage_failed_recording_renames_hidden_temp_to_visible_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir
+            .path()
+            .join(".record_2026-12-17-120000-000.recording.mp4");
+        fs::write(&hidden, b"raw video").unwrap();
+        let kept = salvage_failed_recording(&hidden);
+        assert!(!hidden.exists());
+        assert_eq!(
+            kept.file_name().and_then(|s| s.to_str()),
+            Some("record_failed_2026-12-17-120000-000.mp4")
+        );
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn build_record_worker_command_forwards_cursor_and_monitor_geometry() {
+        let geo = crate::geometry::Geometry::new(-100, 20, 640, 480).unwrap();
+        let mon = crate::compositor::MonitorInfo {
+            name: "DP-1".to_string(),
+            scale: 1.5,
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let cmd = build_record_worker_command(
+            Path::new("/tmp/out.mp4"),
+            &geo,
+            &mon,
+            60,
+            "mp4",
+            "high",
+            Some(Path::new("/tmp/out.png")),
+            "12 MB",
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.first().map(String::as_str), Some("record-worker"));
+        assert!(args.windows(2).any(|w| w == ["--format", "mp4"]));
+        assert!(args.windows(2).any(|w| w == ["--quality", "high"]));
+        assert!(args.windows(2).any(|w| w == ["--poster", "/tmp/out.png"]));
+        assert!(args.contains(&"--no-cursor".to_string()));
+        assert!(args.contains(&"--hw".to_string()));
+        assert!(!args.contains(&"--audio".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--ox", "-2560"]));
     }
 }

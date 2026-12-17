@@ -1,52 +1,115 @@
-use crate::annotations::{Annotation, StrokeType, ToolKind};
-use crate::clipboard::copy_to_clipboard;
+use crate::annotations::{
+    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolKind,
+    normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
+    tool_size_spec,
+};
+use crate::clipboard::{
+    copy_file_uri_to_clipboard, copy_png_bytes_to_clipboard, copy_to_clipboard,
+    read_image_from_clipboard,
+};
 use crate::config::{EditorPreferences, EditorToolState, ToolSettings};
-use crate::image_save::save_png;
+use crate::image_save::{SavePreferences, save_image_with_prefs};
 use crate::notify;
+use crate::ocr::{self, OcrPreferences};
+use crate::qr;
 use crate::renderer::{
-    fast_copy_rgba_to_pixmap, pixmap_to_render_image, render_annotation, render_composed_image,
+    BeautifyAspect, BeautifyBackdrop, BeautifyConfig, BeautifyPreset, CombineSide,
+    beautify_image_with_config, beautify_layout_metrics, combine_images,
+    decode_animated_render_image, fast_copy_rgba_to_pixmap, pixmap_to_render_image,
+    pixmap_to_rgba_image, render_annotation, render_annotation_selection, render_composed_image,
+    rgba_to_render_image,
 };
-use crate::ui::layout::{dock_layout, DockLayout};
+use crate::ui::layout::{BEAUTIFY_INSPECTOR_WIDTH, DockLayout, dock_layout_with_inspector};
+use crate::ui::primitives::{
+    PillTone, hairline_divider, inspector_section_label, segmented_pill, segmented_trough,
+    studio_pill_button,
+};
 use crate::ui::text_input::{TextEditor, TextEditorEvent};
+use crate::ui::theme::{self, StudioTheme};
+use crate::wayland_drag;
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, size, svg, App, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollWheelEvent, Window,
+    App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    RenderImage, ScrollWheelEvent, Window, div, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, rgba, size, svg,
 };
-use image::RgbaImage;
-use std::path::PathBuf;
+use hyshot_core::ImageDocument;
+use image::{RgbaImage, imageops};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
+
+#[derive(Clone)]
+struct EditorSnapshot {
+    base_image: Arc<RgbaImage>,
+    annotations: Vec<Annotation>,
+}
 
 pub struct EditorView {
     focus_handle: FocusHandle,
     base_image: Arc<RgbaImage>,
     committed_pixmap: Pixmap,
     cached_render_image: Arc<RenderImage>,
+    animated_source: Option<(Arc<RgbaImage>, Arc<RenderImage>)>,
+    image_generation: u64,
     cache_dirty: bool,
     annotations: Vec<Annotation>,
-    redo_stack: Vec<Annotation>,
+    undo_stack: Vec<EditorSnapshot>,
+    redo_stack: Vec<EditorSnapshot>,
     current_drawing: Option<Annotation>,
 
     // Tool & appearance state
+    theme: StudioTheme,
     active_tool: Option<ToolKind>,
+    preferred_shape: ToolKind,
+    preferred_connector: ToolKind,
+    selected_annotation: Option<usize>,
+    dragging_handle: Option<AnnotationHandle>,
+    dragging_annotation: Option<Point<f32>>,
+    drag_annotation_snapshot_taken: bool,
+    last_nudge_at: Option<(usize, Instant)>,
+    editing_text_index: Option<usize>,
+    beautify_enabled: bool,
+    beautify_config: BeautifyConfig,
+    beautify_backdrop: Option<((u32, u32, BeautifyConfig), BeautifyBackdrop)>,
+    combine_bar_open: bool,
     current_color: [u8; 4],
     stroke_width: f32,
     is_filled: bool,
+    arrow_style: ArrowStyle,
     marker_straight_mode: bool,
 
     text_editor: Entity<TextEditor>,
     is_text_typing: bool,
     text_origin: Point<f32>,
 
-    // Window Zoom (Scales image and resizes the floating window)
+    // Window Zoom (1.0 = 100% = 1:1 physical pixels on the active display) & Pin ergonomics
     zoom: f32,
     initial_zoom: f32,
+    pin_opacity: f32,
+    click_through_locked: bool,
+    display_scale: f32,
+    has_initial_compositor_scale: bool,
+    last_window_scale: Option<f32>,
     toolbar_visible: bool,
+    context_menu_pos: Option<Point<f32>>,
+    qr_available: bool,
+    ocr_available: bool,
+    source_path: Option<PathBuf>,
+    sibling_files: Vec<PathBuf>,
+    sibling_index: Option<usize>,
+    screen_size: (f32, f32),
+    status_banner: Option<(String, bool)>,
+    status_gen: u64,
+    needs_resize: bool,
 
     output_dir: PathBuf,
     pub preferences: EditorPreferences,
     pub tool_state: EditorToolState,
+    save_preferences: SavePreferences,
+    ocr_preferences: OcrPreferences,
     final_tool_state: Option<Arc<Mutex<EditorToolState>>>,
     notifications: bool,
     notification_timeout: u32,
@@ -59,15 +122,21 @@ impl Focusable for EditorView {
 }
 
 impl EditorView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cx: &mut Context<Self>,
         base_image: Arc<RgbaImage>,
+        source_path: Option<PathBuf>,
         output_dir: PathBuf,
         preferences: EditorPreferences,
         tool_state: EditorToolState,
+        save_preferences: SavePreferences,
+        ocr_preferences: OcrPreferences,
         notifications: bool,
         notification_timeout: u32,
         initial_zoom: f32,
+        display_scale: f32,
+        has_initial_compositor_scale: bool,
         final_tool_state: Option<Arc<Mutex<EditorToolState>>>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
@@ -76,53 +145,70 @@ impl EditorView {
         let mut committed_pixmap =
             Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
         fast_copy_rgba_to_pixmap(&base_image, &mut committed_pixmap);
-        let cached_render_image = pixmap_to_render_image(committed_pixmap.clone());
+        let cached_render_image = rgba_to_render_image(&base_image);
+        let (sibling_files, sibling_index) = source_path
+            .as_deref()
+            .map(discover_sibling_images)
+            .unwrap_or_default();
 
-        let default_tool = ToolKind::from_config_value(&preferences.active_tool)
-            .unwrap_or(ToolKind::Rectangle);
-        let active_tool = if preferences.auto_activate_default_tool {
-            Some(default_tool)
+        let configured_tool =
+            ToolKind::from_config_value(&preferences.active_tool).map(normalize_ui_tool);
+        let default_tool = configured_tool.unwrap_or(ToolKind::Rectangle);
+        let preferred_shape = match default_tool {
+            ToolKind::Ellipse | ToolKind::Spotlight => default_tool,
+            _ => ToolKind::Rectangle,
+        };
+        let preferred_connector = if default_tool == ToolKind::Line {
+            ToolKind::Line
         } else {
-            None
+            ToolKind::Arrow
         };
         let marker_straight_mode = preferences.marker_pen_straight_mode;
 
-        // Restore remembered settings for tool if available
-        let (initial_width, initial_color, is_filled) = if let Some(ts) = tool_state.tool_settings.get(default_tool.name()) {
-            let w = ts.stroke_width.unwrap_or(3.0);
-            let c = ts.stroke_color_rgba.unwrap_or([255, 69, 58, 255]);
-            let filled = ts.fill_color_rgba.is_some_and(|f| f[3] > 0);
-            (w, c, filled)
-        } else {
-            (3.0, [255, 69, 58, 255], false)
-        };
+        let (initial_width, initial_color, _) = resolve_tool_defaults(default_tool, &tool_state);
 
-        let text_editor = cx.new(|cx| TextEditor::new(cx));
-        cx.subscribe(&text_editor, |this: &mut EditorView, _, event: &TextEditorEvent, cx| {
-            match event {
-                TextEditorEvent::Commit => {
-                    this.commit_text(cx);
-                }
-                TextEditorEvent::Cancel => {
-                    this.cancel_text(cx);
-                }
-            }
-        }).detach();
+        let text_editor = cx.new(TextEditor::new);
+        cx.subscribe(
+            &text_editor,
+            |this: &mut EditorView, _, event: &TextEditorEvent, cx| match event {
+                TextEditorEvent::Commit => this.commit_text(cx),
+                TextEditorEvent::Cancel => this.cancel_text(cx),
+                TextEditorEvent::Changed => {}
+            },
+        )
+        .detach();
 
         let mut this = Self {
             focus_handle,
             base_image,
             committed_pixmap,
             cached_render_image,
+            animated_source: None,
+            image_generation: 0,
             cache_dirty: false,
             annotations: Vec::new(),
+            undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             current_drawing: None,
 
-            active_tool,
+            theme: StudioTheme::detect(),
+            active_tool: configured_tool,
+            preferred_shape,
+            preferred_connector,
+            selected_annotation: None,
+            dragging_handle: None,
+            dragging_annotation: None,
+            drag_annotation_snapshot_taken: false,
+            last_nudge_at: None,
+            editing_text_index: None,
+            beautify_enabled: false,
+            beautify_config: BeautifyConfig::from_preset(BeautifyPreset::Porcelain),
+            beautify_backdrop: None,
+            combine_bar_open: false,
             current_color: initial_color,
             stroke_width: initial_width,
-            is_filled,
+            is_filled: false,
+            arrow_style: ArrowStyle::Standard,
             marker_straight_mode,
 
             text_editor,
@@ -131,17 +217,81 @@ impl EditorView {
 
             zoom: initial_zoom,
             initial_zoom,
+            pin_opacity: 1.0,
+            click_through_locked: false,
+            display_scale: if display_scale.is_finite() && display_scale > 0.25 {
+                display_scale
+            } else {
+                1.0
+            },
+            has_initial_compositor_scale,
+            last_window_scale: None,
             toolbar_visible: true,
+            context_menu_pos: None,
+            qr_available: qr::is_available(),
+            ocr_available: ocr::is_available_for(&ocr_preferences),
+            source_path,
+            sibling_files,
+            sibling_index,
+            screen_size: (1920.0, 1080.0),
+            status_banner: None,
+            status_gen: 0,
+            needs_resize: false,
 
             output_dir,
             preferences,
             tool_state,
+            save_preferences,
+            ocr_preferences,
             final_tool_state,
             notifications,
             notification_timeout,
         };
         this.save_active_tool_settings();
         this
+    }
+
+    pub fn set_initial_siblings(&mut self, files: Vec<PathBuf>) {
+        if !files.is_empty() {
+            self.sibling_files = files;
+            self.sibling_index = Some(0);
+        }
+    }
+
+    fn show_status(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let token = self.status_gen;
+        self.status_banner = Some((message.into(), is_error));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.status_gen == token {
+                    view.status_banner = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_pinned_initial(&mut self) {
+        self.toolbar_visible = false;
+        self.active_tool = None;
+    }
+
+    pub fn set_initial_animated(&mut self, anim: Arc<RenderImage>) {
+        if anim.frame_count() > 1 {
+            self.animated_source = Some((self.base_image.clone(), anim.clone()));
+            self.cached_render_image = anim;
+            self.cache_dirty = false;
+        }
+    }
+
+    pub fn set_screen_size(&mut self, screen_size: (f32, f32)) {
+        if screen_size.0.is_finite() && screen_size.1.is_finite() {
+            self.screen_size = screen_size;
+        }
     }
 
     pub fn save_active_tool_settings(&mut self) {
@@ -160,28 +310,17 @@ impl EditorView {
                 },
             );
         }
-        if let Some(shared) = &self.final_tool_state {
-            if let Ok(mut lock) = shared.lock() {
-                *lock = self.tool_state.clone();
-            }
+        if let Some(shared) = &self.final_tool_state
+            && let Ok(mut lock) = shared.lock()
+        {
+            *lock = self.tool_state.clone();
         }
     }
 
     pub fn apply_tool_settings(&mut self, tool: ToolKind) {
-        if let Some(ts) = self.tool_state.tool_settings.get(tool.name()) {
-            if let Some(c) = ts.stroke_color_rgba {
-                self.current_color = c;
-            }
-            if tool == ToolKind::Text {
-                self.stroke_width = ts.stroke_width.unwrap_or(18.0).max(14.0);
-            } else {
-                self.stroke_width = 3.0;
-            }
-        } else if tool == ToolKind::Text {
-            self.stroke_width = 18.0;
-        } else {
-            self.stroke_width = 3.0;
-        }
+        let (width, color, _) = resolve_tool_defaults(tool, &self.tool_state);
+        self.stroke_width = width;
+        self.current_color = color;
         self.is_filled = false;
     }
 
@@ -194,56 +333,264 @@ impl EditorView {
         self.set_active_tool(new_tool, window);
     }
 
+    pub fn toggle_shape_group(&mut self, window: &mut Window) {
+        let new_tool = if matches!(
+            self.active_tool,
+            Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
+        ) {
+            None
+        } else {
+            Some(self.preferred_shape)
+        };
+        self.set_active_tool(new_tool, window);
+    }
+
+    pub fn toggle_connector_group(&mut self, window: &mut Window) {
+        let new_tool = if matches!(self.active_tool, Some(ToolKind::Arrow | ToolKind::Line)) {
+            None
+        } else {
+            Some(self.preferred_connector)
+        };
+        self.set_active_tool(new_tool, window);
+    }
+
+    pub fn switch_tool_variant(&mut self, tool: ToolKind, window: &mut Window) {
+        let tool = normalize_ui_tool(tool);
+        self.save_active_tool_settings();
+        match tool {
+            ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
+                self.preferred_shape = tool
+            }
+            ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
+            _ => {}
+        }
+        self.active_tool = Some(tool);
+        // Reload tool's calibrated width so switching variants never leaks sizes across tools.
+        self.stroke_width = resolve_tool_defaults(tool, &self.tool_state).0;
+        self.save_active_tool_settings();
+        self.sync_window_size(window);
+    }
+
+    pub fn adjust_active_tool_size(&mut self, delta_steps: i32, cx: &mut Context<Self>) -> bool {
+        if delta_steps == 0 {
+            return false;
+        }
+        let Some(tool) = self.active_tool else {
+            return false;
+        };
+        if !tool_shows_size_picker(tool) {
+            return false;
+        }
+        let Some(spec) = tool_size_spec(tool) else {
+            return false;
+        };
+        let next = spec.adjust(self.stroke_width, delta_steps);
+        if (next - self.stroke_width).abs() < 1e-3 {
+            return false;
+        }
+        self.stroke_width = next;
+        self.save_active_tool_settings();
+        if self.is_text_typing {
+            let zm = self.zoom;
+            self.text_editor
+                .update(cx, |ed, _| ed.font_size = next * zm);
+        }
+        true
+    }
+
     pub fn set_active_tool(&mut self, new_tool: Option<ToolKind>, window: &mut Window) {
+        let new_tool = new_tool.map(normalize_ui_tool);
         self.save_active_tool_settings();
         self.active_tool = new_tool;
+        self.context_menu_pos = None;
+        if new_tool != Some(ToolKind::Select) {
+            self.selected_annotation = None;
+            self.dragging_handle = None;
+            self.dragging_annotation = None;
+            self.drag_annotation_snapshot_taken = false;
+            self.last_nudge_at = None;
+            self.cache_dirty = true;
+        }
         if let Some(tool) = new_tool {
+            self.combine_bar_open = false;
+            match tool {
+                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
+                    self.preferred_shape = tool
+                }
+                ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
+                _ => {}
+            }
             self.apply_tool_settings(tool);
         }
         self.sync_window_size(window);
     }
 
-    pub fn current_tool_state(&self) -> EditorToolState {
-        let mut state = self.tool_state.clone();
-        if let Some(tool) = self.active_tool {
-            state.tool_settings.insert(
-                tool.name().to_string(),
-                ToolSettings {
-                    stroke_width: Some(self.stroke_width),
-                    stroke_color_rgba: Some(self.current_color),
-                    fill_color_rgba: if self.is_filled {
-                        Some(self.current_color)
-                    } else {
-                        Some([0, 0, 0, 0])
-                    },
-                    font_color_rgba: Some(self.current_color),
-                },
-            );
+    pub fn secondary_toolbar_width(&self) -> f32 {
+        let tool_w = crate::ui::layout::secondary_toolbar_width_for_tool(self.active_tool);
+        if tool_w > 0.0 {
+            tool_w
+        } else if self.active_tool == Some(ToolKind::Select) && self.selected_annotation.is_some() {
+            420.0
+        } else if self.combine_bar_open {
+            392.0
+        } else {
+            0.0
         }
-        state
     }
 
-    pub fn secondary_toolbar_width(&self) -> f32 {
-        crate::ui::layout::secondary_toolbar_width_for_tool(self.active_tool)
+    fn effective_scale(&self) -> f32 {
+        logical_scale_for_display(self.zoom, self.display_scale)
+    }
+
+    /// Returns `(display_w, display_h, card_offset_x, card_offset_y)` in physical image pixels.
+    fn display_pixel_metrics(&self) -> (u32, u32, u32, u32) {
+        let sw = self.base_image.width();
+        let sh = self.base_image.height();
+        if self.beautify_enabled {
+            let (ow, oh, cx, cy, _) = beautify_layout_metrics(sw, sh, self.beautify_config);
+            (ow, oh, cx, cy)
+        } else {
+            (sw, sh, 0, 0)
+        }
     }
 
     pub fn current_dock(&self) -> DockLayout {
-        let img_w = self.base_image.width() as f32 * self.zoom;
-        let img_h = self.base_image.height() as f32 * self.zoom;
+        let (disp_w, disp_h, _, _) = self.display_pixel_metrics();
+        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.display_scale);
         let sec_w = self.secondary_toolbar_width();
-        dock_layout(img_w, img_h, sec_w, self.toolbar_visible)
+        let inspector_w = if self.beautify_enabled {
+            BEAUTIFY_INSPECTOR_WIDTH
+        } else {
+            0.0
+        };
+        dock_layout_with_inspector(
+            img_w,
+            img_h,
+            sec_w,
+            inspector_w,
+            self.toolbar_visible && !self.click_through_locked,
+        )
+    }
+
+    fn apply_click_through_region(&self, window: &mut Window) {
+        crate::window_ext::set_click_through(window, self.click_through_locked);
+        if self.click_through_locked {
+            let dock = self.current_dock();
+            // Keep only the top-right 28x28 unlock badge interactive; the entire image passes clicks through.
+            let rx = (dock.window_width - 36.0).max(0.0);
+            let unlock_rect = Bounds::new(point(px(rx), px(8.0)), size(px(28.0), px(28.0)));
+            window.set_input_region(Some(&[unlock_rect]));
+        } else {
+            window.set_input_region(None);
+        }
+    }
+
+    fn toggle_click_through(&mut self, window: &mut Window) {
+        self.click_through_locked = !self.click_through_locked;
+        self.context_menu_pos = None;
+        if self.click_through_locked {
+            self.active_tool = None;
+        }
+        self.sync_window_size(window);
     }
 
     pub fn sync_window_size(&self, window: &mut Window) {
         let dock = self.current_dock();
         window.resize(size(px(dock.window_width), px(dock.window_height)));
+        self.apply_click_through_region(window);
+    }
+
+    fn begin_drag_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.commit_text(cx);
+        }
+        self.context_menu_pos = None;
+        if self.annotations.is_empty()
+            && !self.beautify_enabled
+            && let Some(path) = self.source_path.as_deref()
+            && path.is_file()
+            && wayland_drag::begin_file_drag(window, path, Some(&self.base_image))
+        {
+            return;
+        }
+        let composed = self.final_export_image(false);
+        let _ = wayland_drag::stage_and_begin_image_drag(window, &composed);
+    }
+
+    fn combine_with_image(&mut self, extra: RgbaImage, side: CombineSide) {
+        self.push_undo_snapshot();
+        let current = if self.annotations.is_empty() {
+            (*self.base_image).clone()
+        } else {
+            render_composed_image(&self.base_image, &self.annotations)
+        };
+        let joined = combine_images(&current, &extra, side, 12);
+        self.base_image = Arc::new(joined);
+        self.animated_source = None;
+        self.annotations.clear();
+        self.selected_annotation = None;
+        self.dragging_handle = None;
+        self.dragging_annotation = None;
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.update_committed();
+        self.needs_resize = true;
+    }
+
+    fn combine_from_file(&mut self, side: CombineSide, cx: &mut Context<Self>) {
+        self.show_status("正在选择拼接图片…", false, cx);
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = rfd::FileDialog::new()
+                        .set_title("选择要拼接的图片")
+                        .add_filter("图片", &["png", "jpg", "jpeg", "webp", "bmp"])
+                        .pick_file()?;
+                    Some(image::open(&path).map(|img| img.to_rgba8()))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match loaded {
+                Some(Ok(rgba)) => {
+                    view.combine_with_image(rgba, side);
+                    view.show_status("已拼接图片", false, cx);
+                }
+                Some(Err(err)) => {
+                    view.show_status(format!("读取图片失败：{err}"), true, cx);
+                }
+                None => {
+                    view.status_banner = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn combine_from_clipboard(&mut self, side: CombineSide, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = read_image_from_clipboard()?;
+                    Some(image::load_from_memory(&bytes).map(|img| img.to_rgba8()))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match loaded {
+                Some(Ok(rgba)) => {
+                    view.combine_with_image(rgba, side);
+                    view.show_status("已从剪贴板拼接", false, cx);
+                }
+                Some(Err(err)) => view.show_status(format!("剪贴板图像无效：{err}"), true, cx),
+                None => view.show_status("剪贴板中没有可用图片", true, cx),
+            });
+        })
+        .detach();
     }
 
     fn update_committed(&mut self) {
         let width = self.base_image.width();
         let height = self.base_image.height();
-        let mut pixmap =
-            Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
+        let mut pixmap = Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
         fast_copy_rgba_to_pixmap(&self.base_image, &mut pixmap);
         for ann in &self.annotations {
             render_annotation(&mut pixmap, &self.base_image, ann);
@@ -252,13 +599,341 @@ impl EditorView {
         self.cache_dirty = true;
     }
 
-    fn rebuild_cache(&mut self) {
-        let mut pixmap = self.committed_pixmap.clone();
-        if let Some(cur) = &self.current_drawing {
-            render_annotation(&mut pixmap, &self.base_image, cur);
+    fn rebuild_cache(&mut self, window: &mut Window) {
+        let show_animated = self.annotations.is_empty()
+            && self.current_drawing.is_none()
+            && self.selected_annotation.is_none()
+            && !self.beautify_enabled;
+        let next_image = if show_animated
+            && let Some((src_base, anim)) = &self.animated_source
+            && Arc::ptr_eq(&self.base_image, src_base)
+        {
+            anim.clone()
+        } else {
+            let mut pixmap = self.committed_pixmap.clone();
+            if let Some(cur) = &self.current_drawing {
+                render_annotation(&mut pixmap, &self.base_image, cur);
+            }
+            if let Some(idx) = self.selected_annotation
+                && let Some(ann) = self.annotations.get(idx)
+            {
+                render_annotation_selection(&mut pixmap, ann, self.display_scale);
+            }
+            if self.beautify_enabled {
+                let composed = pixmap_to_rgba_image(&pixmap);
+                let key = (composed.width(), composed.height(), self.beautify_config);
+                if self
+                    .beautify_backdrop
+                    .as_ref()
+                    .is_none_or(|(k, _)| *k != key)
+                {
+                    self.beautify_backdrop =
+                        BeautifyBackdrop::prepare(key.0, key.1, key.2).map(|b| (key, b));
+                }
+                if let Some((_, backdrop)) = &self.beautify_backdrop {
+                    pixmap_to_render_image(backdrop.compose_pixmap(&composed))
+                } else {
+                    let beautified = beautify_image_with_config(&composed, self.beautify_config);
+                    rgba_to_render_image(&beautified)
+                }
+            } else {
+                self.beautify_backdrop = None;
+                pixmap_to_render_image(pixmap)
+            }
+        };
+        let old = std::mem::replace(&mut self.cached_render_image, next_image);
+        let retained_anim = self
+            .animated_source
+            .as_ref()
+            .is_some_and(|(_, anim)| Arc::ptr_eq(&old, anim))
+            || Arc::ptr_eq(&old, &self.cached_render_image);
+        if !retained_anim {
+            let _ = window.drop_image(old);
         }
-        self.cached_render_image = pixmap_to_render_image(pixmap);
         self.cache_dirty = false;
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        const MAX_UNDO_ITEMS: usize = 48;
+        const MAX_UNDO_BYTES: u64 = 256 * 1024 * 1024;
+        self.undo_stack.push(EditorSnapshot {
+            base_image: self.base_image.clone(),
+            annotations: self.annotations.clone(),
+        });
+        while self.undo_stack.len() > MAX_UNDO_ITEMS {
+            self.undo_stack.remove(0);
+        }
+        // Bound total distinct raster snapshots so repeated rotates/combines cannot exhaust RAM.
+        loop {
+            if self.undo_stack.len() <= 1 {
+                break;
+            }
+            let mut seen = HashSet::new();
+            let mut bytes = 0u64;
+            for snap in &self.undo_stack {
+                let ptr = Arc::as_ptr(&snap.base_image) as usize;
+                if seen.insert(ptr) {
+                    bytes = bytes.saturating_add(snap.base_image.as_raw().len() as u64);
+                }
+            }
+            if bytes <= MAX_UNDO_BYTES {
+                break;
+            }
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn recolor_selected(&mut self, color: [u8; 4]) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let Some(ann) = self.annotations.get(idx) else {
+            return false;
+        };
+        let mut preview = ann.clone();
+        if !preview.set_color(color) {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.annotations[idx] = preview;
+        self.current_color = color;
+        self.update_committed();
+        true
+    }
+
+    fn restyle_selected_arrow(&mut self, style: ArrowStyle) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        let Some(ann) = self.annotations.get(idx) else {
+            return false;
+        };
+        let mut preview = ann.clone();
+        if !preview.set_arrow_style(style) {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.annotations[idx] = preview;
+        self.arrow_style = style;
+        self.update_committed();
+        true
+    }
+
+    fn delete_selected_annotation(&mut self, window: &mut Window) -> bool {
+        let Some(idx) = self.selected_annotation else {
+            return false;
+        };
+        if idx >= self.annotations.len() {
+            self.selected_annotation = None;
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.annotations.remove(idx);
+        self.selected_annotation = None;
+        self.dragging_handle = None;
+        self.dragging_annotation = None;
+        self.last_nudge_at = None;
+        self.update_committed();
+        self.sync_window_size(window);
+        true
+    }
+
+    fn rotate_90_cw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.commit_text(cx);
+        }
+        self.context_menu_pos = None;
+        let composed = render_composed_image(&self.base_image, &self.annotations);
+        self.push_undo_snapshot();
+        self.base_image = Arc::new(imageops::rotate90(&composed));
+        self.animated_source = None;
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.annotations.clear();
+        self.selected_annotation = None;
+        self.dragging_handle = None;
+        self.dragging_annotation = None;
+        self.update_committed();
+        self.sync_window_size(window);
+    }
+
+    fn flip_horizontal(&mut self, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.commit_text(cx);
+        }
+        self.context_menu_pos = None;
+        let composed = render_composed_image(&self.base_image, &self.annotations);
+        self.push_undo_snapshot();
+        self.base_image = Arc::new(imageops::flip_horizontal(&composed));
+        self.animated_source = None;
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.annotations.clear();
+        self.selected_annotation = None;
+        self.dragging_handle = None;
+        self.dragging_annotation = None;
+        self.update_committed();
+    }
+
+    fn scan_qr_code(&mut self, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.commit_text(cx);
+        }
+        self.context_menu_pos = None;
+        let composed = render_composed_image(&self.base_image, &self.annotations);
+        let notifications = self.notifications;
+        let timeout = self.notification_timeout;
+        self.show_status("正在扫描二维码…", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { qr::scan_and_notify(&composed, notifications, timeout) })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Some(text)) => {
+                    let preview: String = text.chars().take(36).collect();
+                    view.show_status(format!("已复制二维码：{preview}"), false, cx);
+                }
+                Ok(None) => view.show_status("未检测到二维码", true, cx),
+                Err(err) => view.show_status(format!("扫码失败：{err}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn recognize_text_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.commit_text(cx);
+        }
+        self.context_menu_pos = None;
+        let composed = render_composed_image(&self.base_image, &self.annotations);
+        let ocr_prefs = self.ocr_preferences.clone();
+        let notifications = self.notifications;
+        let timeout = self.notification_timeout;
+        self.show_status("正在识别文字…", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let lines = ocr::recognize_image_with_prefs(&composed, &ocr_prefs)?;
+                    let joined = lines.join("\n");
+                    if !joined.is_empty() {
+                        let _ = crate::clipboard::copy_text_to_clipboard(&joined);
+                    }
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let tmp_dir = dirs::runtime_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("hyshot");
+                    let _ = std::fs::create_dir_all(&tmp_dir);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &tmp_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    let tmp_path =
+                        tmp_dir.join(format!("hyshot-ocr-{}-{stamp}.txt", std::process::id()));
+                    let wrote = {
+                        use std::io::Write;
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.create_new(true).write(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        opts.open(&tmp_path)
+                            .and_then(|mut f| f.write_all(joined.as_bytes()))
+                            .is_ok()
+                    };
+                    if wrote
+                        && let Ok(exe) = std::env::current_exe()
+                        && let Ok(mut child) = std::process::Command::new(exe)
+                            .args(["ocr-result", "--delete-after", "--file"])
+                            .arg(&tmp_path)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                    {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    Ok::<usize, anyhow::Error>(lines.len())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(count) => view.show_status(format!("OCR 已识别 {count} 行文字"), false, cx),
+                Err(err) => {
+                    if notifications {
+                        notify::send("OCR 识别失败", err.to_string(), "ocr", timeout);
+                    }
+                    view.show_status(format!("OCR 识别失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn switch_sibling(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sibling_files.len() <= 1 {
+            return;
+        }
+        let Some(cur_idx) = self.sibling_index else {
+            return;
+        };
+        let len = self.sibling_files.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+        if next_idx == cur_idx {
+            return;
+        }
+        let target = self.sibling_files[next_idx].clone();
+        let Ok(doc) = ImageDocument::from_file(&target) else {
+            return;
+        };
+        if self.is_text_typing {
+            self.cancel_text(cx);
+        }
+        self.base_image = doc.pixels().clone();
+        self.animated_source =
+            decode_animated_render_image(&target).map(|anim| (self.base_image.clone(), anim));
+        self.image_generation = self.image_generation.wrapping_add(1);
+        self.source_path = Some(target);
+        self.sibling_index = Some(next_idx);
+        self.annotations.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.current_drawing = None;
+        self.selected_annotation = None;
+        self.dragging_annotation = None;
+        self.editing_text_index = None;
+        self.beautify_enabled = false;
+        self.combine_bar_open = false;
+        self.context_menu_pos = None;
+        let scale = self.display_scale.max(0.25);
+        let lw = (self.base_image.width() as f32 / scale).max(1.0);
+        let lh = (self.base_image.height() as f32 / scale).max(1.0);
+        let (_, _, fit_scale) =
+            crate::ui::layout::fit_image_to_screen(lw, lh, self.screen_size.0, self.screen_size.1);
+        self.initial_zoom = fit_scale;
+        self.zoom = fit_scale;
+        self.update_committed();
+        self.rebuild_cache(window);
+        self.sync_window_size(window);
+    }
+
+    fn final_export_image(&self, force_beautify: bool) -> RgbaImage {
+        let composed = render_composed_image(&self.base_image, &self.annotations);
+        if force_beautify || self.beautify_enabled {
+            beautify_image_with_config(&composed, self.beautify_config)
+        } else {
+            composed
+        }
     }
 
     pub fn commit_text(&mut self, cx: &mut Context<Self>) {
@@ -269,17 +944,36 @@ impl EditorView {
         let font_sz = if self.stroke_width >= 12.0 {
             self.stroke_width
         } else {
-            18.0
+            28.0
         };
         let color = self.text_editor.read(cx).color;
-        if !text.is_empty() {
+        if let Some(edit_idx) = self.editing_text_index.take() {
+            if edit_idx < self.annotations.len() {
+                self.push_undo_snapshot();
+                if text.is_empty() {
+                    self.annotations.remove(edit_idx);
+                    self.selected_annotation = None;
+                } else {
+                    self.annotations[edit_idx] = Annotation::Text {
+                        pos: self.text_origin,
+                        text,
+                        color,
+                        font_size: font_sz * self.display_scale,
+                        style: TextStyle::Outlined,
+                    };
+                    self.selected_annotation = Some(edit_idx);
+                }
+                self.update_committed();
+            }
+        } else if !text.is_empty() {
+            self.push_undo_snapshot();
             self.annotations.push(Annotation::Text {
                 pos: self.text_origin,
                 text,
                 color,
-                font_size: font_sz,
+                font_size: font_sz * self.display_scale,
+                style: TextStyle::Outlined,
             });
-            self.redo_stack.clear();
             self.update_committed();
         }
         self.is_text_typing = false;
@@ -290,43 +984,99 @@ impl EditorView {
 
     pub fn cancel_text(&mut self, cx: &mut Context<Self>) {
         self.is_text_typing = false;
+        self.editing_text_index = None;
         self.text_editor.update(cx, |ed, _| ed.reset(""));
         self.cache_dirty = true;
         cx.notify();
     }
 
-    fn to_image_coords(&self, pos: Point<Pixels>) -> Point<f32> {
+    fn to_image_coords(&self, pos: Point<Pixels>, image_x: f32) -> Point<f32> {
         let pos_x: f32 = pos.x.into();
         let pos_y: f32 = pos.y.into();
-        Point::new(pos_x / self.zoom, pos_y / self.zoom)
+        let eff = self.effective_scale();
+        let (_, _, card_x, card_y) = self.display_pixel_metrics();
+        Point::new(
+            (pos_x - image_x) / eff - card_x as f32,
+            pos_y / eff - card_y as f32,
+        )
     }
 
-    pub fn undo(&mut self) {
-        if let Some(last) = self.annotations.pop() {
-            self.redo_stack.push(last);
+    pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.cancel_text(cx);
+        }
+        if let Some(prev) = self.undo_stack.pop() {
+            let old_dims = (self.base_image.width(), self.base_image.height());
+            let cur = EditorSnapshot {
+                base_image: std::mem::replace(&mut self.base_image, prev.base_image),
+                annotations: std::mem::replace(&mut self.annotations, prev.annotations),
+            };
+            self.redo_stack.push(cur);
+            self.selected_annotation = None;
+            self.dragging_handle = None;
+            self.dragging_annotation = None;
+            self.last_nudge_at = None;
+            self.editing_text_index = None;
             self.update_committed();
+            if (self.base_image.width(), self.base_image.height()) != old_dims {
+                self.sync_window_size(window);
+            }
         }
     }
 
-    pub fn redo(&mut self) {
+    pub fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_text_typing {
+            self.cancel_text(cx);
+        }
         if let Some(next) = self.redo_stack.pop() {
-            self.annotations.push(next);
+            let old_dims = (self.base_image.width(), self.base_image.height());
+            let cur = EditorSnapshot {
+                base_image: std::mem::replace(&mut self.base_image, next.base_image),
+                annotations: std::mem::replace(&mut self.annotations, next.annotations),
+            };
+            self.undo_stack.push(cur);
+            self.selected_annotation = None;
+            self.dragging_handle = None;
+            self.dragging_annotation = None;
+            self.last_nudge_at = None;
+            self.editing_text_index = None;
             self.update_committed();
+            if (self.base_image.width(), self.base_image.height()) != old_dims {
+                self.sync_window_size(window);
+            }
         }
     }
 
     pub fn copy_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_with_beautify(false, window, cx);
+    }
+
+    fn copy_with_beautify(
+        &mut self,
+        force_beautify: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_text_typing {
             self.commit_text(cx);
         }
-        let final_image = render_composed_image(&self.base_image, &self.annotations);
-        if let Ok(()) = copy_to_clipboard(&final_image) {
-            if self.notifications {
-                notify::copied(self.notification_timeout);
+        self.context_menu_pos = None;
+        let final_image = self.final_export_image(force_beautify);
+        match copy_to_clipboard(&final_image) {
+            Ok(()) => {
+                if self.notifications {
+                    notify::copied(self.notification_timeout);
+                }
+                if self.preferences.exit_after_copy {
+                    window.remove_window();
+                    cx.quit();
+                } else {
+                    self.show_status("已复制到剪贴板", false, cx);
+                }
             }
-        }
-        if self.preferences.exit_after_copy {
-            window.remove_window();
+            Err(err) => {
+                self.show_status(format!("复制失败：{err}"), true, cx);
+            }
         }
     }
 
@@ -334,55 +1084,91 @@ impl EditorView {
         if self.is_text_typing {
             self.commit_text(cx);
         }
-        let final_image = render_composed_image(&self.base_image, &self.annotations);
-        let mut png_bytes = Vec::new();
-        if final_image
-            .write_to(
-                &mut std::io::Cursor::new(&mut png_bytes),
-                image::ImageFormat::Png,
-            )
-            .is_ok()
-        {
-            if let Ok(saved_path) = save_png(&png_bytes, &self.output_dir) {
-                let _ = copy_to_clipboard(&final_image);
+        self.context_menu_pos = None;
+        let final_image = self.final_export_image(false);
+        match save_image_with_prefs(&final_image, &self.output_dir, &self.save_preferences) {
+            Ok((saved_path, saved_png)) => {
+                let _ = match saved_png {
+                    Some(png) => copy_png_bytes_to_clipboard(&png),
+                    None => copy_to_clipboard(&final_image),
+                };
                 if self.notifications {
                     notify::saved(saved_path.display(), self.notification_timeout);
                 }
+                if self.preferences.exit_after_save {
+                    window.remove_window();
+                    cx.quit();
+                } else {
+                    let name = saved_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("已保存");
+                    self.show_status(format!("已保存 {name}"), false, cx);
+                }
             }
-        }
-        if self.preferences.exit_after_save {
-            window.remove_window();
+            Err(err) => {
+                self.show_status(format!("保存失败：{err}"), true, cx);
+            }
         }
     }
 }
 
-const PALETTE: &[[u8; 4]] = &[
-    [255, 69, 58, 255],   // 鲜红 #ff453a
-    [255, 159, 10, 255],  // 活力橙 #ff9f0a
-    [255, 214, 10, 255],  // 明黄 #ffd60a
-    [48, 209, 88, 255],   // 翠绿 #30d158
-    [100, 210, 255, 255], // 青天蓝 #64d2ff
-    [10, 132, 255, 255],  // 极速蓝 #0a84ff
-    [191, 90, 242, 255],  // 魅紫 #bf5af2
-    [255, 55, 95, 255],   // 玫瑰粉 #ff375f
-    [255, 255, 255, 255], // 纯白 #ffffff
-    [28, 28, 30, 255],    // 深黑 #1c1c1e
-];
-
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.cache_dirty {
-            self.rebuild_cache();
+        let live_scale = window.scale_factor();
+        if live_scale.is_finite() && live_scale > 0.25 {
+            match self.last_window_scale {
+                None => {
+                    // Wait for Wayland fractional-scale delivery before overriding compositor scale.
+                    self.last_window_scale = Some(live_scale);
+                    if !self.has_initial_compositor_scale
+                        && (live_scale - self.display_scale).abs() > 0.01
+                    {
+                        self.display_scale = live_scale;
+                        self.sync_window_size(window);
+                    }
+                }
+                Some(prev) if (live_scale - prev).abs() > 0.01 => {
+                    self.last_window_scale = Some(live_scale);
+                    if (live_scale - self.display_scale).abs() > 0.01 {
+                        self.display_scale = live_scale;
+                        self.sync_window_size(window);
+                    }
+                }
+                _ => {}
+            }
         }
 
-        let img_w = self.base_image.width() as f32 * self.zoom;
-        let img_h = self.base_image.height() as f32 * self.zoom;
+        if self.needs_resize {
+            self.needs_resize = false;
+            self.sync_window_size(window);
+        }
+        if self.cache_dirty {
+            self.rebuild_cache(window);
+        }
+
+        let t = &self.theme;
+        let hover_fill = t.ctl_hover();
+        let accent = t.accent;
+        let eff = self.effective_scale();
+        let (disp_w, disp_h, card_x, card_y) = self.display_pixel_metrics();
+        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.display_scale);
         let dock = self.current_dock();
+        let image_x = dock.image_x;
 
         let active_tool = self.active_tool;
         let cur_color = self.current_color;
         let stroke_width = self.stroke_width;
-        let show_font_size = active_tool == Some(ToolKind::Text);
+        let zoom_pct = (self.zoom * 100.0).round() as i32;
+
+        let show_shape_switch = matches!(
+            active_tool,
+            Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
+        );
+        let show_connector_switch = matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line));
+        let size_spec = active_tool
+            .filter(|&t| tool_shows_size_picker(t))
+            .and_then(tool_size_spec);
         let show_palette = matches!(
             active_tool,
             Some(ToolKind::Rectangle)
@@ -394,13 +1180,24 @@ impl Render for EditorView {
                 | Some(ToolKind::Text)
                 | Some(ToolKind::Badge)
         );
-        let canvas_cursor = if self.active_tool.is_none() || self.active_tool == Some(ToolKind::Select) {
+        let canvas_cursor = if self.dragging_handle.is_some() {
+            CursorStyle::Crosshair
+        } else if self.dragging_annotation.is_some() {
+            CursorStyle::ClosedHand
+        } else if self.active_tool == Some(ToolKind::Select) {
+            CursorStyle::PointingHand
+        } else if self.active_tool.is_none() {
             CursorStyle::OpenHand
         } else if self.active_tool == Some(ToolKind::Text) {
             CursorStyle::IBeam
         } else {
             CursorStyle::Crosshair
         };
+        let opacity_pct = (self.pin_opacity * 100.0).round() as i32;
+        let has_tool_attrs = crate::ui::layout::secondary_toolbar_width_for_tool(active_tool) > 0.0;
+        let show_select_bar =
+            active_tool == Some(ToolKind::Select) && self.selected_annotation.is_some();
+        let show_combine_bar = !has_tool_attrs && !show_select_bar && self.combine_bar_open;
 
         let is_text_typing = self.is_text_typing;
         if !is_text_typing && !self.focus_handle.is_focused(window) {
@@ -415,13 +1212,14 @@ impl Render for EditorView {
             .bg(rgba(0x00000000))
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |_this, _ev: &MouseDownEvent, window, _cx| {
+                cx.listener(move |this, _ev: &MouseDownEvent, window, _cx| {
+                    this.context_menu_pos = None;
                     window.start_window_move();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     if this.current_drawing.is_some() {
                         this.current_drawing = None;
                         this.cache_dirty = true;
@@ -432,132 +1230,135 @@ impl Render for EditorView {
                         this.cancel_text(cx);
                         return;
                     }
+                    if this.selected_annotation.is_some() {
+                        this.selected_annotation = None;
+                        this.dragging_handle = None;
+                        this.dragging_annotation = None;
+                        this.cache_dirty = true;
+                        this.sync_window_size(window);
+                        cx.notify();
+                        return;
+                    }
                     if this.active_tool.is_some() {
                         this.set_active_tool(None, window);
                         cx.notify();
                         return;
                     }
-                    window.remove_window();
+                    let pos = Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
+                    this.context_menu_pos = Some(pos);
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if ev.modifiers.alt
-                        || this.active_tool == Some(ToolKind::Select)
-                        || this.active_tool.is_none()
-                    {
+                    if this.context_menu_pos.is_some() {
+                        this.context_menu_pos = None;
+                        cx.notify();
+                        return;
+                    }
+                    // Double-clicking a pinned image toggles the inline annotation toolbar.
+                    if ev.click_count >= 2 && this.active_tool.is_none() {
+                        this.toolbar_visible = !this.toolbar_visible;
+                        this.sync_window_size(window);
+                        cx.notify();
+                        return;
+                    }
+                    if ev.modifiers.alt || this.active_tool.is_none() {
                         window.start_window_move();
                         return;
                     }
 
-                    let p = this.to_image_coords(ev.position);
+                    let p = this.to_image_coords(ev.position, image_x);
 
                     if this.is_text_typing && this.active_tool != Some(ToolKind::Text) {
                         this.commit_text(cx);
                     }
 
                     match this.active_tool {
-                        Some(ToolKind::Rectangle) => {
-                            this.current_drawing = Some(Annotation::Rectangle {
-                                start: p,
-                                end: p,
-                                color: this.current_color,
-                                width: 3.0,
-                                stroke_type: StrokeType::SolidLine,
-                                fill_color: None,
-                            });
-                        }
-                        Some(ToolKind::Ellipse) => {
-                            this.current_drawing = Some(Annotation::Ellipse {
-                                start: p,
-                                end: p,
-                                color: this.current_color,
-                                width: 3.0,
-                                stroke_type: StrokeType::SolidLine,
-                                fill_color: None,
-                            });
-                        }
-                        Some(ToolKind::Line) => {
-                            this.current_drawing = Some(Annotation::Line {
-                                start: p,
-                                end: p,
-                                color: this.current_color,
-                                width: 3.0,
-                                stroke_type: StrokeType::SolidLine,
-                            });
-                        }
-                        Some(ToolKind::Arrow) => {
-                            this.current_drawing = Some(Annotation::Arrow {
-                                start: p,
-                                end: p,
-                                color: this.current_color,
-                                width: 3.0,
-                            });
-                        }
-                        Some(ToolKind::Freehand) => {
-                            this.current_drawing = Some(Annotation::Freehand {
-                                points: vec![p],
-                                color: this.current_color,
-                                width: 3.0,
-                            });
-                        }
-                        Some(ToolKind::Highlight) => {
-                            this.current_drawing = Some(Annotation::Highlight {
-                                points: vec![p],
-                                color: this.current_color,
-                                width: 6.0,
-                                straight: this.marker_straight_mode,
-                            });
-                        }
-                        Some(ToolKind::Mosaic) => {
-                            this.current_drawing = Some(Annotation::Mosaic {
-                                rect: [p.x, p.y, p.x, p.y],
-                                block_size: 10.0,
-                            });
-                        }
-                        Some(ToolKind::Blur) => {
-                            this.current_drawing = Some(Annotation::Blur {
-                                rect: [p.x, p.y, p.x, p.y],
-                                sigma: 3.0,
-                            });
-                        }
-                        Some(ToolKind::Eraser) => {
-                            this.current_drawing = Some(Annotation::Eraser {
-                                rect: [p.x, p.y, p.x, p.y],
-                            });
+                        Some(ToolKind::Select) => {
+                            let hit_margin = (10.0 / eff).max(8.0);
+                            // Check active selection handles first so corner/endpoint drags win cleanly.
+                            if let Some(sel_idx) = this.selected_annotation
+                                && let Some(ann) = this.annotations.get(sel_idx)
+                                && let Some(handle) = ann.hit_handle(p, (10.0 / eff).max(10.0))
+                            {
+                                this.dragging_handle = Some(handle);
+                                this.dragging_annotation = None;
+                                this.drag_annotation_snapshot_taken = false;
+                                this.last_nudge_at = None;
+                            } else if let Some(idx) =
+                                Annotation::hit_index(&this.annotations, p, hit_margin)
+                            {
+                                if ev.click_count >= 2
+                                    && let Annotation::Text {
+                                        pos,
+                                        text,
+                                        color,
+                                        font_size,
+                                        ..
+                                    } = this.annotations[idx].clone()
+                                {
+                                    let logical_sz =
+                                        (font_size / this.display_scale.max(0.25)).max(12.0);
+                                    let zm = this.zoom;
+                                    this.selected_annotation = Some(idx);
+                                    this.dragging_handle = None;
+                                    this.dragging_annotation = None;
+                                    this.editing_text_index = Some(idx);
+                                    this.is_text_typing = true;
+                                    this.text_origin = pos;
+                                    this.current_color = color;
+                                    this.stroke_width = logical_sz;
+                                    this.text_editor.update(cx, |ed, _| {
+                                        ed.reset(&text);
+                                        ed.color = color;
+                                        ed.font_size = logical_sz * zm;
+                                    });
+                                    this.text_editor.read(cx).focus_handle.focus(window);
+                                    window.prevent_default();
+                                    window.invalidate_character_coordinates();
+                                } else {
+                                    this.selected_annotation = Some(idx);
+                                    this.dragging_handle = None;
+                                    this.dragging_annotation = Some(p);
+                                    this.drag_annotation_snapshot_taken = false;
+                                    this.last_nudge_at = None;
+                                }
+                                this.cache_dirty = true;
+                                this.sync_window_size(window);
+                            } else {
+                                this.selected_annotation = None;
+                                this.dragging_handle = None;
+                                this.dragging_annotation = None;
+                                this.last_nudge_at = None;
+                                this.cache_dirty = true;
+                                this.sync_window_size(window);
+                            }
                         }
                         Some(ToolKind::Badge) => {
-                            let max_existing = this
-                                .annotations
-                                .iter()
-                                .filter_map(|a| match a {
-                                    Annotation::Badge { number, .. } => Some(*number),
-                                    _ => None,
-                                    })
-                                .max()
-                                .unwrap_or(0);
-                            let number = (max_existing + 1).min(99);
+                            this.push_undo_snapshot();
+                            let number = Annotation::next_badge_number(&this.annotations);
                             let badge = Annotation::Badge {
                                 pos: p,
                                 number,
                                 color: this.current_color,
-                                radius: 14.0,
+                                radius: this.stroke_width.clamp(10.0, 36.0) * this.display_scale,
                             };
                             this.annotations.push(badge);
-                            this.redo_stack.clear();
                             this.update_committed();
                         }
                         Some(ToolKind::Text) => {
                             if this.is_text_typing {
                                 this.commit_text(cx);
                             }
+                            this.editing_text_index = None;
                             this.is_text_typing = true;
                             this.text_origin = p;
                             let font_sz = if this.stroke_width >= 12.0 {
                                 this.stroke_width
                             } else {
-                                18.0
+                                28.0
                             };
                             let col = this.current_color;
                             let zm = this.zoom;
@@ -571,45 +1372,62 @@ impl Render for EditorView {
                             window.invalidate_character_coordinates();
                             this.cache_dirty = true;
                         }
-                        _ => {}
+                        Some(tool) => {
+                            this.current_drawing = Annotation::start_drawing_styled(
+                                tool,
+                                p,
+                                this.current_color,
+                                this.stroke_width,
+                                this.is_filled,
+                                this.marker_straight_mode,
+                                this.arrow_style,
+                                SpotlightShape::RoundedRect,
+                                this.display_scale,
+                            );
+                        }
+                        None => {}
                     }
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if this.current_drawing.is_some() {
-                    let p = this.to_image_coords(ev.position);
-                    if let Some(drawing) = &mut this.current_drawing {
-                        match drawing {
-                            Annotation::Rectangle { end, .. }
-                            | Annotation::Ellipse { end, .. }
-                            | Annotation::Line { end, .. }
-                            | Annotation::Arrow { end, .. } => {
-                                *end = p;
-                            }
-                            Annotation::Freehand { points, .. } => {
-                                if points.last().map_or(true, |last| ((last.x - p.x).powi(2) + (last.y - p.y).powi(2)) > 4.0) {
-                                    points.push(p);
-                                }
-                            }
-                            Annotation::Highlight { points, straight, .. } => {
-                                if *straight {
-                                    if points.len() > 1 {
-                                        points.truncate(1);
-                                    }
-                                    points.push(p);
-                                } else if points.last().map_or(true, |last| ((last.x - p.x).powi(2) + (last.y - p.y).powi(2)) > 4.0) {
-                                    points.push(p);
-                                }
-                            }
-                            Annotation::Mosaic { rect, .. }
-                            | Annotation::Blur { rect, .. }
-                            | Annotation::Eraser { rect, .. } => {
-                                rect[2] = p.x;
-                                rect[3] = p.y;
-                            }
-                            _ => {}
+                if let Some(handle) = this.dragging_handle
+                    && let Some(idx) = this.selected_annotation
+                    && idx < this.annotations.len()
+                {
+                    let p = this.to_image_coords(ev.position, image_x);
+                    if !this.drag_annotation_snapshot_taken {
+                        this.push_undo_snapshot();
+                        this.drag_annotation_snapshot_taken = true;
+                    }
+                    this.annotations[idx].drag_handle(handle, p, ev.modifiers.shift);
+                    this.update_committed();
+                    cx.notify();
+                    return;
+                }
+                if let Some(last_p) = this.dragging_annotation
+                    && let Some(idx) = this.selected_annotation
+                    && idx < this.annotations.len()
+                {
+                    let p = this.to_image_coords(ev.position, image_x);
+                    let dx = p.x - last_p.x;
+                    let dy = p.y - last_p.y;
+                    if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                        if !this.drag_annotation_snapshot_taken {
+                            this.push_undo_snapshot();
+                            this.drag_annotation_snapshot_taken = true;
                         }
+                        this.annotations[idx].translate_in_place(dx, dy);
+                        this.dragging_annotation = Some(p);
+                        this.update_committed();
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.current_drawing.is_some() {
+                    let p = this.to_image_coords(ev.position, image_x);
+                    if let Some(drawing) = &mut this.current_drawing {
+                        drawing.update_drawing_constrained(p, ev.modifiers.shift);
                     }
                     this.cache_dirty = true;
                     cx.notify();
@@ -617,37 +1435,70 @@ impl Render for EditorView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _ev: &MouseUpEvent, _, cx| {
+                cx.listener(move |this, _ev: &MouseUpEvent, window, cx| {
+                    if this.dragging_handle.is_some() || this.dragging_annotation.is_some() {
+                        this.dragging_handle = None;
+                        this.dragging_annotation = None;
+                        this.drag_annotation_snapshot_taken = false;
+                        cx.notify();
+                        return;
+                    }
                     if let Some(mut drawing) = this.current_drawing.take() {
-                        match &mut drawing {
-                            Annotation::Mosaic { rect, .. }
-                            | Annotation::Blur { rect, .. }
-                            | Annotation::Eraser { rect, .. } => {
-                                let min_x = rect[0].min(rect[2]);
-                                let min_y = rect[1].min(rect[3]);
-                                let max_x = rect[0].max(rect[2]);
-                                let max_y = rect[1].max(rect[3]);
-                                *rect = [min_x, min_y, max_x, max_y];
-                            }
-                            _ => {}
-                        }
+                        drawing.finalize_drawing();
+                        this.push_undo_snapshot();
                         this.annotations.push(drawing);
-                        this.redo_stack.clear();
                         this.update_committed();
+                        if this.preferences.auto_deactivate_tool_after_draw
+                            && !matches!(
+                                this.active_tool,
+                                Some(ToolKind::Badge | ToolKind::Eraser | ToolKind::Select)
+                            )
+                        {
+                            this.set_active_tool(None, window);
+                        }
                         cx.notify();
                     }
                 }),
             )
             .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
                 let delta = match ev.delta {
-                    gpui::ScrollDelta::Lines(l) => l.y * 0.1,
+                    // GPUI emits SCROLL_LINES (3.0) per mouse wheel detent; 0.04 yields ~12% per step.
+                    gpui::ScrollDelta::Lines(l) => l.y * 0.04,
                     gpui::ScrollDelta::Pixels(p) => {
                         let py: f32 = p.y.into();
                         py * 0.002
                     }
                 };
+                if ev.modifiers.shift {
+                    let dir = if delta > 0.0 {
+                        1
+                    } else if delta < 0.0 {
+                        -1
+                    } else {
+                        0
+                    };
+                    if this.adjust_active_tool_size(dir, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if ev.modifiers.control || ev.modifiers.platform {
+                    let step = if delta > 0.0 {
+                        0.05
+                    } else if delta < 0.0 {
+                        -0.05
+                    } else {
+                        0.0
+                    };
+                    let next = (this.pin_opacity + step).clamp(0.20, 1.0);
+                    if (next - this.pin_opacity).abs() > 1e-4 {
+                        this.pin_opacity = next;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let old_zoom = this.zoom;
-                let new_zoom = (old_zoom * (1.0 + delta)).clamp(0.1, 10.0);
+                let new_zoom = apply_zoom_delta(old_zoom, delta);
                 if (new_zoom - old_zoom).abs() > 1e-4 {
                     this.zoom = new_zoom;
                     this.sync_window_size(window);
@@ -657,43 +1508,59 @@ impl Render for EditorView {
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+                let step = if ev.keystroke.modifiers.shift {
+                    10.0
+                } else {
+                    1.0
+                };
 
                 if ctrl {
                     match key {
-                        // Undo: Ctrl+Z or Ctrl+U
                         "z" | "Z" => {
                             if ev.keystroke.modifiers.shift {
-                                this.redo();
+                                this.redo(window, cx);
                             } else {
-                                this.undo();
+                                this.undo(window, cx);
                             }
                             cx.notify();
                             return;
                         }
                         "u" | "U" => {
-                            this.undo();
+                            this.undo(window, cx);
                             cx.notify();
                             return;
                         }
-                        // Redo: Ctrl+Y or Ctrl+Shift+Z or Ctrl+R
-                        "y" | "Y" | "r" | "R" => {
-                            this.redo();
+                        "y" | "Y" => {
+                            this.redo(window, cx);
                             cx.notify();
                             return;
                         }
-                        // Copy: Ctrl+C
+                        "r" | "R" => {
+                            this.rotate_90_cw(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        "h" | "H" => {
+                            this.flip_horizontal(cx);
+                            cx.notify();
+                            return;
+                        }
                         "c" | "C" => {
                             this.copy_and_quit(window, cx);
                             return;
                         }
-                        // Save: Ctrl+S
                         "s" | "S" => {
                             this.save_and_quit(window, cx);
                             return;
                         }
-                        // Reset Zoom: Ctrl+0
+                        "l" | "L" => {
+                            this.toggle_click_through(window);
+                            cx.notify();
+                            return;
+                        }
                         "0" => {
                             this.zoom = this.initial_zoom;
+                            this.pin_opacity = 1.0;
                             this.sync_window_size(window);
                             cx.notify();
                             return;
@@ -716,29 +1583,130 @@ impl Render for EditorView {
                     }
                 }
 
-                // Tool shortcuts and window control when not typing text
                 if key == "escape" || key == "Escape" {
-                    if this.active_tool.is_some() {
+                    if this.context_menu_pos.is_some() {
+                        this.context_menu_pos = None;
+                        cx.notify();
+                    } else if this.selected_annotation.is_some() {
+                        this.selected_annotation = None;
+                        this.dragging_handle = None;
+                        this.dragging_annotation = None;
+                        this.last_nudge_at = None;
+                        this.cache_dirty = true;
+                        this.sync_window_size(window);
+                        cx.notify();
+                    } else if this.active_tool.is_some() {
                         this.set_active_tool(None, window);
                         cx.notify();
                     } else {
                         window.remove_window();
+                        cx.quit();
                     }
                     return;
                 }
 
-                // Single key tool selection shortcuts
+                if matches!(key, "delete" | "Delete" | "backspace" | "Backspace")
+                    && this.selected_annotation.is_some()
+                {
+                    if this.delete_selected_annotation(window) {
+                        cx.notify();
+                    }
+                    return;
+                }
+
+                if let Some(idx) = this.selected_annotation
+                    && idx < this.annotations.len()
+                    && matches!(
+                        key,
+                        "left"
+                            | "ArrowLeft"
+                            | "right"
+                            | "ArrowRight"
+                            | "up"
+                            | "ArrowUp"
+                            | "down"
+                            | "ArrowDown"
+                    )
+                {
+                    let (dx, dy) = match key {
+                        "left" | "ArrowLeft" => (-step, 0.0),
+                        "right" | "ArrowRight" => (step, 0.0),
+                        "up" | "ArrowUp" => (0.0, -step),
+                        _ => (0.0, step),
+                    };
+                    let s = this.display_scale;
+                    let now = Instant::now();
+                    let should_snapshot = this.last_nudge_at.is_none_or(|(last_idx, at)| {
+                        last_idx != idx || now.duration_since(at) > Duration::from_millis(600)
+                    });
+                    if should_snapshot {
+                        this.push_undo_snapshot();
+                    }
+                    this.last_nudge_at = Some((idx, now));
+                    this.annotations[idx].translate_in_place(dx * s, dy * s);
+                    this.update_committed();
+                    cx.notify();
+                    return;
+                }
+
+                match key {
+                    "e" | "E" => {
+                        this.toolbar_visible = !this.toolbar_visible;
+                        this.sync_window_size(window);
+                        cx.notify();
+                        return;
+                    }
+                    "[" => {
+                        if this.adjust_active_tool_size(-1, cx) {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "]" => {
+                        if this.adjust_active_tool_size(1, cx) {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "1" => {
+                        this.toggle_shape_group(window);
+                        cx.notify();
+                        return;
+                    }
+                    "2" => {
+                        this.toggle_connector_group(window);
+                        cx.notify();
+                        return;
+                    }
+                    "5" => {
+                        this.toggle_tool(ToolKind::Mosaic, window);
+                        cx.notify();
+                        return;
+                    }
+                    "left" | "ArrowLeft" | "pageup" | "PageUp" => {
+                        this.switch_sibling(-1, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    "right" | "ArrowRight" | "pagedown" | "PageDown" => {
+                        this.switch_sibling(1, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+
                 let tool_toggle = match key {
+                    "v" | "V" => Some(ToolKind::Select),
                     "r" | "R" => Some(ToolKind::Rectangle),
-                    "o" | "O" | "e" | "E" => Some(ToolKind::Ellipse),
-                    "l" | "L" => Some(ToolKind::Line),
+                    "o" | "O" => Some(ToolKind::Ellipse),
                     "a" | "A" => Some(ToolKind::Arrow),
-                    "p" | "P" => Some(ToolKind::Freehand),
-                    "h" | "H" => Some(ToolKind::Highlight),
-                    "m" | "M" => Some(ToolKind::Mosaic),
-                    "b" | "B" => Some(ToolKind::Blur),
-                    "t" | "T" => Some(ToolKind::Text),
-                    "n" | "N" => Some(ToolKind::Badge),
+                    "l" | "L" => Some(ToolKind::Line),
+                    "3" | "p" | "P" => Some(ToolKind::Freehand),
+                    "4" | "h" | "H" => Some(ToolKind::Highlight),
+                    "m" | "M" | "b" | "B" => Some(ToolKind::Mosaic),
+                    "6" | "t" | "T" => Some(ToolKind::Text),
+                    "7" | "n" | "N" => Some(ToolKind::Badge),
                     "x" | "X" => Some(ToolKind::Eraser),
                     _ => None,
                 };
@@ -747,34 +1715,82 @@ impl Render for EditorView {
                     cx.notify();
                 }
             }))
+            // Screenshot Canvas with clean hairline, elevation shadow, and Pin opacity
             .child(
                 div()
                     .absolute()
-                    .left(px(0.0))
+                    .left(px(image_x))
                     .top(px(0.0))
                     .w(px(img_w))
                     .h(px(img_h))
-                    .child(
+                    .opacity(self.pin_opacity)
+                    .border_1()
+                    .border_color(t.float_border())
+                    .child({
+                        let anim_flag = u64::from(self.cached_render_image.frame_count() > 1);
+                        let canvas_id = (self.image_generation << 1) | anim_flag;
                         img(self.cached_render_image.clone())
+                            .id(("editor-canvas", canvas_id))
                             .size_full()
-                    ),
+                    }),
             )
+            // Transient in-window status/error banner (save/copy/OCR/QR feedback)
+            .when_some(self.status_banner.as_ref(), |parent, (msg, is_error)| {
+                let (bg, border, fg) = if *is_error {
+                    (
+                        theme::with_alpha(t.danger, 0.94),
+                        rgb(t.danger).into(),
+                        0xFFFFFF,
+                    )
+                } else {
+                    (t.float_surface(), t.float_border(), t.text_primary)
+                };
+                parent.child(
+                    div()
+                        .absolute()
+                        .left(px(image_x + 10.0))
+                        .top(px(10.0))
+                        .max_w(px((img_w - 130.0).max(160.0)))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow(t.float_shadows())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(fg))
+                        .child(msg.clone()),
+                )
+            })
+            // Live inline text input overlay
             .when(self.is_text_typing, |parent| {
-                let x = self.text_origin.x * self.zoom;
-                let y = self.text_origin.y * self.zoom;
+                let x = image_x + (self.text_origin.x + card_x as f32) * eff;
+                let y = (self.text_origin.y + card_y as f32) * eff;
+                // Offset by border (1px) + padding (4px / 2px) so text stays pixel-locked on Enter.
                 parent.child(
                     div()
                         .occlude()
                         .absolute()
-                        .left(px(x))
-                        .top(px(y))
+                        .left(px(x - 5.0))
+                        .top(px(y - 3.0))
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(t.float_surface())
+                        .border_1()
+                        .border_color(rgb(t.accent))
+                        .shadow(t.float_shadows())
                         .child(self.text_editor.clone()),
                 )
             })
-            .when(dock.secondary_visible, |parent| {
+            // Secondary Attribute Bar (tool attributes, selected-object actions, or beautify presets)
+            .when(dock.secondary_visible && has_tool_attrs, |parent| {
+                let tool_badge = active_tool.map(tool_display_label).unwrap_or(("", ""));
                 parent.child(
                     div()
-                        .occlude()
+                        .block_mouse_except_scroll()
                         .absolute()
                         .top(px(dock.secondary_y))
                         .left(px(dock.secondary_x))
@@ -784,104 +1800,911 @@ impl Render for EditorView {
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(10.0))
+                        .gap(px(8.0))
                         .px(px(10.0))
-                        .py(px(4.0))
-                        .bg(rgba(0x262629ff))
+                        .bg(t.float_surface())
                         .border_1()
-                        .border_color(rgba(0x4c4c52ff))
-                        .rounded(px(8.0))
-                        .shadow_lg()
-                        // Font size options for Text tool: 14, 18, 24, 32, 44
-                        .when(show_font_size, |p| {
+                        .border_color(t.float_border())
+                        .rounded(px(10.0))
+                        .shadow(t.card_shadows())
+                        // Active tool label & shortcut
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_primary))
+                                        .child(tool_badge.0),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.ctl_fill())
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.accent))
+                                        .child(tool_badge.1),
+                                ),
+                        )
+                        .child(bar_divider(t))
+                        // Merged shape variant toggle: Rectangle / Ellipse / Spotlight
+                        .when(show_shape_switch, |p| {
                             p.child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(3.0))
-                                    .children([14.0f32, 18.0, 24.0, 32.0, 44.0].iter().map(|&sz| {
-                                        let is_active = (stroke_width - sz).abs() < 1.0;
+                                    .gap(px(4.0))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-rectangle.svg",
+                                        active_tool == Some(ToolKind::Rectangle),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Rectangle, window);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-ellipse.svg",
+                                        active_tool == Some(ToolKind::Ellipse),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Ellipse, window);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "spotlight.svg",
+                                        active_tool == Some(ToolKind::Spotlight),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Spotlight, window);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        // Merged connector variant toggle: Standard / Curved Arrow + Line
+                        .when(show_connector_switch, |p| {
+                            let arrow_style = self.arrow_style;
+                            p.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-arrow.svg",
+                                        active_tool == Some(ToolKind::Arrow)
+                                            && arrow_style != ArrowStyle::Curved,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.arrow_style = ArrowStyle::Standard;
+                                            this.switch_tool_variant(ToolKind::Arrow, window);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "arrow-curved.svg",
+                                        active_tool == Some(ToolKind::Arrow)
+                                            && arrow_style == ArrowStyle::Curved,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.arrow_style = ArrowStyle::Curved;
+                                            this.switch_tool_variant(ToolKind::Arrow, window);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-line.svg",
+                                        active_tool == Some(ToolKind::Line),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Line, window);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        .when(
+                            (show_shape_switch || show_connector_switch)
+                                && (size_spec.is_some() || show_palette),
+                            |p| p.child(bar_divider(t)),
+                        )
+                        // Text-only 3-step visual font size dots (S / M / L)
+                        .when_some(size_spec, |p, spec| {
+                            let dot_sizes = [6.0f32, 9.5, 13.5];
+                            let nearest_idx = spec.nearest_preset_index(stroke_width);
+                            p.child(div().flex().items_center().gap(px(4.0)).children(
+                                spec.presets.into_iter().zip(dot_sizes).enumerate().map(
+                                    |(idx, (w_val, dot_px))| {
+                                        let active = nearest_idx == idx;
                                         div()
+                                            .size(px(28.0))
+                                            .rounded(px(7.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(26.0))
-                                            .h(px(22.0))
-                                            .rounded(px(4.0))
                                             .cursor_pointer()
-                                            .bg(if is_active { rgb(0x0860f2) } else { rgba(0x00000000) })
-                                            .border_1()
-                                            .border_color(if is_active { rgb(0x60a5fa) } else { rgb(0x4c4c52) })
-                                            .hover(|s| s.bg(rgb(0x3a3a3f)))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                                                this.stroke_width = sz;
-                                                this.save_active_tool_settings();
-                                                if this.is_text_typing {
-                                                    let zm = this.zoom;
-                                                    this.text_editor.update(cx, |ed, _| ed.font_size = sz * zm);
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(0xffffff))
-                                                    .child(format!("{:.0}", sz))
-                                            )
-                                    }))
-                            )
-                        })
-                        // Palette section (Current color + 10 candidate colors)
-                        .when(show_palette, |p| {
-                            let cur_c = cur_color;
-                            p.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    // 1. Current color preview
-                                    .child(
-                                        div()
-                                            .size(px(20.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(((cur_c[0] as u32) << 24) | ((cur_c[1] as u32) << 16) | ((cur_c[2] as u32) << 8) | (cur_c[3] as u32)))
-                                            .border(px(2.0))
-                                            .border_color(rgb(0xffffff))
-                                    )
-                                    // 2. Candidate colors
-                                    .children(PALETTE.iter().map(|&c| {
-                                        let is_active = c == cur_color;
-                                        div()
-                                            .size(px(20.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | (c[3] as u32)))
-                                            .border(if is_active { px(2.0) } else { px(1.0) })
-                                            .border_color(if is_active {
-                                                rgb(0xffffff)
-                                            } else if c == [28, 28, 30, 255] {
-                                                rgb(0x555968)
+                                            .bg(if active {
+                                                theme::with_alpha(t.accent, 0.14)
                                             } else {
-                                                rgb(0x161821)
+                                                rgba(0x00000000).into()
                                             })
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme::with_alpha(t.accent, 0.45)
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .hover(move |s| s.bg(hover_fill))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.stroke_width = w_val;
+                                                    this.save_active_tool_settings();
+                                                    if this.is_text_typing {
+                                                        let zm = this.zoom;
+                                                        this.text_editor.update(cx, |ed, _| {
+                                                            ed.font_size = w_val * zm
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(div().size(px(dot_px)).rounded_full().bg(
+                                                if active {
+                                                    rgb(t.accent)
+                                                } else {
+                                                    rgb(t.text_primary)
+                                                },
+                                            ))
+                                    },
+                                ),
+                            ))
+                        })
+                        .when(size_spec.is_some() && show_palette, |p| {
+                            p.child(bar_divider(t))
+                        })
+                        // Curated 6-color high-contrast swatches
+                        .when(show_palette, |p| {
+                            p.child(div().flex().items_center().gap(px(6.0)).children(
+                                PALETTE.iter().map(|&c| {
+                                    let is_active = c == cur_color;
+                                    let is_white = c[0] > 235 && c[1] > 235 && c[2] > 235;
+                                    div()
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(theme::rgba_u8(c))
+                                        .border(if is_active { px(2.5) } else { px(1.0) })
+                                        .border_color(if is_active {
+                                            rgb(t.text_primary).into()
+                                        } else if is_white {
+                                            t.hairline_strong()
+                                        } else {
+                                            t.hairline()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.current_color = c;
                                                 this.save_active_tool_settings();
                                                 if this.is_text_typing {
-                                                    this.text_editor.update(cx, |ed, _| ed.color = c);
+                                                    this.text_editor.update(cx, |ed, _| {
+                                                        ed.color = c;
+                                                    });
                                                 }
                                                 cx.notify();
-                                            }))
-                                    }))
-                            )
-                        })
+                                            }),
+                                        )
+                                }),
+                            ))
+                        }),
                 )
             })
-            // Primary Toolbar docked to image
+            .when(dock.secondary_visible && show_select_bar, |parent| {
+                let selected_ann = self
+                    .selected_annotation
+                    .and_then(|idx| self.annotations.get(idx))
+                    .cloned();
+                let selected_color = selected_ann.as_ref().and_then(|a| match a {
+                    Annotation::Rectangle { color, .. }
+                    | Annotation::Ellipse { color, .. }
+                    | Annotation::Line { color, .. }
+                    | Annotation::Arrow { color, .. }
+                    | Annotation::Freehand { color, .. }
+                    | Annotation::Highlight { color, .. }
+                    | Annotation::Text { color, .. }
+                    | Annotation::Badge { color, .. } => Some(*color),
+                    _ => None,
+                });
+                let selected_arrow = selected_ann.as_ref().and_then(|a| match a {
+                    Annotation::Arrow { style, .. } => Some(*style),
+                    _ => None,
+                });
+                parent.child(
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .top(px(dock.secondary_y))
+                        .left(px(dock.secondary_x))
+                        .w(px(dock.secondary_width))
+                        .h(px(dock.secondary_height))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.0))
+                        .px(px(10.0))
+                        .bg(t.float_surface())
+                        .border_1()
+                        .border_color(t.float_border())
+                        .rounded(px(10.0))
+                        .shadow(t.card_shadows())
+                        .when_some(selected_color, |row, sel_c| {
+                            row.child(div().flex().items_center().gap(px(5.0)).children(
+                                PALETTE.iter().map(|&c| {
+                                    let is_active = c == sel_c;
+                                    div()
+                                        .size(px(19.0))
+                                        .rounded_full()
+                                        .bg(theme::rgba_u8(c))
+                                        .border(if is_active { px(2.0) } else { px(1.0) })
+                                        .border_color(if is_active {
+                                            rgb(t.text_primary).into()
+                                        } else {
+                                            t.hairline_strong()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.recolor_selected(c) {
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                }),
+                            ))
+                            .child(bar_divider(t))
+                        })
+                        .when_some(selected_arrow, |row, cur_style| {
+                            row.child(
+                                div().flex().items_center().gap(px(3.0)).children(
+                                    [(ArrowStyle::Standard, "直箭"), (ArrowStyle::Curved, "弯箭")]
+                                        .into_iter()
+                                        .map(|(st, lbl)| {
+                                            studio_chip(
+                                                t,
+                                                lbl,
+                                                cur_style == st,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this.restyle_selected_arrow(st) {
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                        }),
+                                ),
+                            )
+                            .child(bar_divider(t))
+                        })
+                        .when(
+                            selected_color.is_none() && selected_arrow.is_none(),
+                            |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(t.text_secondary))
+                                        .child("拖拽角点缩放 · 方向键微调"),
+                                )
+                                .child(bar_divider(t))
+                            },
+                        )
+                        .child(
+                            div()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(t.ctl_fill())
+                                .hover(move |s| s.bg(hover_fill))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_selected_annotation(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("trash.svg")
+                                        .size(px(14.0))
+                                        .text_color(rgb(t.danger)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(t.danger))
+                                        .child("删除"),
+                                ),
+                        ),
+                )
+            })
+            .when(dock.secondary_visible && show_combine_bar, |parent| {
+                parent.child(
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .top(px(dock.secondary_y))
+                        .left(px(dock.secondary_x))
+                        .w(px(dock.secondary_width))
+                        .h(px(dock.secondary_height))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .bg(t.float_surface())
+                        .border_1()
+                        .border_color(t.float_border())
+                        .rounded(px(10.0))
+                        .shadow(t.card_shadows())
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(t.text_primary))
+                                .child("拼图"),
+                        )
+                        .child(bar_divider(t))
+                        .children(
+                            [
+                                (CombineSide::Right, "选图→右"),
+                                (CombineSide::Bottom, "选图→下"),
+                            ]
+                            .into_iter()
+                            .map(|(side, lbl)| {
+                                studio_chip(
+                                    t,
+                                    lbl,
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.combine_from_file(side, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        )
+                        .child(bar_divider(t))
+                        .child(studio_chip(
+                            t,
+                            "剪贴板→右",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.combine_from_clipboard(CombineSide::Right, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(studio_chip(
+                            t,
+                            "剪贴板→下",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.combine_from_clipboard(CombineSide::Bottom, cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            // Cap-Style Right-Side Beautify Studio Inspector Panel
+            .when(dock.inspector_visible, |parent| {
+                let cfg = self.beautify_config;
+                let close_hover = t.ctl_hover();
+                let close_active = t.ctl_active();
+                let preset_rows: Vec<&[BeautifyPreset]> = BeautifyPreset::ALL.chunks(2).collect();
+                let aspect_rows: Vec<&[BeautifyAspect]> = BeautifyAspect::ALL.chunks(3).collect();
+                parent.child(
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .top(px(dock.inspector_y))
+                        .left(px(dock.inspector_x))
+                        .w(px(dock.inspector_width))
+                        .h(px(dock.inspector_height))
+                        .p(px(16.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(t.bg_surface))
+                        .border_1()
+                        .border_color(t.float_border())
+                        .shadow(t.card_shadows())
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        // Quiet Inspector Header (no decorative sparkle beside title)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_primary))
+                                        .child("美化"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("beautify-reset")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(t.text_secondary))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(close_hover))
+                                                .active(move |s| s.bg(close_active))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.beautify_config =
+                                                        BeautifyConfig::from_preset(
+                                                            BeautifyPreset::Porcelain,
+                                                        );
+                                                    this.cache_dirty = true;
+                                                    this.sync_window_size(window);
+                                                    cx.notify();
+                                                }))
+                                                .child("重置"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("beautify-close")
+                                                .size(px(24.0))
+                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(close_hover))
+                                                .active(move |s| s.bg(close_active))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.beautify_enabled = false;
+                                                    this.cache_dirty = true;
+                                                    this.sync_window_size(window);
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("close.svg")
+                                                        .size(px(14.0))
+                                                        .text_color(rgb(t.text_secondary)),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(hairline_divider(t))
+                        // Section 1: 2x2 Visual Gradient Swatches
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(inspector_section_label(t, "背景风格"))
+                                .children(preset_rows.into_iter().enumerate().map(
+                                    |(row_i, chunk)| {
+                                        div().w_full().flex().gap(px(7.0)).children(
+                                            chunk.iter().enumerate().map(|(col_i, &preset)| {
+                                                let selected = preset == cfg.preset;
+                                                let (c0, c1) = preset.gradient_preview_rgb();
+                                                let grad = linear_gradient(
+                                                    135.0,
+                                                    linear_color_stop(Hsla::from(rgb(c0)), 0.0),
+                                                    linear_color_stop(Hsla::from(rgb(c1)), 1.0),
+                                                );
+                                                let hover_b = t.hairline_strong();
+                                                div()
+                                                    .id(("beautify-preset", row_i * 2 + col_i))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .p(px(4.0))
+                                                    .rounded(px(8.5))
+                                                    .bg(if selected {
+                                                        theme::with_alpha(t.accent, 0.12)
+                                                    } else {
+                                                        t.ctl_fill()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if selected {
+                                                        rgb(t.accent).into()
+                                                    } else {
+                                                        t.hairline()
+                                                    })
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| {
+                                                        s.border_color(if selected {
+                                                            rgb(t.accent).into()
+                                                        } else {
+                                                            hover_b
+                                                        })
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.beautify_config.preset = preset;
+                                                            this.cache_dirty = true;
+                                                            this.sync_window_size(window);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(34.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(grad)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(
+                                                                // Mini window card silhouette inside gradient
+                                                                div()
+                                                                    .w(px(34.0))
+                                                                    .h(px(20.0))
+                                                                    .rounded(px(3.5))
+                                                                    .bg(rgba(0xFFFFFFCC))
+                                                                    .border_1()
+                                                                    .border_color(rgba(0xFFFFFFEE)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_center()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(if selected {
+                                                                gpui::FontWeight::SEMIBOLD
+                                                            } else {
+                                                                gpui::FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(rgb(if selected {
+                                                                t.accent
+                                                            } else {
+                                                                t.text_secondary
+                                                            }))
+                                                            .child(preset.label()),
+                                                    )
+                                            }),
+                                        )
+                                    },
+                                )),
+                        )
+                        // Section 2: Padding
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(inspector_section_label(t, "留白间距"))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_muted))
+                                                .child(format!("{}%", cfg.padding_pct)),
+                                        ),
+                                )
+                                .child(segmented_trough(t).w_full().children(
+                                    [
+                                        (0u32, "无"),
+                                        (5, "窄"),
+                                        (9, "标准"),
+                                        (16, "宽"),
+                                        (22, "大"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(pct, lbl)| {
+                                        segmented_pill(
+                                            ("beautify-pad", pct),
+                                            t,
+                                            lbl,
+                                            cfg.padding_pct == pct,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.beautify_config.padding_pct = pct;
+                                                this.cache_dirty = true;
+                                                this.sync_window_size(window);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .flex_1()
+                                        .text_center()
+                                        .px(px(2.0))
+                                    }),
+                                )),
+                        )
+                        // Section 3: Corner Radius
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(inspector_section_label(t, "卡片圆角"))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_muted))
+                                                .child(format!("{}px", cfg.corner_radius.round() as u32)),
+                                        ),
+                                )
+                                .child(segmented_trough(t).w_full().children(
+                                    [(0.0f32, "直角"), (10.0, "柔和"), (16.0, "标准"), (26.0, "圆润")]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (rad, lbl))| {
+                                            segmented_pill(
+                                                ("beautify-rad", i),
+                                                t,
+                                                lbl,
+                                                (cfg.corner_radius - rad).abs() < 1.0,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.beautify_config.corner_radius = rad;
+                                                    this.cache_dirty = true;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .flex_1()
+                                            .text_center()
+                                            .px(px(2.0))
+                                        }),
+                                )),
+                        )
+                        // Section 4: Outer Shadow Depth
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(inspector_section_label(t, "外阴影深度"))
+                                .child(segmented_trough(t).w_full().children(
+                                    [(0.0f32, "无"), (0.5, "轻"), (1.0, "标准"), (1.45, "深")]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (sc, lbl))| {
+                                            segmented_pill(
+                                                ("beautify-shadow", i),
+                                                t,
+                                                lbl,
+                                                (cfg.shadow_scale - sc).abs() < 0.1,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.beautify_config.shadow_scale = sc;
+                                                    this.cache_dirty = true;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .flex_1()
+                                            .text_center()
+                                            .px(px(2.0))
+                                        }),
+                                )),
+                        )
+                        // Section 5: Aspect Ratio (All 6) + 3x3 Alignment Dot Grid
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(inspector_section_label(t, "画幅与对齐"))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .children(aspect_rows.into_iter().enumerate().map(
+                                                    |(ri, chunk)| {
+                                                        div().w_full().flex().gap(px(4.0)).children(
+                                                            chunk.iter().enumerate().map(
+                                                                |(ci, &aspect)| {
+                                                                    let active =
+                                                                        cfg.aspect == aspect;
+                                                                    let hov = t.ctl_hover();
+                                                                    div()
+                                                                        .id((
+                                                                            "beautify-aspect",
+                                                                            ri * 3 + ci,
+                                                                        ))
+                                                                        .flex_1()
+                                                                        .h(px(24.0))
+                                                                        .rounded(px(6.0))
+                                                                        .bg(if active {
+                                                                            theme::with_alpha(
+                                                                                t.accent, 0.14,
+                                                                            )
+                                                                        } else {
+                                                                            t.ctl_fill()
+                                                                        })
+                                                                        .border_1()
+                                                                        .border_color(if active {
+                                                                            rgb(t.accent).into()
+                                                                        } else {
+                                                                            t.hairline()
+                                                                        })
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(if active {
+                                                                            gpui::FontWeight::SEMIBOLD
+                                                                        } else {
+                                                                            gpui::FontWeight::MEDIUM
+                                                                        })
+                                                                        .text_color(rgb(if active {
+                                                                            t.accent
+                                                                        } else {
+                                                                            t.text_secondary
+                                                                        }))
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| s.bg(hov))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.beautify_config
+                                                                                    .aspect = aspect;
+                                                                                this.cache_dirty =
+                                                                                    true;
+                                                                                this.sync_window_size(
+                                                                                    window,
+                                                                                );
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(aspect.label())
+                                                                },
+                                                            ),
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                        // 3x3 Visual Canvas Alignment Grid
+                                        .child(
+                                            div()
+                                                .p(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(t.ctl_fill())
+                                                .border_1()
+                                                .border_color(t.hairline())
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .children((0u8..3).map(|row| {
+                                                    div().flex().gap(px(3.0)).children(
+                                                        (0u8..3).map(|col| {
+                                                            let is_cur = cfg.align == (col, row);
+                                                            let hov = t.ctl_hover();
+                                                            div()
+                                                                .id((
+                                                                    "beautify-align",
+                                                                    (row * 3 + col) as usize,
+                                                                ))
+                                                                .size(px(13.0))
+                                                                .rounded(px(3.5))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| s.bg(hov))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.beautify_config.align =
+                                                                            (col, row);
+                                                                        this.cache_dirty = true;
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .size(if is_cur {
+                                                                            px(6.5)
+                                                                        } else {
+                                                                            px(4.0)
+                                                                        })
+                                                                        .rounded_full()
+                                                                        .bg(rgb(if is_cur {
+                                                                            t.accent
+                                                                        } else {
+                                                                            t.text_muted
+                                                                        })),
+                                                                )
+                                                        }),
+                                                    )
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex_1())
+                        // Inspector Footer Export CTAs
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(
+                                    studio_pill_button(
+                                        "beautify-copy-cta",
+                                        t,
+                                        "复制成图",
+                                        Some("edit-copy.svg"),
+                                        PillTone::Primary,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.copy_and_quit(window, cx);
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .h(px(32.0)),
+                                )
+                                .child(
+                                    studio_pill_button(
+                                        "beautify-save-cta",
+                                        t,
+                                        "保存",
+                                        Some("document-save.svg"),
+                                        PillTone::Secondary,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.save_and_quit(window, cx);
+                                        }),
+                                    )
+                                    .h(px(32.0))
+                                    .px(px(11.0)),
+                                ),
+                        ),
+                )
+            })
+            // Primary Grouped Toolbar
             .when(dock.primary_visible, |parent| {
                 parent.child(
                     div()
-                        .occlude()
+                        .block_mouse_except_scroll()
                         .absolute()
                         .top(px(dock.primary_y))
                         .left(px(dock.primary_x))
@@ -891,179 +2714,955 @@ impl Render for EditorView {
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .bg(rgba(0x1c1c1eff))
+                        .gap(px(2.0))
+                        .px(px(8.0))
+                        .bg(t.float_surface())
                         .border_1()
-                        .border_color(rgba(0x4c4c52ff))
-                        .rounded(px(8.0))
-                        .shadow_lg()
-                        // 11 Annotation Tools (28x28px each)
-                        .child(toolbar_button("draw-rectangle.svg", active_tool == Some(ToolKind::Rectangle), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Rectangle, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-ellipse.svg", active_tool == Some(ToolKind::Ellipse), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Ellipse, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-line.svg", active_tool == Some(ToolKind::Line), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Line, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-arrow.svg", active_tool == Some(ToolKind::Arrow), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Arrow, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-freehand.svg", active_tool == Some(ToolKind::Freehand), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Freehand, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-highlight.svg", active_tool == Some(ToolKind::Highlight), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Highlight, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("pixelart-trace.svg", active_tool == Some(ToolKind::Mosaic), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Mosaic, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-text.svg", active_tool == Some(ToolKind::Text), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Text, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-number.svg", active_tool == Some(ToolKind::Badge), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Badge, window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("draw-eraser.svg", active_tool == Some(ToolKind::Eraser), false, cx.listener(|this, _, window, cx| {
-                            this.toggle_tool(ToolKind::Eraser, window);
-                            cx.notify();
-                        })))
-                        // Actions (5 items): Undo, Redo, Zoom reset, Save, Copy (matching original order exactly)
-                        .child(toolbar_button("edit-undo.svg", false, self.annotations.is_empty(), cx.listener(|this, _, _, cx| {
-                            this.undo();
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("edit-redo.svg", false, self.redo_stack.is_empty(), cx.listener(|this, _, _, cx| {
-                            this.redo();
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("zoom-original.svg", false, false, cx.listener(|this, _, window, cx| {
-                            this.zoom = this.initial_zoom;
-                            this.sync_window_size(window);
-                            cx.notify();
-                        })))
-                        .child(toolbar_button("document-save.svg", false, false, cx.listener(|this, _, window, cx| {
-                            this.save_and_quit(window, cx);
-                        })))
-                        .child(toolbar_button("edit-copy.svg", false, false, cx.listener(|this, _, window, cx| {
-                            this.copy_and_quit(window, cx);
-                        })))
+                        .border_color(t.float_border())
+                        .rounded(px(12.0))
+                        .shadow(t.card_shadows())
+                        // Select / Move annotations
+                        .child(toolbar_button(
+                            t,
+                            "cursor-move.svg",
+                            active_tool == Some(ToolKind::Select),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Select, window);
+                                cx.notify();
+                            }),
+                        ))
+                        // Group 1: Merged Shapes (Rect/Ellipse/Spotlight) & Connectors
+                        .child(toolbar_button(
+                            t,
+                            match self.preferred_shape {
+                                ToolKind::Ellipse => "draw-ellipse.svg",
+                                ToolKind::Spotlight => "spotlight.svg",
+                                _ => "draw-rectangle.svg",
+                            },
+                            matches!(
+                                active_tool,
+                                Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
+                            ),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_shape_group(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            if self.preferred_connector == ToolKind::Line {
+                                "draw-line.svg"
+                            } else {
+                                match self.arrow_style {
+                                    ArrowStyle::Standard => "draw-arrow.svg",
+                                    ArrowStyle::Curved => "arrow-curved.svg",
+                                    ArrowStyle::Double => "arrow-double.svg",
+                                }
+                            },
+                            matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line)),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_connector_group(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(bar_divider(t))
+                        // Group 2: Freehand & Highlight
+                        .child(toolbar_button(
+                            t,
+                            "draw-freehand.svg",
+                            active_tool == Some(ToolKind::Freehand),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Freehand, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "draw-highlight.svg",
+                            active_tool == Some(ToolKind::Highlight),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Highlight, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(bar_divider(t))
+                        // Group 3: Redact (Mosaic only)
+                        .child(toolbar_button(
+                            t,
+                            "pixelart-trace.svg",
+                            active_tool == Some(ToolKind::Mosaic),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Mosaic, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(bar_divider(t))
+                        // Group 4: Text & Step Badge
+                        .child(toolbar_button(
+                            t,
+                            "draw-text.svg",
+                            active_tool == Some(ToolKind::Text),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Text, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "draw-number.svg",
+                            active_tool == Some(ToolKind::Badge),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Badge, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(bar_divider(t))
+                        // Group 5: History, Combine & Beautify (Rotate/Flip live in right-click menu & Ctrl+R/H)
+                        .child(toolbar_button(
+                            t,
+                            "edit-undo.svg",
+                            false,
+                            self.undo_stack.is_empty(),
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.undo(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "edit-redo.svg",
+                            false,
+                            self.redo_stack.is_empty(),
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.redo(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "combine.svg",
+                            self.combine_bar_open,
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.combine_bar_open = !this.combine_bar_open;
+                                if this.combine_bar_open {
+                                    this.active_tool = None;
+                                    if this.beautify_enabled {
+                                        this.beautify_enabled = false;
+                                        this.cache_dirty = true;
+                                    }
+                                }
+                                this.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "sparkles.svg",
+                            self.beautify_enabled,
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.beautify_enabled = !this.beautify_enabled;
+                                if this.beautify_enabled {
+                                    this.combine_bar_open = false;
+                                }
+                                this.cache_dirty = true;
+                                this.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "zoom-original.svg",
+                            false,
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.zoom = this.initial_zoom;
+                                this.pin_opacity = 1.0;
+                                this.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(bar_divider(t))
+                        // Group 6: Finish (Drag-out, Save & Primary Copy)
+                        .child(toolbar_button(
+                            t,
+                            "drag-file.svg",
+                            false,
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.begin_drag_out(window, cx);
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "document-save.svg",
+                            false,
+                            false,
+                            ButtonTone::Save,
+                            cx.listener(|this, _, window, cx| {
+                                this.save_and_quit(window, cx);
+                            }),
+                        ))
+                        .child(toolbar_button(
+                            t,
+                            "edit-copy.svg",
+                            false,
+                            false,
+                            ButtonTone::Primary,
+                            cx.listener(|this, _, window, cx| {
+                                this.copy_and_quit(window, cx);
+                            }),
+                        )),
                 )
             })
-            // Top-right Toolbar Toggle
-            .child(
+            // Top-right Floating HUD Capsule (collapses to 28x28 unlock badge during click-through lock)
+            .child(if self.click_through_locked {
                 div()
-                    .occlude()
+                    .block_mouse_except_scroll()
                     .absolute()
                     .top(px(8.0))
                     .right(px(8.0))
                     .size(px(28.0))
-                    .bg(rgb(0x1c1c1e))
-                    .rounded(px(6.0))
-                    .shadow_md()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x3a3a3f)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        this.toolbar_visible = !this.toolbar_visible;
-                        this.sync_window_size(window);
-                        cx.notify();
-                    }))
+                    .rounded(px(8.0))
+                    .bg(t.primary_pill_bg())
+                    .shadow(t.accent_cta_shadows())
                     .flex()
                     .items_center()
                     .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_click_through(window);
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        svg()
+                            .path("lock.svg")
+                            .size(px(14.0))
+                            .text_color(rgb(0xffffff)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .block_mouse_except_scroll()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.float_surface())
+                    .border_1()
+                    .border_color(t.float_border())
+                    .shadow(t.float_shadows())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .relative()
-                            .size(px(12.0))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(5.0))
-                                    .left(px(0.0))
-                                    .w(px(12.0))
-                                    .h(px(2.0))
-                                    .bg(rgb(0xffffff)),
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_primary))
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(rgb(accent)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.zoom = this.initial_zoom;
+                                    this.pin_opacity = 1.0;
+                                    this.sync_window_size(window);
+                                    cx.notify();
+                                }),
                             )
-                            .when(!self.toolbar_visible, |btn| {
-                                btn.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(5.0))
-                                        .top(px(0.0))
-                                        .w(px(2.0))
-                                        .h(px(12.0))
-                                        .bg(rgb(0xffffff)),
-                                )
+                            .child(if opacity_pct < 100 {
+                                format!("{zoom_pct}% · {opacity_pct}%")
+                            } else {
+                                format!("{zoom_pct}%")
                             }),
-                    ),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(t.hairline()))
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_grab()
+                            .hover(move |s| s.bg(hover_fill))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_drag_out(window, cx);
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path("drag-file.svg")
+                                    .size(px(13.0))
+                                    .text_color(rgb(t.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_fill))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_click_through(window);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path("unlock.svg")
+                                    .size(px(13.0))
+                                    .text_color(rgb(t.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(if !self.toolbar_visible {
+                                theme::with_alpha(t.accent, 0.14)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .hover(move |s| s.bg(hover_fill))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.toolbar_visible = !this.toolbar_visible;
+                                    this.sync_window_size(window);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(svg().path("sticky.svg").size(px(13.0)).text_color(
+                                if !self.toolbar_visible {
+                                    rgb(t.accent)
+                                } else {
+                                    rgb(t.text_secondary)
+                                },
+                            )),
+                    )
+                    .into_any_element()
+            })
+            // Bottom-left Image Viewer Info Pill when opened as file viewer
+            .when(
+                !self.toolbar_visible && self.source_path.is_some(),
+                |parent| {
+                    let path = self.source_path.as_ref().unwrap();
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image");
+                    let w = self.base_image.width();
+                    let h = self.base_image.height();
+                    let info = if self.sibling_files.len() > 1
+                        && let Some(idx) = self.sibling_index
+                    {
+                        format!(
+                            "{}/{} · {w}×{h} · {name}",
+                            idx + 1,
+                            self.sibling_files.len()
+                        )
+                    } else {
+                        format!("{w}×{h} · {name}")
+                    };
+                    parent.child(
+                        div()
+                            .absolute()
+                            .left(px(8.0))
+                            .bottom(px(8.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(t.float_surface())
+                            .border_1()
+                            .border_color(t.float_border())
+                            .shadow(t.float_shadows())
+                            .text_xs()
+                            .text_color(rgb(t.text_secondary))
+                            .child(info),
+                    )
+                },
             )
+            // Right-click Floating Context Menu for Pin / Editor
+            .when_some(self.context_menu_pos, |parent, pos| {
+                let menu_w = 176.0f32;
+                let extra_items = usize::from(self.qr_available) + usize::from(self.ocr_available);
+                let menu_h = 256.0 + extra_items as f32 * 30.0;
+                let left = pos
+                    .x
+                    .min((dock.window_width - menu_w - 8.0).max(8.0))
+                    .max(8.0);
+                let top = pos
+                    .y
+                    .min((dock.window_height - menu_h - 8.0).max(8.0))
+                    .max(8.0);
+                let toolbar_label = if self.toolbar_visible {
+                    "隐藏标注栏"
+                } else {
+                    "展开标注栏"
+                };
+
+                parent.child(
+                    div()
+                        .occlude()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(menu_w))
+                        .py(px(5.0))
+                        .px(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(t.float_surface())
+                        .border_1()
+                        .border_color(t.float_border())
+                        .shadow(t.float_shadows())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .child(ctx_menu_item(
+                            t,
+                            "edit-copy.svg",
+                            "复制图像",
+                            "Ctrl+C",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.copy_and_quit(window, cx);
+                            }),
+                        ))
+                        .child(ctx_menu_item(
+                            t,
+                            "sparkles.svg",
+                            "美化卡片复制",
+                            "",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.copy_with_beautify(true, window, cx);
+                            }),
+                        ))
+                        .child(ctx_menu_item(
+                            t,
+                            "document-save.svg",
+                            "另存为",
+                            "Ctrl+S",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.save_and_quit(window, cx);
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.hairline()))
+                        .child(ctx_menu_item(
+                            t,
+                            "rotate-cw.svg",
+                            "旋转 90°",
+                            "Ctrl+R",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.rotate_90_cw(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(ctx_menu_item(
+                            t,
+                            "flip-h.svg",
+                            "水平翻转",
+                            "Ctrl+H",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.flip_horizontal(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .when(self.qr_available, |m| {
+                            m.child(ctx_menu_item(
+                                t,
+                                "qr-code.svg",
+                                "扫描二维码",
+                                "",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.scan_qr_code(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .when(self.ocr_available, |m| {
+                            m.child(ctx_menu_item(
+                                t,
+                                "ocr.svg",
+                                "文字识别 (OCR)",
+                                "",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.recognize_text_ocr(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.hairline()))
+                        .child(ctx_menu_item(
+                            t,
+                            "capture-annotate.svg",
+                            toolbar_label,
+                            "E",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                this.toolbar_visible = !this.toolbar_visible;
+                                this.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(ctx_menu_item(
+                            t,
+                            "lock.svg",
+                            "点击穿透锁定",
+                            "Ctrl+L",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_click_through(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .when_some(self.source_path.clone(), |m, path| {
+                            m.child(ctx_menu_item(
+                                t,
+                                "drag-file.svg",
+                                "复制为文件",
+                                "",
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu_pos = None;
+                                    let _ = copy_file_uri_to_clipboard(&path);
+                                    this.show_status("已复制文件引用", false, cx);
+                                }),
+                            ))
+                        })
+                        .child(ctx_menu_item(
+                            t,
+                            "zoom-original.svg",
+                            "还原 100% / 不透明",
+                            "Ctrl+0",
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                this.zoom = this.initial_zoom;
+                                this.pin_opacity = 1.0;
+                                this.sync_window_size(window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(ctx_menu_item(
+                            t,
+                            "close.svg",
+                            "关闭贴图",
+                            "Esc",
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                window.remove_window();
+                                cx.quit();
+                            }),
+                        )),
+                )
+            })
     }
 }
 
-fn toolbar_button(
-    icon_name: &'static str,
-    is_active: bool,
-    is_disabled: bool,
+fn ctx_menu_item(
+    t: &StudioTheme,
+    icon: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    danger: bool,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let fg = if danger { t.danger } else { t.text_primary };
+    let hover_bg = t.ctl_hover();
     div()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(svg().path(icon).size(px(14.0)).text_color(rgb(fg)))
+                .child(div().text_xs().text_color(rgb(fg)).child(label)),
+        )
+        .when(!shortcut.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(t.text_secondary))
+                    .child(shortcut),
+            )
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Default,
+    Save,
+    Primary,
+}
+
+fn bar_divider(t: &StudioTheme) -> impl IntoElement {
+    div().w(px(1.0)).h(px(18.0)).mx(px(2.0)).bg(t.hairline())
+}
+
+fn studio_chip(
+    t: &StudioTheme,
+    label: &'static str,
+    active: bool,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    studio_chip_owned(t, label.to_string(), active, handler)
+}
+
+fn studio_chip_owned(
+    t: &StudioTheme,
+    label: String,
+    active: bool,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = t.ctl_hover();
+    div()
+        .h(px(26.0))
+        .px(px(7.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            theme::with_alpha(t.accent, 0.14)
+        } else {
+            t.ctl_fill()
+        })
+        .border_1()
+        .border_color(if active {
+            theme::with_alpha(t.accent, 0.45)
+        } else {
+            t.hairline()
+        })
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, handler)
+        .text_size(px(11.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(if active { t.accent } else { t.text_secondary }))
+        .child(label)
+}
+
+fn sub_icon_toggle(
+    t: &StudioTheme,
+    icon: &'static str,
+    active: bool,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = t.ctl_hover();
+    div()
+        .size(px(28.0))
+        .rounded(px(7.0))
         .flex()
         .items_center()
         .justify_center()
-        .size(px(28.0))
-        .rounded(px(7.0))
-        .bg(if is_active {
-            rgb(0x0860f2)
+        .cursor_pointer()
+        .bg(if active {
+            theme::with_alpha(t.accent, 0.14)
         } else {
-            rgba(0x00000000)
+            rgba(0x00000000).into()
         })
         .border_1()
-        .border_color(if is_active {
-            rgb(0x60a5fa)
+        .border_color(if active {
+            theme::with_alpha(t.accent, 0.45)
         } else {
-            rgba(0x00000000)
+            rgba(0x00000000).into()
         })
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(svg().path(icon).size(px(18.0)).text_color(if active {
+            rgb(t.accent)
+        } else {
+            rgb(t.text_primary)
+        }))
+}
+
+fn toolbar_button(
+    t: &StudioTheme,
+    icon_name: &'static str,
+    is_active: bool,
+    is_disabled: bool,
+    tone: ButtonTone,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let icon_color: gpui::Hsla = if is_disabled {
+        theme::with_alpha(t.text_muted, 0.45)
+    } else if is_active {
+        rgb(t.accent).into()
+    } else {
+        match tone {
+            ButtonTone::Primary => rgb(0xffffff).into(),
+            ButtonTone::Save => rgb(t.success).into(),
+            ButtonTone::Default => rgb(t.text_primary).into(),
+        }
+    };
+    let primary_hover = t.primary_pill_hover_bg();
+    let save_hover = theme::with_alpha(t.success, 0.22);
+    let default_hover = t.ctl_hover();
+
+    let base = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(36.0))
+        .rounded(px(8.0));
+
+    let styled = if is_disabled {
+        base
+    } else if is_active {
+        base.bg(theme::with_alpha(t.accent, 0.14))
+            .border_1()
+            .border_color(theme::with_alpha(t.accent, 0.42))
+    } else {
+        match tone {
+            ButtonTone::Primary => base.bg(t.primary_pill_bg()).shadow(t.accent_cta_shadows()),
+            ButtonTone::Save => base
+                .bg(theme::with_alpha(t.success, 0.13))
+                .border_1()
+                .border_color(theme::with_alpha(t.success, 0.38)),
+            ButtonTone::Default => base,
+        }
+    };
+
+    styled
         .when(!is_disabled, |this| {
             this.cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3a3f)).border_color(rgb(0x4c4c52)))
+                .hover(move |s| match tone {
+                    ButtonTone::Primary => s.bg(primary_hover),
+                    ButtonTone::Save => s.bg(save_hover),
+                    ButtonTone::Default => s.bg(default_hover),
+                })
                 .on_mouse_down(MouseButton::Left, handler)
         })
-        .child(
-            svg()
-                .path(icon_name)
-                .size(px(20.0))
-                .text_color(if is_disabled {
-                    rgba(0xffffff50)
-                } else if is_active {
-                    rgb(0xffffff)
-                } else {
-                    rgb(0xeff0f1)
-                }),
-        )
+        .child(svg().path(icon_name).size(px(22.0)).text_color(icon_color))
+}
+
+fn apply_zoom_delta(old_zoom: f32, delta: f32) -> f32 {
+    (old_zoom * delta.clamp(-0.35, 0.35).exp()).clamp(0.1, 10.0)
+}
+
+fn logical_scale_for_display(zoom: f32, display_scale: f32) -> f32 {
+    zoom / display_scale.max(0.25)
+}
+
+fn logical_image_size(pixel_w: u32, pixel_h: u32, zoom: f32, display_scale: f32) -> (f32, f32) {
+    let eff = logical_scale_for_display(zoom, display_scale);
+    (
+        (pixel_w as f32 * eff).round().max(1.0),
+        (pixel_h as f32 * eff).round().max(1.0),
+    )
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+            )
+        })
+}
+
+fn discover_sibling_images(path: &Path) -> (Vec<PathBuf>, Option<usize>) {
+    let Some(parent) = path.parent() else {
+        return (Vec::new(), None);
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return (Vec::new(), None);
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+                && is_supported_image_ext(p)
+        })
+        .collect();
+    files.sort_by_key(|p| {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    });
+    let canon_cur = std::fs::canonicalize(path).ok();
+    let idx = files.iter().position(|candidate| {
+        candidate == path
+            || canon_cur
+                .as_ref()
+                .zip(std::fs::canonicalize(candidate).ok())
+                .is_some_and(|(a, b)| a == &b)
+    });
+    (files, idx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::layout::dock_layout;
+
+    #[test]
+    fn dpi_scaled_dock_maps_physical_pixels_1_to_1_at_100_percent() {
+        let (lw, lh) = logical_image_size(500, 375, 1.0, 1.25);
+        assert_eq!((lw, lh), (400.0, 300.0));
+        let dock = dock_layout(lw, lh, 0.0, false);
+        assert_eq!((dock.window_width, dock.window_height), (400.0, 300.0));
+
+        let eff = logical_scale_for_display(1.0, 1.25);
+        assert!(((200.0 / eff) - 250.0).abs() < 1e-3);
+        assert!(((150.0 / eff) - 187.5).abs() < 1e-3);
+    }
 
     #[test]
     fn dock_coordinates_match_screen_space() {
-        let dock = dock_layout(800.0, 600.0, 518.0, true);
-        assert_eq!(dock.window_width, 800.0);
-        assert_eq!(dock.window_height, 686.0);
-        assert_eq!(dock.primary_y, 604.0);
-        assert_eq!(dock.secondary_y, 648.0);
+        let dock = dock_layout(900.0, 600.0, 420.0, true);
+        assert_eq!(dock.window_width, 900.0);
+        assert_eq!(dock.primary_y, 606.0);
+        assert_eq!(dock.secondary_y, 656.0);
+    }
+
+    #[test]
+    fn resolve_tool_defaults_unifies_stroke_widths_and_remembers_text_size() {
+        let mut state = EditorToolState::default();
+        for (name, stale_width) in [
+            ("Rectangle", 7.0),
+            ("Ellipse", 3.0),
+            ("Arrow", 5.0),
+            ("StraightLine", 2.0),
+            ("Pencil", 9.0),
+        ] {
+            state.tool_settings.insert(
+                name.into(),
+                ToolSettings {
+                    stroke_width: Some(stale_width),
+                    stroke_color_rgba: Some(PALETTE[4]),
+                    fill_color_rgba: Some(PALETTE[4]),
+                    font_color_rgba: None,
+                },
+            );
+        }
+        state.tool_settings.insert(
+            "Text".into(),
+            ToolSettings {
+                stroke_width: Some(40.0),
+                stroke_color_rgba: Some(PALETTE[2]),
+                ..Default::default()
+            },
+        );
+
+        let expected = crate::annotations::UNIFIED_STROKE_WIDTH;
+        for tool in [
+            ToolKind::Rectangle,
+            ToolKind::Ellipse,
+            ToolKind::Arrow,
+            ToolKind::Line,
+            ToolKind::Freehand,
+        ] {
+            let (w, c, _) = resolve_tool_defaults(tool, &state);
+            assert_eq!(w, expected, "{tool:?} must use unified stroke width");
+            assert_eq!(c, PALETTE[4]);
+        }
+        let (text_w, text_c, _) = resolve_tool_defaults(ToolKind::Text, &state);
+        assert_eq!(text_w, 40.0);
+        assert_eq!(text_c, PALETTE[2]);
+    }
+
+    #[test]
+    fn zoom_delta_is_symmetric_and_bounded_on_fast_shrink() {
+        let up = apply_zoom_delta(1.0, 0.12);
+        let back = apply_zoom_delta(up, -0.12);
+        assert!((back - 1.0).abs() < 1e-5);
+        // Large negative flick must step smoothly rather than collapsing to the floor in one event.
+        assert!(apply_zoom_delta(1.0, -2.0) > 0.6);
+    }
+
+    #[test]
+    fn discover_sibling_images_sorts_and_locates_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("B.jpg");
+        let c = dir.path().join("c.webp");
+        let txt = dir.path().join("notes.txt");
+        let dot = dir.path().join(".hidden.png");
+        for p in [&a, &b, &c, &txt, &dot] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let (list, idx) = discover_sibling_images(&b);
+        assert_eq!(list, vec![a, b, c]);
+        assert_eq!(idx, Some(1));
     }
 }

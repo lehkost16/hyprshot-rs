@@ -2,24 +2,39 @@ use anyhow::Result;
 use clap::Parser;
 
 mod app;
-mod capture;
 mod capture_session;
+mod capture_studio;
 mod cli;
 mod compositor;
 mod config;
-mod config_cmds;
+#[cfg(target_os = "linux")]
+mod countdown;
+#[cfg(target_os = "macos")]
+#[path = "macos/countdown.rs"]
+mod countdown;
 mod editor_state;
-mod freeze;
-mod geometry;
-mod workflow;
-
 mod external;
+mod geometry;
+mod hub_bridge;
 mod longshot;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 mod record;
 mod save;
-mod selector;
+#[cfg(target_os = "linux")]
+mod screen_capture;
+#[cfg(target_os = "macos")]
+#[path = "macos/screen_capture.rs"]
+mod screen_capture;
+#[cfg(target_os = "linux")]
+mod tray;
+#[cfg(target_os = "macos")]
+#[path = "macos/tray.rs"]
+mod tray;
 mod utils;
-pub use cli::{Args, Subcommands, default_filename, resolve_delay, resolve_notif_timeout};
+mod workflow;
+
+pub use cli::{Args, Subcommands, default_filename};
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -29,5 +44,6 @@ fn main() -> Result<()> {
     .try_init();
     app::run(args)
 }
+
 #[cfg(test)]
 mod tests;

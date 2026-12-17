@@ -1,253 +1,313 @@
 use anyhow::Result;
-use chrono::Local;
-use notify_rust::Notification;
-use std::thread::sleep;
-use std::time::Duration;
+use hyshot_editor::{CaptureMode, HubTab, PillKind};
+use std::sync::Arc;
 
-use crate::capture;
-use crate::cli::{Args, Subcommands, default_filename, resolve_delay, resolve_notif_timeout};
+use crate::capture_studio;
+use crate::cli::{Args, Subcommands};
 use crate::config;
-use crate::config_cmds::{
-    handle_config_path, handle_init_config, handle_interactive_config, handle_print_binds,
-    handle_set_config, handle_show_config,
-};
-use crate::freeze;
+use crate::hub_bridge;
 use crate::longshot;
 use crate::record;
-use crate::save::{self, SaveOptions};
-use crate::utils;
-use crate::workflow::{self, ScreenshotAction};
+use crate::tray;
+use crate::workflow;
 
 pub fn run(mut args: Args) -> Result<()> {
-    // Handle config management commands first
-    if args.init_config {
-        return handle_init_config();
-    }
+    let debug = args.debug;
 
-    if args.show_config {
-        return handle_show_config();
-    }
-
-    if args.config_path {
-        return handle_config_path();
-    }
-
-    if let Some(ref set_args) = args.set {
-        return handle_set_config(set_args);
-    }
-
-    if args.interactive {
-        return handle_interactive_config();
-    }
-
-    if args.print_binds {
-        return handle_print_binds();
-    }
-
-    // If overlay subcommand, run it directly without loading config or other logic
-    if let Some(Subcommands::Overlay {
-        x,
-        y,
-        w,
-        h,
-        scale,
-        monitor,
-        ox,
-        oy,
-        kind,
-        debug,
-    }) = &args.subcommand
-    {
-        return longshot::overlay::run_overlay(longshot::overlay::OverlayOptions {
-            x: *x,
-            y: *y,
-            w: *w,
-            h: *h,
-            scale: *scale,
-            monitor: monitor.clone(),
-            output_x: *ox,
-            output_y: *oy,
-            color: longshot::overlay::BorderColor::for_kind(kind),
-            debug: *debug,
-        });
-    }
-
-    // Load config
-    let config = if args.no_config {
-        if args.debug {
-            eprintln!("Config loading disabled (--no-config flag)");
+    // Fast-path lightweight internal helper processes without loading full config.
+    match &args.subcommand {
+        Some(Subcommands::Overlay {
+            x,
+            y,
+            w,
+            h,
+            scale,
+            monitor,
+            ox,
+            oy,
+            kind,
+            debug,
+        }) => {
+            return longshot::overlay::run_overlay(longshot::overlay::OverlayOptions {
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                scale: *scale,
+                monitor: monitor.clone(),
+                output_x: *ox,
+                output_y: *oy,
+                color: longshot::overlay::BorderColor::for_kind_desktop(kind),
+                debug: *debug,
+            });
         }
-        config::Config::default()
-    } else {
-        config::Config::load()?
+        Some(Subcommands::InputOverlay {
+            x,
+            y,
+            w,
+            h,
+            scale,
+            monitor,
+            ox,
+            oy,
+            position,
+            debug,
+        }) => {
+            return record::run_input_overlay(record::InputOverlayOptions {
+                x: *x,
+                y: *y,
+                w: *w,
+                h: *h,
+                scale: *scale,
+                monitor: monitor.clone(),
+                output_x: *ox,
+                output_y: *oy,
+                position: hyshot_editor::KeyOverlayPosition::from_key(position),
+                debug: *debug,
+            });
+        }
+        Some(Subcommands::ControlPill {
+            kind,
+            state_file,
+            status_file,
+            monitor,
+            x,
+            y,
+        }) => {
+            let pill_kind = if kind == "longshot" {
+                PillKind::Longshot
+            } else {
+                PillKind::Record
+            };
+            let stop_subcmd = if kind == "longshot" {
+                "longshot"
+            } else {
+                "record"
+            };
+            let abort_kind = kind.clone();
+            let on_stop = Arc::new(move || {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .arg(stop_subcmd)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+            });
+            let on_cancel = Arc::new(move || {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["abort-session", "--kind", &abort_kind])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+            });
+            let target_pos = x.zip(*y);
+            return hyshot_editor::run_control_pill(hyshot_editor::ControlPillOptions {
+                kind: pill_kind,
+                state_file: state_file.clone(),
+                status_file: status_file.clone(),
+                monitor: monitor.clone(),
+                target_pos,
+                on_stop,
+                on_cancel,
+            });
+        }
+        Some(Subcommands::ClipboardServe { mime }) => {
+            return hyshot_editor::clipboard::serve_from_stdin(mime.as_deref());
+        }
+        Some(Subcommands::OcrResult { file, delete_after }) => {
+            let cfg = config::Config::load().unwrap_or_default();
+            return capture_studio::run_ocr_result_from_file(file, *delete_after, debug, &cfg);
+        }
+        Some(Subcommands::NotifyWait {
+            summary,
+            body,
+            timeout,
+            file,
+            url,
+        }) => {
+            if let Some(path) = file {
+                crate::save::run_file_action_notification(summary, body, *timeout, path);
+            } else if let Some(url) = url {
+                hyshot_editor::notify::wait_url_notification(summary, body, url, *timeout);
+            }
+            return Ok(());
+        }
+        Some(Subcommands::Tray) => return tray::run_tray(debug),
+        Some(Subcommands::LongshotWorker {
+            output,
+            status_file,
+            monitor,
+            x,
+            y,
+            w,
+            h,
+            ox,
+            oy,
+            ow,
+            oh,
+            fps,
+            debug,
+        }) => {
+            let geometry = crate::geometry::Geometry::new(*x, *y, *w, *h)?;
+            let monitor_geometry = (*ow > 0 && *oh > 0)
+                .then(|| crate::geometry::Geometry::new(*ox, *oy, *ow, *oh))
+                .transpose()?;
+            return longshot::worker::run_longshot_worker(
+                longshot::worker::LongshotWorkerOptions {
+                    output: output.clone(),
+                    status_file: status_file.clone(),
+                    monitor: monitor.clone(),
+                    geometry,
+                    monitor_geometry,
+                    fps: *fps,
+                    debug: *debug,
+                },
+            );
+        }
+        Some(Subcommands::RecordWorker {
+            output,
+            monitor,
+            x,
+            y,
+            w,
+            h,
+            ox,
+            oy,
+            ow,
+            oh,
+            fps,
+            format,
+            quality,
+            poster,
+            bitrate,
+            no_cursor,
+            hw,
+            audio,
+            debug,
+        }) => {
+            let geometry = crate::geometry::Geometry::new(*x, *y, *w, *h)?;
+            let monitor_geometry = (*ow > 0 && *oh > 0)
+                .then(|| crate::geometry::Geometry::new(*ox, *oy, *ow, *oh))
+                .transpose()?;
+            return record::run_record_worker(record::RecordWorkerOptions {
+                output: output.clone(),
+                monitor: monitor.clone(),
+                geometry,
+                monitor_geometry,
+                fps: *fps,
+                format: format.clone(),
+                quality: quality.clone(),
+                poster: poster.clone(),
+                bitrate: bitrate.clone(),
+                no_cursor: *no_cursor,
+                hw: *hw,
+                audio: *audio,
+                debug: *debug,
+            });
+        }
+        _ => {}
+    }
+
+    let config = match config::Config::load() {
+        Ok(cfg) => cfg,
+        Err(err)
+            if matches!(
+                args.subcommand,
+                None | Some(Subcommands::Studio | Subcommands::Gallery | Subcommands::Settings)
+            ) =>
+        {
+            eprintln!(
+                "Warning: config.toml parse error ({err:#}); falling back to defaults for GUI"
+            );
+            config::Config::default()
+        }
+        Err(err) => return Err(err),
     };
 
-    let silent = if args.silent {
-        true
-    } else {
-        !config.capture.notification
-    };
-    let notif_timeout = resolve_notif_timeout(&args, &config);
+    // Ensure the background tray icon is running whenever the user invokes Hyshot.
+    if !matches!(args.subcommand, Some(Subcommands::AbortSession { .. })) {
+        tray::spawn_tray_detached();
+    }
 
-    // Dispatch subcommands
+    // Default entry: open passed images in editor; otherwise the main window (or tray only, per config).
     let subcommand = match args.subcommand.take() {
         Some(cmd) => cmd,
         None => {
-            use clap::CommandFactory;
-            Args::command().print_help()?;
-            println!();
-            return Ok(());
+            if !args.files.is_empty() {
+                return workflow::view_files(args.files, debug, &config);
+            }
+            if config.app.launch_to_tray() {
+                // The tray was ensured above; nothing else to show.
+                return Ok(());
+            }
+            return hub_bridge::run(HubTab::Capture, debug, &config);
         }
     };
 
     match subcommand {
-        Subcommands::Edit { images } => workflow::edit_files(images, &args, &config),
-        Subcommands::Annotate => workflow::screenshot(ScreenshotAction::Annotate, &args, &config),
-        Subcommands::External { name } => workflow::external(name, &args, &config),
-        Subcommands::Longshot => longshot::handle_longshot(&args, &config),
-        Subcommands::Stitch { input, output } => {
-            longshot::handle_stitch(input, output, &args, &config)
+        Subcommands::Capture { delay } => {
+            let secs = delay.unwrap_or(config.capture.self_timer_seconds);
+            if secs > 0 && !crate::countdown::run_countdown(secs)? {
+                return Ok(());
+            }
+            capture_studio::run_smart_capture(CaptureMode::Full, debug, &config)
         }
-        Subcommands::Record => record::handle_record(&args, &config),
-        Subcommands::Now
-        | Subcommands::Win
-        | Subcommands::Area
-        | Subcommands::In5
-        | Subcommands::In10 => {
-            run_screenshot_capture(subcommand, &args, &config, silent, notif_timeout)
+        Subcommands::Studio => hub_bridge::run(HubTab::Capture, debug, &config),
+        Subcommands::Gallery => hub_bridge::run(HubTab::History, debug, &config),
+        Subcommands::Settings => hub_bridge::run(HubTab::Settings, debug, &config),
+        Subcommands::Pin {
+            image,
+            text,
+            monitor,
+        } => capture_studio::run_pin(image, text, monitor.as_deref(), debug, &config),
+        Subcommands::Edit { images } => workflow::edit_files(images, debug, &config),
+        Subcommands::Color => {
+            capture_studio::run_smart_capture(CaptureMode::ColorPicker, debug, &config)
         }
-        Subcommands::Overlay { .. } => unreachable!(),
-    }
-}
-
-fn run_screenshot_capture(
-    subcommand: Subcommands,
-    args: &Args,
-    config: &config::Config,
-    silent: bool,
-    notif_timeout: u32,
-) -> Result<()> {
-    let debug = args.debug;
-    let clipboard_only = args.clipboard_only || !config.capture.save_file;
-    let raw = args.raw;
-
-    // Handle countdown / delay
-    match subcommand {
-        Subcommands::In5 => {
-            countdown(5, silent);
+        Subcommands::Ocr => capture_studio::run_smart_capture(CaptureMode::Ocr, debug, &config),
+        Subcommands::Scan => capture_studio::run_smart_capture(CaptureMode::ScanQr, debug, &config),
+        Subcommands::Qr { text } => capture_studio::run_qr_pin(text, debug, &config),
+        Subcommands::External { name } => {
+            capture_studio::run_smart_capture(CaptureMode::External(name), debug, &config)
         }
-        Subcommands::In10 => {
-            countdown(10, silent);
+        Subcommands::Longshot { geometry } => {
+            let preselected = geometry
+                .as_deref()
+                .map(|g| g.parse::<crate::geometry::Geometry>())
+                .transpose()?;
+            longshot::handle_longshot(debug, &config, preselected)
         }
-        _ => {
-            let delay = resolve_delay(args, config);
-            if delay > Duration::from_secs(0) {
-                sleep(delay);
+        Subcommands::Record { geometry } => {
+            let preselected = geometry
+                .as_deref()
+                .map(|g| g.parse::<crate::geometry::Geometry>())
+                .transpose()?;
+            record::handle_record(debug, &config, preselected)
+        }
+        Subcommands::AbortSession { kind } => {
+            let silent = !config.capture.notification;
+            let timeout = config.capture.notification_timeout;
+            if kind == "longshot" {
+                longshot::abort_longshot(silent, timeout)
+            } else {
+                record::abort_record(silent, timeout)
             }
         }
-    }
-
-    let mut hyprctl_cache = capture::HyprctlCache::new();
-
-    // Start freeze overlay if region mode
-    let is_region = matches!(subcommand, Subcommands::Area);
-    let freeze = is_region && config.advanced.freeze_on_area;
-
-    let freeze_guard = if freeze {
-        if debug {
-            eprintln!("Freeze requested: starting overlay thread");
+        Subcommands::Tray
+        | Subcommands::Overlay { .. }
+        | Subcommands::InputOverlay { .. }
+        | Subcommands::ControlPill { .. }
+        | Subcommands::ClipboardServe { .. }
+        | Subcommands::NotifyWait { .. }
+        | Subcommands::OcrResult { .. }
+        | Subcommands::LongshotWorker { .. }
+        | Subcommands::RecordWorker { .. } => {
+            unreachable!()
         }
-        let guard = freeze::start_freeze(None, debug)?;
-        if debug {
-            eprintln!("Freeze guard acquired");
-        }
-        Some(guard)
-    } else {
-        None
-    };
-
-    let geometry = match subcommand {
-        Subcommands::Now | Subcommands::In5 | Subcommands::In10 => {
-            capture::grab_active_output(debug, &mut hyprctl_cache)?
-        }
-        Subcommands::Area => match capture::grab_region(debug) {
-            Ok(geo) => geo,
-            Err(err) => {
-                if !silent && capture::is_region_selection_cancelled(&err) {
-                    let _ = Notification::new()
-                        .summary("Region mode")
-                        .body("Drag to select an area.")
-                        .appname("Hyshot")
-                        .timeout(notif_timeout as i32)
-                        .show();
-                }
-                return Err(err);
-            }
-        },
-        Subcommands::Win => {
-            let geo = capture::grab_window(debug, &mut hyprctl_cache)?;
-            utils::trim(&geo, debug)?
-        }
-        _ => unreachable!(),
-    };
-
-    let image_bytes = if freeze_guard.is_some() {
-        Some(crate::utils::capture_region_with_grim_cli(
-            &geometry,
-            &config.capture,
-        )?)
-    } else {
-        None
-    };
-
-    if let Some(guard) = freeze_guard {
-        guard.stop()?;
-    }
-
-    let save_dir = config::get_screenshots_dir(args.output_folder.clone(), config, debug)?;
-    let save_dir = if !clipboard_only && !raw {
-        config::ensure_directory(&save_dir.to_string_lossy())?
-    } else {
-        save_dir
-    };
-    let filename = args
-        .filename
-        .clone()
-        .unwrap_or_else(|| default_filename(Local::now()));
-    let save_fullpath = save_dir.join(&filename);
-
-    save::save_geometry(
-        &geometry,
-        &save_fullpath,
-        SaveOptions {
-            capture: config.capture.clone(),
-            clipboard_only,
-            raw,
-            command: None, // custom external command is run in Edit mode
-            silent,
-            notif_timeout,
-            debug,
-            image_bytes,
-            upload: args.upload,
-            upload_command: config.capture.upload_command.clone(),
-        },
-    )?;
-
-    Ok(())
-}
-
-fn countdown(seconds: u64, silent: bool) {
-    if silent {
-        sleep(Duration::from_secs(seconds));
-        return;
-    }
-    for i in (1..=seconds).rev() {
-        let _ = Notification::new()
-            .summary("准备截图")
-            .body(&format!("倒计时: {} 秒", i))
-            .timeout(1000)
-            .appname("Hyshot")
-            .show();
-        sleep(Duration::from_secs(1));
     }
 }

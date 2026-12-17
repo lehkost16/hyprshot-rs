@@ -4,6 +4,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use blade_graphics as gpu;
@@ -13,7 +14,10 @@ use futures::channel::oneshot::Receiver;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
-use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_client::{
+    Proxy,
+    protocol::{wl_output, wl_surface},
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -23,19 +27,23 @@ use wayland_protocols::{
     xdg::shell::client::xdg_toplevel::XdgToplevel,
 };
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+};
 
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
-    PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, Size, Tiling, WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowParams, px, size,
+    AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, LayerShellAnchor,
+    LayerShellKeyboardInteractivity, LayerShellLayer, Modifiers, Output, Pixels, PlatformDisplay,
+    PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Size, Tiling,
+    WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowControls, WindowDecorations, WindowParams, px, size,
 };
 use crate::{
     Capslock,
     platform::{
         PlatformAtlas, PlatformInputHandler, PlatformWindow,
         blade::{BladeContext, BladeRenderer, BladeSurfaceConfig},
-        linux::wayland::{display::WaylandDisplay, serial::SerialKind},
+        linux::wayland::{client::LayerMoveSync, display::WaylandDisplay, serial::SerialKind},
     },
 };
 use crate::{WindowKind, scene::Scene};
@@ -82,18 +90,32 @@ struct InProgressConfigure {
     tiling: Tiling,
 }
 
+pub(crate) enum WaylandWindowRole {
+    Xdg {
+        xdg_surface: xdg_surface::XdgSurface,
+        toplevel: xdg_toplevel::XdgToplevel,
+        decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+    },
+    Layer {
+        layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        keyboard_interactivity: LayerShellKeyboardInteractivity,
+        margin: (i32, i32, i32, i32),
+        committed_margin: (i32, i32),
+        drag_grab: Option<Point<Pixels>>,
+    },
+}
+
 pub struct WaylandWindowState {
-    xdg_surface: xdg_surface::XdgSurface,
+    role: WaylandWindowRole,
     acknowledged_first_configure: bool,
     pub surface: wl_surface::WlSurface,
-    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     app_id: Option<String>,
     appearance: WindowAppearance,
     blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
-    toplevel: xdg_toplevel::XdgToplevel,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: HashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
+    target_output: Option<wl_output::WlOutput>,
     globals: Globals,
     renderer: BladeRenderer,
     bounds: Bounds<Pixels>,
@@ -111,9 +133,12 @@ pub struct WaylandWindowState {
     hovered: bool,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    pending_resize: Option<Size<Pixels>>,
+    desired_programmatic_size: Option<(Size<Pixels>, Instant)>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
+    lock_fixed_size: bool,
 }
 
 #[derive(Clone)]
@@ -123,18 +148,18 @@ pub struct WaylandWindowStatePtr {
 }
 
 impl WaylandWindowState {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
-        xdg_surface: xdg_surface::XdgSurface,
-        toplevel: xdg_toplevel::XdgToplevel,
-        decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+        role: WaylandWindowRole,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
         globals: Globals,
         gpu_context: &BladeContext,
         options: WindowParams,
+        target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<Self> {
         let renderer = {
             let raw_window = RawWindow {
@@ -148,8 +173,8 @@ impl WaylandWindowState {
             };
             let config = BladeSurfaceConfig {
                 size: gpu::Extent {
-                    width: options.bounds.size.width.0 as u32,
-                    height: options.bounds.size.height.0 as u32,
+                    width: options.bounds.size.width.0.max(1.0) as u32,
+                    height: options.bounds.size.height.0.max(1.0) as u32,
                     depth: 1,
                 },
                 transparent: true,
@@ -158,17 +183,16 @@ impl WaylandWindowState {
         };
 
         Ok(Self {
-            xdg_surface,
+            role,
             acknowledged_first_configure: false,
             surface,
-            decoration,
             app_id: None,
             blur: None,
-            toplevel,
             viewport,
             globals,
             outputs: HashMap::default(),
             display: None,
+            target_output,
             renderer,
             bounds: options.bounds,
             scale: 1.0,
@@ -181,6 +205,8 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            pending_resize: None,
+            desired_programmatic_size: None,
             client,
             appearance,
             handle,
@@ -189,6 +215,7 @@ impl WaylandWindowState {
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
+            lock_fixed_size: !options.is_resizable || options.kind == WindowKind::PopUp,
         })
     }
 
@@ -237,17 +264,28 @@ impl Drop for WaylandWindow {
         let client = state.client.clone();
 
         state.renderer.destroy();
-        if let Some(decoration) = &state.decoration {
-            decoration.destroy();
-        }
         if let Some(blur) = &state.blur {
             blur.release();
         }
-        state.toplevel.destroy();
         if let Some(viewport) = &state.viewport {
             viewport.destroy();
         }
-        state.xdg_surface.destroy();
+        match &state.role {
+            WaylandWindowRole::Xdg {
+                xdg_surface,
+                toplevel,
+                decoration,
+            } => {
+                if let Some(decoration) = decoration {
+                    decoration.destroy();
+                }
+                toplevel.destroy();
+                xdg_surface.destroy();
+            }
+            WaylandWindowRole::Layer { layer_surface, .. } => {
+                layer_surface.destroy();
+            }
+        }
         state.surface.destroy();
 
         let state_ptr = self.0.clone();
@@ -280,32 +318,90 @@ impl WaylandWindow {
         params: WindowParams,
         appearance: WindowAppearance,
         parent: Option<XdgToplevel>,
+        target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
-        let xdg_surface = globals
-            .wm_base
-            .get_xdg_surface(&surface, &globals.qh, surface.id());
-        let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
 
-        if params.kind == WindowKind::Floating {
-            toplevel.set_parent(parent.as_ref());
-        }
+        let role = if let (Some(layer_opts), Some(layer_shell)) =
+            (params.layer_shell.as_ref(), globals.layer_shell.as_ref())
+        {
+            let layer_surface = layer_shell.get_layer_surface(
+                &surface,
+                target_output.as_ref(),
+                layer_opts.layer.to_wlr(),
+                layer_opts.namespace.clone(),
+                &globals.qh,
+                surface.id(),
+            );
+            layer_surface.set_anchor(layer_opts.anchor.to_wlr());
+            layer_surface.set_exclusive_zone(layer_opts.exclusive_zone);
+            let (top, right, bottom, left) = layer_opts.margin;
+            layer_surface.set_margin(top, right, bottom, left);
+            layer_surface.set_keyboard_interactivity(
+                layer_opts
+                    .keyboard_interactivity
+                    .to_wlr(layer_surface.version()),
+            );
+            // wlr-layer-shell requires non-zero dimensions unless opposite edges are both anchored.
+            let width = if layer_opts.anchor.left && layer_opts.anchor.right {
+                0
+            } else {
+                params.bounds.size.width.0.max(1.0).round() as u32
+            };
+            let height = if layer_opts.anchor.top && layer_opts.anchor.bottom {
+                0
+            } else {
+                params.bounds.size.height.0.max(1.0).round() as u32
+            };
+            layer_surface.set_size(width, height);
+            WaylandWindowRole::Layer {
+                layer_surface,
+                keyboard_interactivity: layer_opts.keyboard_interactivity,
+                margin: layer_opts.margin,
+                committed_margin: (layer_opts.margin.0, layer_opts.margin.3),
+                drag_grab: None,
+            }
+        } else {
+            let xdg_surface = globals
+                .wm_base
+                .get_xdg_surface(&surface, &globals.qh, surface.id());
+            let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
 
-        let min_size = params.window_min_size.unwrap_or(params.bounds.size);
-        toplevel.set_min_size(min_size.width.0 as i32, min_size.height.0 as i32);
-        toplevel.set_max_size(min_size.width.0 as i32, min_size.height.0 as i32);
+            if params.kind == WindowKind::Floating {
+                toplevel.set_parent(parent.as_ref());
+            }
+
+            let lock_fixed_size = !params.is_resizable || params.kind == WindowKind::PopUp;
+            if lock_fixed_size {
+                let min_size = params.window_min_size.unwrap_or(params.bounds.size);
+                toplevel.set_min_size(min_size.width.0 as i32, min_size.height.0 as i32);
+                toplevel.set_max_size(min_size.width.0 as i32, min_size.height.0 as i32);
+            } else if let Some(min_size) = params.window_min_size {
+                toplevel.set_min_size(min_size.width.0 as i32, min_size.height.0 as i32);
+            }
+
+            let decoration =
+                globals
+                    .decoration_manager
+                    .as_ref()
+                    .map(|decoration_manager| {
+                        decoration_manager.get_toplevel_decoration(
+                            &toplevel,
+                            &globals.qh,
+                            surface.id(),
+                        )
+                    });
+
+            WaylandWindowRole::Xdg {
+                xdg_surface,
+                toplevel,
+                decoration,
+            }
+        };
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
             fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
         }
-
-        // Attempt to set up window decorations based on the requested configuration
-        let decoration = globals
-            .decoration_manager
-            .as_ref()
-            .map(|decoration_manager| {
-                decoration_manager.get_toplevel_decoration(&toplevel, &globals.qh, surface.id())
-            });
 
         let viewport = globals
             .viewporter
@@ -316,22 +412,19 @@ impl WaylandWindow {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
                 surface.clone(),
-                xdg_surface,
-                toplevel,
-                decoration,
+                role,
                 appearance,
                 viewport,
                 client,
                 globals,
                 gpu_context,
                 params,
+                target_output,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
         });
 
-        // Kick things off
-        surface.commit();
-
+        // Initial commit happens in `map_window()` after fullscreen/app_id/decorations are configured.
         Ok((this, surface.id()))
     }
 }
@@ -345,8 +438,11 @@ impl WaylandWindowStatePtr {
         self.state.borrow().surface.clone()
     }
 
-    pub fn toplevel(&self) -> xdg_toplevel::XdgToplevel {
-        self.state.borrow().toplevel.clone()
+    pub fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
+        match &self.state.borrow().role {
+            WaylandWindowRole::Xdg { toplevel, .. } => Some(toplevel.clone()),
+            WaylandWindowRole::Layer { .. } => None,
+        }
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -354,14 +450,210 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self) {
-        let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
-        state.resize_throttle = false;
-        drop(state);
+        let pending_resize = {
+            let mut state = self.state.borrow_mut();
+            state.surface.frame(&state.globals.qh, state.surface.id());
+            state.resize_throttle = false;
+            let pending = state.pending_resize.take();
+            if let Some(target) = pending {
+                let w = target.width.0.round().max(1.0) as i32;
+                let h = target.height.0.round().max(1.0) as i32;
+                state.desired_programmatic_size =
+                    Some((target, Instant::now() + Duration::from_millis(250)));
+                match &state.role {
+                    WaylandWindowRole::Xdg {
+                        xdg_surface,
+                        toplevel,
+                        ..
+                    } => {
+                        if state.lock_fixed_size {
+                            toplevel.set_min_size(w, h);
+                            toplevel.set_max_size(w, h);
+                        }
+                        xdg_surface.set_window_geometry(0, 0, w, h);
+                    }
+                    WaylandWindowRole::Layer { layer_surface, .. } => {
+                        layer_surface.set_size(w as u32, h as u32);
+                    }
+                }
+            }
+            pending
+        };
+        if let Some(target) = pending_resize {
+            self.resize(target);
+        }
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
             fun(Default::default());
+        }
+    }
+
+    pub fn handle_layer_surface_event(&self, event: zwlr_layer_surface_v1::Event) -> bool {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                let configured_size = if width > 0 && height > 0 {
+                    Some(size(px(width as f32), px(height as f32)))
+                } else {
+                    None
+                };
+                {
+                    let mut state = self.state.borrow_mut();
+                    if let WaylandWindowRole::Layer { layer_surface, .. } = &state.role {
+                        layer_surface.ack_configure(serial);
+                    }
+                    if let Some(new_size) = configured_size {
+                        state.window_bounds = Bounds {
+                            origin: Point::default(),
+                            size: new_size,
+                        };
+                    }
+                }
+                if let Some(new_size) = configured_size {
+                    self.resize(new_size);
+                }
+                let mut state = self.state.borrow_mut();
+                let request_frame_callback = !state.acknowledged_first_configure;
+                if request_frame_callback {
+                    state.acknowledged_first_configure = true;
+                    drop(state);
+                    self.frame();
+                }
+                false
+            }
+            zwlr_layer_surface_v1::Event::Closed => true,
+            _ => false,
+        }
+    }
+
+    pub fn demote_layer_keyboard_focus(&self) {
+        let mut state = self.state.borrow_mut();
+        let should_commit = if let WaylandWindowRole::Layer {
+            layer_surface,
+            keyboard_interactivity,
+            ..
+        } = &mut state.role
+            && *keyboard_interactivity == LayerShellKeyboardInteractivity::Exclusive
+            && layer_surface.version() >= 4
+        {
+            *keyboard_interactivity = LayerShellKeyboardInteractivity::OnDemand;
+            layer_surface.set_keyboard_interactivity(
+                zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
+            );
+            true
+        } else {
+            false
+        };
+        if should_commit && state.acknowledged_first_configure {
+            state.surface.commit();
+        }
+    }
+
+    pub fn promote_layer_keyboard_focus(&self) {
+        let mut state = self.state.borrow_mut();
+        let should_commit = if let WaylandWindowRole::Layer {
+            layer_surface,
+            keyboard_interactivity,
+            ..
+        } = &mut state.role
+            && *keyboard_interactivity == LayerShellKeyboardInteractivity::OnDemand
+        {
+            *keyboard_interactivity = LayerShellKeyboardInteractivity::Exclusive;
+            layer_surface.set_keyboard_interactivity(
+                zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
+            );
+            true
+        } else {
+            false
+        };
+        if should_commit && state.acknowledged_first_configure {
+            state.surface.commit();
+        }
+    }
+
+    pub fn confirm_layer_drag_margin(&self, applied_top: i32, applied_left: i32) {
+        let mut state = self.state.borrow_mut();
+        if let WaylandWindowRole::Layer {
+            committed_margin, ..
+        } = &mut state.role
+        {
+            *committed_margin = (applied_top, applied_left);
+        }
+    }
+
+    pub fn handle_layer_drag_motion(&self, position: Point<Pixels>) -> bool {
+        let mut state = self.state.borrow_mut();
+        let scale = state.scale.max(0.25);
+        let win_w = state.bounds.size.width.0.round() as i32;
+        let win_h = state.bounds.size.height.0.round() as i32;
+        let max_bounds = state.display.as_ref().map(|(_, output)| {
+            let out_w = (output.bounds.size.width.0 as f32 / scale).round() as i32;
+            let out_h = (output.bounds.size.height.0 as f32 / scale).round() as i32;
+            ((out_w - win_w).max(0), (out_h - win_h).max(0))
+        });
+
+        let applied = match &mut state.role {
+            WaylandWindowRole::Layer {
+                layer_surface,
+                margin,
+                committed_margin,
+                drag_grab: Some(grab),
+                ..
+            } => {
+                // Wayland pointer coords are relative to the compositor's committed origin,
+                // so `committed_margin + (position - grab)` stays exact even across fast drags.
+                let mut new_left = (committed_margin.1 as f32 + position.x.0 - grab.x.0)
+                    .round() as i32;
+                let mut new_top = (committed_margin.0 as f32 + position.y.0 - grab.y.0)
+                    .round() as i32;
+                new_left = new_left.max(0);
+                new_top = new_top.max(0);
+                if let Some((max_x, max_y)) = max_bounds {
+                    new_left = new_left.min(max_x);
+                    new_top = new_top.min(max_y);
+                }
+                if new_left != margin.3 || new_top != margin.0 {
+                    margin.0 = new_top;
+                    margin.3 = new_left;
+                    layer_surface.set_margin(margin.0, margin.1, margin.2, margin.3);
+                    Some((new_top, new_left))
+                } else {
+                    None
+                }
+            }
+            _ => return false,
+        };
+        if let Some((applied_top, applied_left)) = applied {
+            state.surface.commit();
+            state.globals.display.sync(
+                &state.globals.qh,
+                LayerMoveSync {
+                    surface_id: state.surface.id(),
+                    applied_top,
+                    applied_left,
+                },
+            );
+        }
+        true
+    }
+
+    pub fn end_layer_drag(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        if let WaylandWindowRole::Layer {
+            margin,
+            committed_margin,
+            drag_grab,
+            ..
+        } = &mut state.role
+        {
+            *committed_margin = (margin.0, margin.3);
+            drag_grab.take().is_some()
+        } else {
+            false
         }
     }
 
@@ -393,28 +685,50 @@ impl WaylandWindowStatePtr {
                     } else if configure.resizing {
                         state.resize_throttle = true;
                     }
-                    if !configure.fullscreen && !configure.maximized {
-                        configure.size = if got_unmaximized {
-                            Some(state.window_bounds.size)
-                        } else {
-                            compute_outer_size(state.inset(), configure.size, state.tiling)
-                        };
-                        if let Some(size) = configure.size {
-                            state.window_bounds = Bounds {
-                                origin: Point::default(),
-                                size,
-                            };
+                    let mut skip_stale_configure = false;
+                    if !configure.resizing && !configure.fullscreen && !configure.maximized {
+                        if state.pending_resize.is_some() {
+                            skip_stale_configure = true;
+                        } else if let Some((desired, deadline)) = state.desired_programmatic_size {
+                            let matches_desired = configure.size.is_some_and(|s| {
+                                (s.width.0 - desired.width.0).abs() <= 1.0
+                                    && (s.height.0 - desired.height.0).abs() <= 1.0
+                            });
+                            if matches_desired {
+                                // Compositor confirmed our programmatic size (up to ±1px fractional rounding).
+                                state.desired_programmatic_size = None;
+                                skip_stale_configure = true;
+                            } else if Instant::now() >= deadline {
+                                state.desired_programmatic_size = None;
+                            } else {
+                                skip_stale_configure = true;
+                            }
                         }
+                    } else {
+                        state.desired_programmatic_size = None;
                     }
-                    drop(state);
-                    if let Some(size) = configure.size {
-                        self.resize(size);
+                    if !skip_stale_configure {
+                        if !configure.fullscreen && !configure.maximized {
+                            configure.size = if got_unmaximized {
+                                Some(state.window_bounds.size)
+                            } else {
+                                compute_outer_size(state.inset(), configure.size, state.tiling)
+                            };
+                            if let Some(size) = configure.size {
+                                state.window_bounds = Bounds {
+                                    origin: Point::default(),
+                                    size,
+                                };
+                            }
+                        }
+                        drop(state);
+                        if let Some(size) = configure.size {
+                            self.resize(size);
+                        }
                     }
                 }
             }
             let mut state = self.state.borrow_mut();
-            state.xdg_surface.ack_configure(serial);
-
             let window_geometry = inset_by_tiling(
                 state.bounds.map_origin(|_| px(0.0)),
                 state.inset(),
@@ -423,12 +737,15 @@ impl WaylandWindowStatePtr {
             .map(|v| v.0 as i32)
             .map_size(|v| if v <= 0 { 1 } else { v });
 
-            state.xdg_surface.set_window_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
+            if let WaylandWindowRole::Xdg { xdg_surface, .. } = &state.role {
+                xdg_surface.ack_configure(serial);
+                xdg_surface.set_window_geometry(
+                    window_geometry.origin.x,
+                    window_geometry.origin.y,
+                    window_geometry.size.width,
+                    window_geometry.size.height,
+                );
+            }
 
             let request_frame_callback = !state.acknowledged_first_configure;
             if request_frame_callback {
@@ -677,7 +994,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
-        let (size, scale) = {
+        let (size, scale, surface_id, client) = {
             let mut state = self.state.borrow_mut();
             if size.is_none_or(|size| size == state.bounds.size)
                 && scale.is_none_or(|scale| scale == state.scale)
@@ -692,8 +1009,15 @@ impl WaylandWindowStatePtr {
             }
             let device_bounds = state.bounds.to_device_pixels(state.scale);
             state.renderer.update_drawable_size(device_bounds.size);
-            (state.bounds.size, state.scale)
+            (
+                state.bounds.size,
+                state.scale,
+                state.surface.id(),
+                state.client.clone(),
+            )
         };
+
+        client.clamp_mouse_location_for_surface(&surface_id, size);
 
         if let Some(ref mut fun) = self.callbacks.borrow_mut().resize {
             fun(size, scale);
@@ -749,6 +1073,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_hovered(&self, focus: bool) {
+        self.state.borrow_mut().hovered = focus;
         if let Some(ref mut fun) = self.callbacks.borrow_mut().hover_status_change {
             fun(focus);
         }
@@ -844,27 +1169,40 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().bounds.size
     }
 
-    fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.borrow();
-        let state_ptr = self.0.clone();
-        let dp_size = size.to_device_pixels(self.scale_factor());
-
-        state.toplevel.set_min_size(size.width.0 as i32, size.height.0 as i32);
-        state.toplevel.set_max_size(size.width.0 as i32, size.height.0 as i32);
-        state.surface.commit();
-
-        state.xdg_surface.set_window_geometry(
-            state.bounds.origin.x.0 as i32,
-            state.bounds.origin.y.0 as i32,
-            dp_size.width.0,
-            dp_size.height.0,
+    fn resize(&mut self, target_size: Size<Pixels>) {
+        let mut state = self.borrow_mut();
+        let rounded = size(
+            px(target_size.width.0.round().max(1.0)),
+            px(target_size.height.0.round().max(1.0)),
         );
+        if state.acknowledged_first_configure {
+            // Coalesce rapid programmatic resizes (e.g. scroll zoom) to one atomic swapchain resize per vblank.
+            if state.pending_resize.is_none() && state.bounds.size == rounded {
+                return;
+            }
+            state.pending_resize = Some(rounded);
+            return;
+        }
 
-        state
-            .globals
-            .executor
-            .spawn(async move { state_ptr.resize(size) })
-            .detach();
+        let w = rounded.width.0 as i32;
+        let h = rounded.height.0 as i32;
+        match &state.role {
+            WaylandWindowRole::Xdg {
+                xdg_surface,
+                toplevel,
+                ..
+            } => {
+                if state.lock_fixed_size {
+                    toplevel.set_min_size(w, h);
+                    toplevel.set_max_size(w, h);
+                }
+                xdg_surface.set_window_geometry(0, 0, w, h);
+            }
+            WaylandWindowRole::Layer { layer_surface, .. } => {
+                layer_surface.set_size(w as u32, h as u32);
+            }
+        }
+        state.pending_resize = Some(rounded);
     }
 
     fn scale_factor(&self) -> f32 {
@@ -932,9 +1270,22 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
+        let state = self.borrow();
+        if let WaylandWindowRole::Layer {
+            keyboard_interactivity,
+            ..
+        } = &state.role
+        {
+            if *keyboard_interactivity != LayerShellKeyboardInteractivity::None {
+                let client = state.client.clone();
+                let surface_id = state.surface.id();
+                drop(state);
+                client.activate_layer_surface(&surface_id);
+            }
+            return;
+        }
         // Try to request an activation token. Even though the activation is likely going to be rejected,
         // KWin and Mutter can use the app_id to visually indicate we're requesting attention.
-        let state = self.borrow();
         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
         {
             state.client.set_pending_activation(state.surface.id());
@@ -957,13 +1308,22 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        self.borrow().toplevel.set_title(title.to_string());
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &self.borrow().role {
+            toplevel.set_title(title.to_string());
+        }
     }
 
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
-        state.toplevel.set_app_id(app_id.to_owned());
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &state.role {
+            toplevel.set_app_id(app_id.to_owned());
+        }
         state.app_id = Some(app_id.to_owned());
+    }
+
+    fn map_window(&mut self) -> anyhow::Result<()> {
+        self.borrow().surface.commit();
+        Ok(())
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
@@ -973,24 +1333,33 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn minimize(&self) {
-        self.borrow().toplevel.set_minimized();
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &self.borrow().role {
+            toplevel.set_minimized();
+        }
     }
 
     fn zoom(&self) {
         let state = self.borrow();
-        if !state.maximized {
-            state.toplevel.set_maximized();
-        } else {
-            state.toplevel.unset_maximized();
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &state.role {
+            if !state.maximized {
+                toplevel.set_maximized();
+            } else {
+                toplevel.unset_maximized();
+            }
         }
     }
 
     fn toggle_fullscreen(&self) {
-        let mut state = self.borrow_mut();
-        if !state.fullscreen {
-            state.toplevel.set_fullscreen(None);
-        } else {
-            state.toplevel.unset_fullscreen();
+        let state = self.borrow();
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &state.role {
+            if !state.fullscreen {
+                toplevel.set_fullscreen(state.target_output.as_ref());
+            } else {
+                toplevel.unset_fullscreen();
+            }
+            if state.acknowledged_first_configure {
+                state.surface.commit();
+            }
         }
     }
 
@@ -1054,28 +1423,84 @@ impl PlatformWindow for WaylandWindow {
 
     fn show_window_menu(&self, position: Point<Pixels>) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        state.toplevel.show_window_menu(
-            &state.globals.seat,
-            serial,
-            position.x.0 as i32,
-            position.y.0 as i32,
-        );
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &state.role {
+            let serial = state.client.get_serial(SerialKind::MousePress);
+            toplevel.show_window_menu(
+                &state.globals.seat,
+                serial,
+                position.x.0 as i32,
+                position.y.0 as i32,
+            );
+        }
     }
 
     fn start_window_move(&self) {
-        let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
-        state.toplevel._move(&state.globals.seat, serial);
+        let mut state_ref = self.borrow_mut();
+        let state = &mut *state_ref;
+        let mouse_loc = state.client.get_client().borrow().mouse_location;
+        match &mut state.role {
+            WaylandWindowRole::Xdg { toplevel, .. } => {
+                let serial = state.client.get_serial(SerialKind::MousePress);
+                toplevel._move(&state.globals.seat, serial);
+            }
+            WaylandWindowRole::Layer {
+                margin,
+                committed_margin,
+                drag_grab,
+                ..
+            } => {
+                *committed_margin = (margin.0, margin.3);
+                *drag_grab = mouse_loc;
+            }
+        }
     }
 
     fn start_window_resize(&self, edge: crate::ResizeEdge) {
         let state = self.borrow();
-        state.toplevel.resize(
-            &state.globals.seat,
-            state.client.get_serial(SerialKind::MousePress),
-            edge.to_xdg(),
-        )
+        if let WaylandWindowRole::Xdg { toplevel, .. } = &state.role {
+            toplevel.resize(
+                &state.globals.seat,
+                state.client.get_serial(SerialKind::MousePress),
+                edge.to_xdg(),
+            );
+        }
+    }
+
+    fn set_input_region(&self, rects: Option<&[Bounds<Pixels>]>) {
+        let state = self.borrow();
+        match rects {
+            Some(rects) => {
+                let region = state.globals.compositor.create_region(&state.globals.qh, ());
+                for rect in rects {
+                    let x = f32::from(rect.origin.x).round() as i32;
+                    let y = f32::from(rect.origin.y).round() as i32;
+                    let w = f32::from(rect.size.width).round().max(0.0) as i32;
+                    let h = f32::from(rect.size.height).round().max(0.0) as i32;
+                    if w > 0 && h > 0 {
+                        region.add(x, y, w, h);
+                    }
+                }
+                state.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            None => {
+                state.surface.set_input_region(None);
+            }
+        }
+        state.surface.commit();
+    }
+
+    fn start_file_drag(
+        &self,
+        uri_list: &str,
+        gnome_uri_list: &str,
+        icon: Option<crate::FileDragIcon>,
+    ) -> bool {
+        let (client, surface) = {
+            let state = self.borrow();
+            (state.client.clone(), state.surface.clone())
+        };
+        client.start_file_drag(&surface, uri_list, gnome_uri_list, icon)
     }
 
     fn window_decorations(&self) -> Decorations {
@@ -1091,9 +1516,20 @@ impl PlatformWindow for WaylandWindow {
     fn request_decorations(&self, decorations: WindowDecorations) {
         let mut state = self.borrow_mut();
         state.decorations = decorations;
-        if let Some(decoration) = state.decoration.as_ref() {
-            decoration.set_mode(decorations.to_xdg());
-            update_window(state);
+        match &state.role {
+            WaylandWindowRole::Xdg {
+                decoration: Some(decoration),
+                ..
+            } => {
+                decoration.set_mode(decorations.to_xdg());
+                update_window(state);
+            }
+            WaylandWindowRole::Layer { .. } => {
+                update_window(state);
+            }
+            WaylandWindowRole::Xdg {
+                decoration: None, ..
+            } => {}
         }
     }
 
@@ -1167,6 +1603,56 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
     }
 
     region.destroy();
+}
+
+impl LayerShellLayer {
+    fn to_wlr(self) -> zwlr_layer_shell_v1::Layer {
+        match self {
+            LayerShellLayer::Background => zwlr_layer_shell_v1::Layer::Background,
+            LayerShellLayer::Bottom => zwlr_layer_shell_v1::Layer::Bottom,
+            LayerShellLayer::Top => zwlr_layer_shell_v1::Layer::Top,
+            LayerShellLayer::Overlay => zwlr_layer_shell_v1::Layer::Overlay,
+        }
+    }
+}
+
+impl LayerShellKeyboardInteractivity {
+    fn to_wlr(self, version: u32) -> zwlr_layer_surface_v1::KeyboardInteractivity {
+        match self {
+            LayerShellKeyboardInteractivity::None => {
+                zwlr_layer_surface_v1::KeyboardInteractivity::None
+            }
+            LayerShellKeyboardInteractivity::Exclusive => {
+                zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
+            }
+            LayerShellKeyboardInteractivity::OnDemand => {
+                if version >= 4 {
+                    zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand
+                } else {
+                    zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
+                }
+            }
+        }
+    }
+}
+
+impl LayerShellAnchor {
+    fn to_wlr(self) -> zwlr_layer_surface_v1::Anchor {
+        let mut anchor = zwlr_layer_surface_v1::Anchor::empty();
+        if self.top {
+            anchor |= zwlr_layer_surface_v1::Anchor::Top;
+        }
+        if self.bottom {
+            anchor |= zwlr_layer_surface_v1::Anchor::Bottom;
+        }
+        if self.left {
+            anchor |= zwlr_layer_surface_v1::Anchor::Left;
+        }
+        if self.right {
+            anchor |= zwlr_layer_surface_v1::Anchor::Right;
+        }
+        anchor
+    }
 }
 
 impl WindowDecorations {

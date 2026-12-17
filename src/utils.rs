@@ -5,97 +5,32 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::geometry::Geometry;
-
-#[cfg(feature = "freeze")]
+#[cfg(target_os = "linux")]
 use wayland_client::{
-    Connection, Dispatch, QueueHandle,
-    protocol::{wl_output::Mode as WlOutputMode, wl_output::WlOutput, wl_registry::WlRegistry},
+    Connection, Dispatch, QueueHandle, WEnum,
+    protocol::{
+        wl_output::{Mode as WlOutputMode, Transform as WlOutputTransform, WlOutput},
+        wl_registry::WlRegistry,
+    },
 };
-#[cfg(feature = "freeze")]
+#[cfg(target_os = "linux")]
 use wayland_protocols::xdg::xdg_output::zv1::client::{
     zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::ZxdgOutputV1,
 };
 
 pub fn runtime_state_path(filename: &str) -> PathBuf {
-    let mut dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    dir.push("hyshot");
-    if std::fs::create_dir_all(&dir).is_err() {
-        dir = std::env::temp_dir();
+    if let Ok(path) = crate::capture_session::state_path(filename) {
+        return path;
     }
-    dir.join(filename)
+    std::env::temp_dir().join(filename)
 }
 
-pub fn trim(geometry: &Geometry, debug: bool) -> Result<Geometry> {
-    if debug {
-        eprintln!("Input geometry: {}", geometry);
-    }
-    let x = geometry.x;
-    let y = geometry.y;
-    let width = geometry.width;
-    let height = geometry.height;
-
-    let mut mon_x = 0;
-    let mut mon_y = 0;
-    let mut mon_width = 0;
-    let mut mon_height = 0;
-
-    let mut found = false;
-
-    #[cfg(feature = "freeze")]
-    if let Some((mx, my, mw, mh)) = wayland_monitor_bounds(x, y)? {
-        mon_x = mx;
-        mon_y = my;
-        mon_width = mw;
-        mon_height = mh;
-        found = true;
-    }
-
-    if !found {
-        if debug {
-            eprintln!("Warning: could not determine monitor bounds; using raw geometry");
-        }
-        return Ok(*geometry);
-    }
-
-    let mut cropped_x = x;
-    let mut cropped_y = y;
-    let mut cropped_width = width;
-    let mut cropped_height = height;
-
-    if x + width > mon_x + mon_width {
-        cropped_width = mon_x + mon_width - x;
-    }
-    if y + height > mon_y + mon_height {
-        cropped_height = mon_y + mon_height - y;
-    }
-    if x < mon_x {
-        cropped_x = mon_x;
-        cropped_width -= mon_x - x;
-    }
-    if y < mon_y {
-        cropped_y = mon_y;
-        cropped_height -= mon_y - y;
-    }
-
-    if cropped_width <= 0 || cropped_height <= 0 {
-        return Err(anyhow::anyhow!(
-            "Invalid cropped dimensions: width={} or height={}",
-            cropped_width,
-            cropped_height
-        ));
-    }
-
-    let cropped = Geometry::new(cropped_x, cropped_y, cropped_width, cropped_height)?;
-    if debug {
-        eprintln!("Cropped geometry: {}", cropped);
-    }
-    Ok(cropped)
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorInfo>> {
+    anyhow::bail!("Wayland output query is only supported on Linux")
 }
 
-#[cfg(feature = "freeze")]
+#[cfg(target_os = "linux")]
 pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorInfo>> {
     let conn = Connection::connect_to_env().context("Failed to connect to Wayland")?;
     let mut event_queue = conn.new_event_queue();
@@ -114,6 +49,7 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
         pos_y: Option<i32>,
         mode_width: Option<i32>,
         mode_height: Option<i32>,
+        rotated_90: bool,
         scale: i32,
         logical_x: Option<i32>,
         logical_y: Option<i32>,
@@ -158,6 +94,7 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
                             pos_y: None,
                             mode_width: None,
                             mode_height: None,
+                            rotated_90: false,
                             scale: 1,
                             logical_x: None,
                             logical_y: None,
@@ -191,9 +128,20 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
                 wayland_client::protocol::wl_output::Event::Name { name } => {
                     entry.name = Some(name);
                 }
-                wayland_client::protocol::wl_output::Event::Geometry { x, y, .. } => {
+                wayland_client::protocol::wl_output::Event::Geometry {
+                    x, y, transform, ..
+                } => {
                     entry.pos_x = Some(x);
                     entry.pos_y = Some(y);
+                    entry.rotated_90 = matches!(
+                        transform,
+                        WEnum::Value(
+                            WlOutputTransform::_90
+                                | WlOutputTransform::_270
+                                | WlOutputTransform::Flipped90
+                                | WlOutputTransform::Flipped270
+                        )
+                    );
                 }
                 wayland_client::protocol::wl_output::Event::Mode {
                     flags,
@@ -247,17 +195,7 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
         }
     }
 
-    impl Dispatch<ZxdgOutputManagerV1, ()> for State {
-        fn event(
-            _: &mut Self,
-            _: &ZxdgOutputManagerV1,
-            _: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::Event,
-            _: &(),
-            _: &Connection,
-            _: &QueueHandle<Self>,
-        ) {
-        }
-    }
+    wayland_client::delegate_noop!(State: ignore ZxdgOutputManagerV1);
 
     let mut state = State {
         outputs: Vec::new(),
@@ -279,11 +217,16 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
     }
 
     fn output_logical_size(output: &OutputEntry) -> Option<(i32, i32)> {
-        if let (Some(width), Some(height)) = (output.logical_width, output.logical_height) {
+        if let (Some(width), Some(height)) = (output.logical_width, output.logical_height)
+            && width > 0
+            && height > 0
+        {
             return Some((width, height));
         }
-        let mode_width = output.mode_width?;
-        let mode_height = output.mode_height?;
+        let (mut mode_width, mut mode_height) = (output.mode_width?, output.mode_height?);
+        if output.rotated_90 {
+            std::mem::swap(&mut mode_width, &mut mode_height);
+        }
         let scale = output.scale.max(1);
         Some((
             ((mode_width as f64) / (scale as f64)).round() as i32,
@@ -304,8 +247,18 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
             Some(v) => v,
             None => continue,
         };
-        let name = output.name.clone().unwrap_or_else(|| format!("output-{}", idx));
-        let scale = output.scale.max(1) as f64;
+        let name = output
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("output-{}", idx));
+        let scale = infer_fractional_scale(
+            output.mode_width,
+            output.mode_height,
+            output.logical_width,
+            output.logical_height,
+            output.rotated_90,
+            output.scale,
+        );
         let mon = crate::compositor::MonitorInfo {
             name,
             scale,
@@ -322,19 +275,7 @@ pub(crate) fn wayland_query_monitors() -> Result<Vec<crate::compositor::MonitorI
     Ok(monitors)
 }
 
-#[cfg(feature = "freeze")]
-fn wayland_monitor_bounds(x: i32, y: i32) -> Result<Option<(i32, i32, i32, i32)>> {
-    let monitors = wayland_query_monitors()?;
-    for m in monitors {
-        if x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height {
-            return Ok(Some((m.x, m.y, m.width, m.height)));
-        }
-    }
-    Ok(None)
-}
-
-// Wait for a spawned process with a hard timeout; used for wl-copy in save.rs.
-pub fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().context("Failed to poll process status")? {
@@ -394,57 +335,136 @@ pub fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output
     })
 }
 
-pub fn capture_region_with_grim_cli(
-    geometry: &Geometry,
-    capture: &crate::config::CaptureConfig,
-) -> Result<Vec<u8>> {
-    capture_region_with_grim_options(
-        geometry,
-        &capture.file_type,
-        capture.jpeg_quality,
-        capture.png_level,
-    )
-}
-
-/// Editor and OCR inputs must remain PNG, regardless of the saved screenshot format.
-pub fn capture_region_png_with_grim_cli(geometry: &Geometry) -> Result<Vec<u8>> {
-    capture_region_with_grim_options(geometry, "png", 100, 6)
-}
-
-fn capture_region_with_grim_options(
-    geometry: &Geometry,
+pub(crate) fn encode_captured_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
     file_type: &str,
     jpeg_quality: u32,
     png_level: u32,
 ) -> Result<Vec<u8>> {
-    let geom_str = format!(
-        "{},{} {}x{}",
-        geometry.x, geometry.y, geometry.width, geometry.height
+    use image::{
+        ExtendedColorType, ImageEncoder,
+        codecs::{
+            jpeg::JpegEncoder,
+            png::{CompressionType, FilterType},
+            pnm::{PnmEncoder, PnmSubtype, SampleEncoding},
+        },
+    };
+
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("Captured RGBA buffer dimensions overflow")?;
+    anyhow::ensure!(
+        rgba.len() == expected_len,
+        "Captured RGBA buffer dimensions do not match byte length"
     );
-    let mut cmd = Command::new("grim");
-    if let Ok(monitors) = crate::compositor::query_all_monitors()
-        && let Some(monitor) = crate::compositor::find_best_monitor_for_geometry(&monitors, geometry)
+
+    let mut out = Vec::new();
+    match file_type.trim().to_lowercase().as_str() {
+        "jpeg" | "jpg" => {
+            let rgb = hyshot_kernels::codec::flatten_rgba_to_rgb_over_white(rgba);
+            let quality = jpeg_quality.clamp(1, 100) as u8;
+            JpegEncoder::new_with_quality(&mut out, quality)
+                .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+                .context("Failed to encode JPEG screenshot")?;
+        }
+        "ppm" => {
+            let rgb = hyshot_kernels::codec::flatten_rgba_to_rgb_over_white(rgba);
+            PnmEncoder::new(&mut out)
+                .with_subtype(PnmSubtype::Pixmap(SampleEncoding::Binary))
+                .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+                .context("Failed to encode PPM screenshot")?;
+        }
+        _ => {
+            let (compression, filter) = match png_level {
+                0..=2 => (CompressionType::Fast, FilterType::Sub),
+                3..=6 => (CompressionType::Default, FilterType::Adaptive),
+                _ => (CompressionType::Best, FilterType::Adaptive),
+            };
+            out = hyshot_kernels::codec::encode_png_auto(rgba, width, height, compression, filter)
+                .context("Failed to encode PNG screenshot")?;
+        }
+    }
+    Ok(out)
+}
+
+/// Quotes a value for safe interpolation into a POSIX shell command.
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Recovers fractional output scale from physical mode and `zxdg_output_v1` logical size,
+/// snapped to the Wayland 1/120th fractional-scale grid.
+pub(crate) fn infer_fractional_scale(
+    mode_w: Option<i32>,
+    mode_h: Option<i32>,
+    logical_w: Option<i32>,
+    logical_h: Option<i32>,
+    rotated_90: bool,
+    integer_scale: i32,
+) -> f64 {
+    if let (Some(mut mw), Some(mut mh), Some(lw), Some(lh)) = (mode_w, mode_h, logical_w, logical_h)
+        && mw > 0
+        && mh > 0
+        && lw > 0
+        && lh > 0
     {
-        cmd.arg("-s").arg(monitor.scale.to_string());
+        if rotated_90 {
+            std::mem::swap(&mut mw, &mut mh);
+        }
+        let avg = ((mw as f64 / lw as f64) + (mh as f64 / lh as f64)) * 0.5;
+        let snapped = (avg * 120.0).round() / 120.0;
+        if snapped.is_finite() && snapped >= 0.25 {
+            return snapped;
+        }
     }
-    cmd.arg("-g").arg(&geom_str);
-    let file_type = file_type.trim().to_lowercase();
-    cmd.arg("-t").arg(&file_type);
-    if file_type == "jpeg" || file_type == "jpg" {
-        cmd.arg("-q").arg(jpeg_quality.to_string());
-    } else if file_type == "png" {
-        cmd.arg("-l").arg(png_level.to_string());
+    integer_scale.max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_scale_inference_recovers_exact_scales_and_rotation() {
+        assert_eq!(
+            infer_fractional_scale(Some(2560), Some(1600), Some(2048), Some(1280), false, 2),
+            1.25
+        );
+        assert_eq!(
+            infer_fractional_scale(Some(3840), Some(2160), Some(2560), Some(1440), false, 2),
+            1.5
+        );
+        assert_eq!(
+            infer_fractional_scale(Some(3840), Some(2160), Some(1440), Some(2560), true, 2),
+            1.5
+        );
+        assert_eq!(
+            infer_fractional_scale(None, None, None, None, false, 2),
+            2.0
+        );
     }
-    cmd.arg("-");
 
-    let output = cmd
-        .output()
-        .context("Failed to execute grim command line tool")?;
+    #[test]
+    fn shell_quote_neutralises_metacharacters_and_round_trips_through_sh() {
+        assert_eq!(shell_quote("/tmp/a b/shot.png"), "'/tmp/a b/shot.png'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote("$(rm -rf /)"), "'$(rm -rf /)'");
+        assert_eq!(shell_quote("`id`"), "'`id`'");
+        assert_eq!(shell_quote("a;b|c&d"), "'a;b|c&d'");
 
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("grim failed: {}", err_msg);
+        for original in [
+            "/tmp/a b/x.png",
+            "/tmp/a'b;$(rm -rf /).png",
+            "$HOME",
+            "a\nb",
+            "a `id` b",
+        ] {
+            let script = format!("printf %s {}", shell_quote(original));
+            let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), original);
+        }
     }
-
-    Ok(output.stdout)
 }

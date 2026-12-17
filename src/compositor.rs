@@ -1,7 +1,14 @@
-//! Compositor metadata is converted to logical geometry at this boundary.
+//! Compositor metadata and thin backend adapter for capabilities not covered by
+//! standard Wayland protocols (focused output query, foreign window geometry, in-place Pin).
+
 use anyhow::{Context, Result};
+use hyshot_editor::WindowCandidate;
 use serde_json::Value;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::geometry::Geometry;
@@ -22,47 +29,167 @@ impl MonitorInfo {
     }
 }
 
-pub(crate) fn query_all_monitors() -> Result<Vec<MonitorInfo>> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        let mut command = Command::new("hyprctl");
-        command.args(["monitors", "-j"]);
-        command.stdin(std::process::Stdio::null());
-        if let Ok(output) = crate::utils::output_with_timeout(command, Duration::from_secs(3)) {
-            if output.status.success() {
-                if let Ok(values) = serde_json::from_slice::<Vec<Value>>(&output.stdout) {
-                    let list: Vec<MonitorInfo> = values.iter().filter_map(monitor_info_from_hypr).collect();
-                    if !list.is_empty() {
-                        return Ok(list);
-                    }
-                }
-            }
-        }
-    } else if std::env::var_os("SWAYSOCK").is_some() {
-        let mut command = Command::new("swaymsg");
-        command.args(["-t", "get_outputs", "-r"]);
-        command.stdin(std::process::Stdio::null());
-        if let Ok(output) = crate::utils::output_with_timeout(command, Duration::from_secs(3)) {
-            if output.status.success() {
-                if let Ok(values) = serde_json::from_slice::<Vec<Value>>(&output.stdout) {
-                    let list: Vec<MonitorInfo> = values.iter().filter_map(monitor_info_from_sway).collect();
-                    if !list.is_empty() {
-                        return Ok(list);
-                    }
-                }
-            }
-        }
+/// Thin abstraction isolating compositor-specific IPC from standard Wayland paths.
+pub(crate) trait CompositorBackend: Sync {
+    fn name(&self) -> &'static str;
+    fn query_monitors_fallback(&self) -> Option<Vec<MonitorInfo>>;
+    fn focused_monitor(&self, monitors: &[MonitorInfo]) -> Option<MonitorInfo>;
+    fn window_candidates(&self, monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>>;
+    fn spawn_pin_at_rect(
+        &self,
+        exe: &Path,
+        image_path: &Path,
+        monitor: &MonitorInfo,
+        local_x: i32,
+        local_y: i32,
+        debug: bool,
+    ) -> bool;
+}
+
+struct HyprlandBackend;
+struct GenericWaylandBackend;
+#[cfg(target_os = "macos")]
+struct MacBackend;
+
+static HYPRLAND_BACKEND: HyprlandBackend = HyprlandBackend;
+static GENERIC_WAYLAND_BACKEND: GenericWaylandBackend = GenericWaylandBackend;
+#[cfg(target_os = "macos")]
+static MAC_BACKEND: MacBackend = MacBackend;
+
+#[cfg(target_os = "macos")]
+impl CompositorBackend for MacBackend {
+    fn name(&self) -> &'static str {
+        "macOS Aqua"
     }
 
-    #[cfg(feature = "freeze")]
+    fn query_monitors_fallback(&self) -> Option<Vec<MonitorInfo>> {
+        crate::macos::display::query_all_monitors().ok()
+    }
+
+    fn focused_monitor(&self, monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+        crate::macos::display::focused_monitor(monitors)
+    }
+
+    fn window_candidates(&self, monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+        crate::macos::display::window_candidates(monitors)
+    }
+
+    fn spawn_pin_at_rect(
+        &self,
+        exe: &Path,
+        image_path: &Path,
+        _monitor: &MonitorInfo,
+        _local_x: i32,
+        _local_y: i32,
+        debug: bool,
+    ) -> bool {
+        let mut cmd = Command::new(exe);
+        cmd.arg("pin").arg(image_path);
+        if debug {
+            cmd.arg("--debug");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
+fn active_backend() -> &'static dyn CompositorBackend {
+    #[cfg(target_os = "macos")]
     {
-        if let Ok(monitors) = crate::utils::wayland_query_monitors() {
-            if !monitors.is_empty() {
-                return Ok(monitors);
-            }
-        }
+        &MAC_BACKEND
+    }
+    #[cfg(not(target_os = "macos"))]
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        &HYPRLAND_BACKEND
+    } else {
+        &GENERIC_WAYLAND_BACKEND
+    }
+}
+
+pub(crate) fn active_backend_name() -> &'static str {
+    active_backend().name()
+}
+
+pub(crate) fn query_all_monitors() -> Result<Vec<MonitorInfo>> {
+    // Prefer standard Wayland `wl_output` + `zxdg_output_manager_v1` (zero compositor IPC).
+    if let Ok(monitors) = crate::utils::wayland_query_monitors()
+        && !monitors.is_empty()
+    {
+        return Ok(monitors);
     }
 
-    anyhow::bail!("Cannot identify compositor monitors; no enabled output could be resolved for recording");
+    if let Some(monitors) = active_backend().query_monitors_fallback()
+        && !monitors.is_empty()
+    {
+        return Ok(monitors);
+    }
+
+    anyhow::bail!(
+        "Cannot identify compositor monitors; no enabled output could be resolved for recording"
+    );
+}
+
+pub(crate) fn focused_monitor_in(monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+    if monitors.len() == 1 {
+        return monitors.first().cloned();
+    }
+    active_backend().focused_monitor(monitors)
+}
+
+pub(crate) fn focused_monitor() -> Result<MonitorInfo> {
+    let monitors = query_all_monitors()?;
+    if let Some(focused) = focused_monitor_in(&monitors) {
+        return Ok(focused);
+    }
+    monitors
+        .into_iter()
+        .next()
+        .context("No enabled Wayland monitor found")
+}
+
+pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+    active_backend().window_candidates(monitors)
+}
+
+/// Queries the currently focused window's `(app_class, window_title)` on Hyprland for filename templates.
+pub(crate) fn active_window_info() -> (String, String) {
+    #[cfg(target_os = "macos")]
+    {
+        return crate::macos::display::active_window_info();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            return (String::new(), String::new());
+        }
+        let Some(bytes) = hypr_ipc_query(
+            "j/activewindow",
+            &["activewindow", "-j"],
+            Duration::from_millis(500),
+        ) else {
+            return (String::new(), String::new());
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+            return (String::new(), String::new());
+        };
+        let app = val["class"].as_str().unwrap_or("").to_string();
+        let title = val["title"].as_str().unwrap_or("").to_string();
+        (app, title)
+    }
+}
+
+pub(crate) fn spawn_pin_at_rect(
+    exe: &Path,
+    image_path: &Path,
+    monitor: &MonitorInfo,
+    local_x: i32,
+    local_y: i32,
+    debug: bool,
+) -> bool {
+    active_backend().spawn_pin_at_rect(exe, image_path, monitor, local_x, local_y, debug)
 }
 
 pub(crate) fn find_best_monitor_for_geometry<'a>(
@@ -70,12 +197,15 @@ pub(crate) fn find_best_monitor_for_geometry<'a>(
     geometry: &Geometry,
 ) -> Option<&'a MonitorInfo> {
     // 1. If geometry is fully contained inside a monitor, that's the best match.
-    if let Some(m) = monitors.iter().find(|m| m.geometry().is_ok_and(|b| b.contains(geometry))) {
+    if let Some(m) = monitors
+        .iter()
+        .find(|m| m.geometry().is_ok_and(|b| b.contains(geometry)))
+    {
         return Some(m);
     }
     // 2. Otherwise pick the monitor containing the center point of the geometry.
-    let center_x = geometry.x + geometry.width as i32 / 2;
-    let center_y = geometry.y + geometry.height as i32 / 2;
+    let center_x = geometry.x + geometry.width / 2;
+    let center_y = geometry.y + geometry.height / 2;
     monitors.iter().find(|m| {
         m.x <= center_x && center_x < m.x + m.width && m.y <= center_y && center_y < m.y + m.height
     })
@@ -87,7 +217,13 @@ pub(crate) fn get_monitor_info_for_geometry(
 ) -> Result<MonitorInfo> {
     let monitors = query_all_monitors()?;
     let monitor = find_best_monitor_for_geometry(&monitors, geometry)
-        .or_else(|| if monitors.len() == 1 { monitors.first() } else { None })
+        .or_else(|| {
+            if monitors.len() == 1 {
+                monitors.first()
+            } else {
+                None
+            }
+        })
         .cloned()
         .context("Selected region must fit entirely within one enabled output; cross-output recording is not supported")?;
     if debug {
@@ -96,7 +232,246 @@ pub(crate) fn get_monitor_info_for_geometry(
     Ok(monitor)
 }
 
-pub(crate) fn monitor_info_from_hypr(value: &Value) -> Option<MonitorInfo> {
+impl CompositorBackend for GenericWaylandBackend {
+    fn name(&self) -> &'static str {
+        "Wayland"
+    }
+
+    fn query_monitors_fallback(&self) -> Option<Vec<MonitorInfo>> {
+        None
+    }
+
+    fn focused_monitor(&self, monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+        monitors.first().cloned()
+    }
+
+    fn window_candidates(
+        &self,
+        _monitors: &[MonitorInfo],
+    ) -> HashMap<String, Vec<WindowCandidate>> {
+        HashMap::new()
+    }
+
+    fn spawn_pin_at_rect(
+        &self,
+        _exe: &Path,
+        _image_path: &Path,
+        _monitor: &MonitorInfo,
+        _local_x: i32,
+        _local_y: i32,
+        _debug: bool,
+    ) -> bool {
+        false
+    }
+}
+
+fn hypr_socket_path() -> Option<PathBuf> {
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    Some(
+        PathBuf::from(runtime_dir)
+            .join("hypr")
+            .join(sig)
+            .join(".socket.sock"),
+    )
+}
+
+fn hypr_ipc_query_socket(sock_path: &Path, request: &str, timeout: Duration) -> Option<Vec<u8>> {
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    stream.read_to_end(&mut buf).ok()?;
+    (!buf.is_empty()).then_some(buf)
+}
+
+fn hypr_ipc_query(request: &str, cli_args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    if let Some(sock_path) = hypr_socket_path()
+        && let Some(bytes) = hypr_ipc_query_socket(&sock_path, request, timeout)
+    {
+        return Some(bytes);
+    }
+    let mut command = Command::new("hyprctl");
+    command.args(cli_args).stdin(Stdio::null());
+    let output = crate::utils::output_with_timeout(command, timeout).ok()?;
+    output.status.success().then_some(output.stdout)
+}
+
+impl CompositorBackend for HyprlandBackend {
+    fn name(&self) -> &'static str {
+        "Hyprland"
+    }
+
+    fn query_monitors_fallback(&self) -> Option<Vec<MonitorInfo>> {
+        let bytes = hypr_ipc_query("j/monitors", &["monitors", "-j"], Duration::from_secs(3))?;
+        let values = serde_json::from_slice::<Vec<Value>>(&bytes).ok()?;
+        let list: Vec<MonitorInfo> = values.iter().filter_map(monitor_info_from_hypr).collect();
+        (!list.is_empty()).then_some(list)
+    }
+
+    fn focused_monitor(&self, monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+        let bytes = hypr_ipc_query("j/monitors", &["monitors", "-j"], Duration::from_secs(2))?;
+        let values = serde_json::from_slice::<Vec<Value>>(&bytes).ok()?;
+        let focused_name = values
+            .iter()
+            .find(|v| v["focused"].as_bool() == Some(true))
+            .and_then(|v| v["name"].as_str())?;
+        monitors
+            .iter()
+            .find(|m| m.name == focused_name)
+            .cloned()
+            .or_else(|| {
+                values
+                    .iter()
+                    .find(|v| v["focused"].as_bool() == Some(true))
+                    .and_then(monitor_info_from_hypr)
+            })
+    }
+
+    fn window_candidates(&self, monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+        let ws_by_monitor: HashMap<String, i64> =
+            hypr_ipc_query("j/monitors", &["monitors", "-j"], Duration::from_secs(2))
+                .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+                .map(|list| {
+                    list.into_iter()
+                        .filter_map(|m| {
+                            let name = m["name"].as_str()?.to_string();
+                            let ws_id = m["activeWorkspace"]["id"].as_i64()?;
+                            Some((name, ws_id))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        let Some(client_bytes) =
+            hypr_ipc_query("j/clients", &["clients", "-j"], Duration::from_secs(2))
+        else {
+            return HashMap::new();
+        };
+        let Ok(clients) = serde_json::from_slice::<Vec<Value>>(&client_bytes) else {
+            return HashMap::new();
+        };
+
+        let mut per_monitor: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
+        for monitor in monitors {
+            let active_ws_id = ws_by_monitor.get(&monitor.name).copied();
+            let mut ranked: Vec<((bool, bool, i64), WindowCandidate)> = Vec::new();
+            for c in &clients {
+                if c["mapped"].as_bool() != Some(true) || c["hidden"].as_bool() == Some(true) {
+                    continue;
+                }
+                if let Some(ws_id) = active_ws_id
+                    && c["workspace"]["id"].as_i64() != Some(ws_id)
+                {
+                    continue;
+                }
+                let Some(at) = c["at"].as_array() else {
+                    continue;
+                };
+                let Some(sz) = c["size"].as_array() else {
+                    continue;
+                };
+                let (Some(gx), Some(gy), Some(w), Some(h)) = (
+                    at.first().and_then(|v| v.as_i64()),
+                    at.get(1).and_then(|v| v.as_i64()),
+                    sz.first().and_then(|v| v.as_i64()),
+                    sz.get(1).and_then(|v| v.as_i64()),
+                ) else {
+                    continue;
+                };
+                if w <= 16 || h <= 16 {
+                    continue;
+                }
+                let lx = (gx as i32 - monitor.x) as f32;
+                let ly = (gy as i32 - monitor.y) as f32;
+                let x0 = lx.clamp(0.0, monitor.width as f32);
+                let y0 = ly.clamp(0.0, monitor.height as f32);
+                let x1 = (lx + w as f32).clamp(0.0, monitor.width as f32);
+                let y1 = (ly + h as f32).clamp(0.0, monitor.height as f32);
+                if x1 - x0 <= 16.0 || y1 - y0 <= 16.0 {
+                    continue;
+                }
+                let title = c["class"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| c["title"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let fullscreen = c["fullscreen"]
+                    .as_i64()
+                    .map(|v| v != 0)
+                    .or_else(|| c["fullscreen"].as_bool())
+                    .unwrap_or(false);
+                let floating = c["floating"].as_bool().unwrap_or(false);
+                let focus_rank = c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+                ranked.push((
+                    (fullscreen, floating, focus_rank),
+                    WindowCandidate {
+                        x: x0,
+                        y: y0,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                        title,
+                    },
+                ));
+            }
+            // Match compositor z-order: fullscreen, then floating, then most recently focused.
+            ranked.sort_by_key(|((fs, fl, fh), _)| (!*fs, !*fl, *fh));
+            let out: Vec<WindowCandidate> = ranked.into_iter().map(|(_, cand)| cand).collect();
+            per_monitor.insert(monitor.name.clone(), out);
+        }
+        per_monitor
+    }
+
+    fn spawn_pin_at_rect(
+        &self,
+        exe: &Path,
+        image_path: &Path,
+        monitor: &MonitorInfo,
+        local_x: i32,
+        local_y: i32,
+        debug: bool,
+    ) -> bool {
+        let lua = build_hypr_pin_exec_lua(exe, image_path, &monitor.name, local_x, local_y, debug);
+        let mut cmd = Command::new("hyprctl");
+        cmd.args(["eval", &lua]).stdin(Stdio::null());
+        crate::utils::output_with_timeout(cmd, Duration::from_secs(2))
+            .is_ok_and(|out| out.status.success())
+    }
+}
+
+fn lua_single_quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn build_hypr_pin_exec_lua(
+    exe: &Path,
+    image_path: &Path,
+    monitor_name: &str,
+    local_x: i32,
+    local_y: i32,
+    debug: bool,
+) -> String {
+    let mut parts = vec![crate::utils::shell_quote(&exe.to_string_lossy())];
+    if debug {
+        parts.push("--debug".to_string());
+    }
+    parts.push("pin".to_string());
+    parts.push("--monitor".to_string());
+    parts.push(crate::utils::shell_quote(monitor_name));
+    parts.push(crate::utils::shell_quote(&image_path.to_string_lossy()));
+    let shell_cmd = parts.join(" ");
+    format!(
+        "hl.exec_cmd('{}', {{ float = true, pin = true, no_anim = true, monitor = '{}', move = '{} {}' }})",
+        lua_single_quote(&shell_cmd),
+        lua_single_quote(monitor_name),
+        local_x,
+        local_y,
+    )
+}
+
+fn monitor_info_from_hypr(value: &Value) -> Option<MonitorInfo> {
     if value["disabled"].as_bool() == Some(true) {
         return None;
     }
@@ -131,27 +506,6 @@ pub(crate) fn monitor_info_from_hypr(value: &Value) -> Option<MonitorInfo> {
     Some(monitor)
 }
 
-fn monitor_info_from_sway(value: &Value) -> Option<MonitorInfo> {
-    if value["active"].as_bool() == Some(false) {
-        return None;
-    }
-    let rect = &value["rect"];
-    let scale = value["scale"].as_f64()?;
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let monitor = MonitorInfo {
-        name: value["name"].as_str()?.to_owned(),
-        scale,
-        x: i32::try_from(rect["x"].as_i64()?).ok()?,
-        y: i32::try_from(rect["y"].as_i64()?).ok()?,
-        width: i32::try_from(rect["width"].as_i64()?).ok()?,
-        height: i32::try_from(rect["height"].as_i64()?).ok()?,
-    };
-    monitor.geometry().ok()?;
-    Some(monitor)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,7 +521,10 @@ mod tests {
     #[test]
     fn scaled_primary_does_not_shadow_adjacent_output() {
         let selected = Geometry::new(1400, 100, 300, 200).unwrap();
-        let mon_list: Vec<MonitorInfo> = monitors().iter().filter_map(monitor_info_from_hypr).collect();
+        let mon_list: Vec<MonitorInfo> = monitors()
+            .iter()
+            .filter_map(monitor_info_from_hypr)
+            .collect();
         let monitor = find_best_monitor_for_geometry(&mon_list, &selected).unwrap();
         assert_eq!(monitor.name, "HDMI-A-1");
         assert_eq!(monitor_info_from_hypr(&monitors()[0]).unwrap().width, 1280);
@@ -185,10 +542,15 @@ mod tests {
 
     #[test]
     fn cross_output_and_invalid_scale_are_rejected() {
-        let mon_list: Vec<MonitorInfo> = monitors().iter().filter_map(monitor_info_from_hypr).collect();
+        let mon_list: Vec<MonitorInfo> = monitors()
+            .iter()
+            .filter_map(monitor_info_from_hypr)
+            .collect();
         let cross = Geometry::new(1200, 0, 200, 100).unwrap();
         assert!(
-            !mon_list.iter().any(|m| m.geometry().is_ok_and(|b| b.contains(&cross)))
+            !mon_list
+                .iter()
+                .any(|m| m.geometry().is_ok_and(|b| b.contains(&cross)))
         );
         let mut monitor = monitors().remove(0);
         monitor["scale"] = json!(0);
@@ -196,9 +558,74 @@ mod tests {
     }
 
     #[test]
-    fn sway_rect_is_already_logical() {
-        let output =
-            json!({"name":"DP-1","scale":2.0,"rect":{"x":0,"y":0,"width":1280,"height":800}});
-        assert_eq!(monitor_info_from_sway(&output).unwrap().width, 1280);
+    fn hypr_pin_exec_lua_escapes_paths_and_sets_premap_rules() {
+        let lua = build_hypr_pin_exec_lua(
+            Path::new("/home/nana/.local/bin/hyshot"),
+            Path::new("/tmp/a b'c.png"),
+            "DP-2",
+            120,
+            140,
+            false,
+        );
+        assert!(lua.starts_with("hl.exec_cmd("));
+        assert!(lua.contains("no_anim = true"));
+        assert!(lua.contains("monitor = 'DP-2'"));
+        assert!(lua.contains("move = '120 140'"));
+        assert!(lua.contains("--monitor"));
+    }
+
+    #[test]
+    fn generic_wayland_backend_degrades_gracefully() {
+        let mon_list: Vec<MonitorInfo> = monitors()
+            .iter()
+            .filter_map(monitor_info_from_hypr)
+            .collect();
+        assert_eq!(GENERIC_WAYLAND_BACKEND.name(), "Wayland");
+        assert_eq!(
+            GENERIC_WAYLAND_BACKEND.focused_monitor(&mon_list),
+            mon_list.first().cloned()
+        );
+        assert!(
+            GENERIC_WAYLAND_BACKEND
+                .window_candidates(&mon_list)
+                .is_empty()
+        );
+        assert!(!GENERIC_WAYLAND_BACKEND.spawn_pin_at_rect(
+            Path::new("/usr/bin/hyshot"),
+            Path::new("/tmp/a.png"),
+            &mon_list[0],
+            0,
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn single_monitor_focus_short_circuits_and_socket_query_roundtrips() {
+        use std::os::unix::net::UnixListener;
+
+        let single = vec![MonitorInfo {
+            name: "eDP-1".into(),
+            scale: 1.25,
+            x: 0,
+            y: 0,
+            width: 2048,
+            height: 1280,
+        }];
+        assert_eq!(focused_monitor_in(&single), Some(single[0].clone()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join(".socket.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut req = [0u8; 16];
+            let n = conn.read(&mut req).unwrap();
+            assert_eq!(&req[..n], b"j/monitors");
+            conn.write_all(b"[{\"name\":\"eDP-1\"}]").unwrap();
+        });
+        let resp = hypr_ipc_query_socket(&sock_path, "j/monitors", Duration::from_secs(1)).unwrap();
+        assert_eq!(resp, b"[{\"name\":\"eDP-1\"}]");
+        handle.join().unwrap();
     }
 }

@@ -47,7 +47,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config \
-            libcairo2-dev libwayland-dev wayland-protocols libxkbcommon-dev libxcursor-dev \
+            libcairo2-dev libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcursor-dev fonts-wqy-zenhei \
             libavcodec-dev libavformat-dev libavdevice-dev libswscale-dev libswresample-dev \
             libavutil-dev libclang-dev libva-dev libpulse-dev
       - name: Run clippy
@@ -75,7 +76,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   macos-check:
-    runs-on: macos-latest
+    runs-on: macos-15
     permissions:
       contents: write
     steps:

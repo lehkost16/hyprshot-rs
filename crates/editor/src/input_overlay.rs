@@ -567,7 +567,12 @@ fn pixmap_to_wayland_argb8888(pixmap: &Pixmap, opacity: f32) -> Vec<u8> {
     let src = pixmap.data();
     let mut out = vec![0u8; src.len()];
     if opacity >= 0.999 {
-        for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for (dst_px, src_px) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0.iter())
+        {
             dst_px[0] = src_px[2]; // B
             dst_px[1] = src_px[1]; // G
             dst_px[2] = src_px[0]; // R
@@ -575,7 +580,12 @@ fn pixmap_to_wayland_argb8888(pixmap: &Pixmap, opacity: f32) -> Vec<u8> {
         }
     } else {
         let scale_u = (opacity * 255.0).round().clamp(0.0, 255.0) as u32;
-        for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for (dst_px, src_px) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0.iter())
+        {
             dst_px[0] = ((src_px[2] as u32 * scale_u) / 255) as u8;
             dst_px[1] = ((src_px[1] as u32 * scale_u) / 255) as u8;
             dst_px[2] = ((src_px[0] as u32 * scale_u) / 255) as u8;
@@ -632,7 +642,13 @@ mod tests {
         };
         let buf = render_input_overlay_frame(&active, 520, 90, 1.25);
         assert_eq!(buf.len(), 520 * 90 * 4);
-        let max_alpha = buf.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        let max_alpha = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .max()
+            .unwrap_or(0);
         assert!(max_alpha > 120 && max_alpha <= 200);
     }
 }

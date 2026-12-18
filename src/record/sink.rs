@@ -123,7 +123,9 @@ impl Drop for GifSink {
 
 fn rgba_bytes_to_pixels(bytes: &[u8]) -> Vec<RGBA8> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| RGBA8::new(p[0], p[1], p[2], p[3]))
         .collect()
 }
@@ -146,14 +148,19 @@ pub(crate) fn raw_frame_to_rgba(
         "rgba" => Some(slice.to_vec()),
         "rgb0" => {
             let mut out = slice.to_vec();
-            for p in out.chunks_exact_mut(4) {
+            for p in out.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
             Some(out)
         }
         "bgra" => {
             let mut out = vec![0u8; expected];
-            for (src, dst) in slice.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -163,7 +170,12 @@ pub(crate) fn raw_frame_to_rgba(
         }
         "bgr0" => {
             let mut out = vec![0u8; expected];
-            for (src, dst) in slice.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];

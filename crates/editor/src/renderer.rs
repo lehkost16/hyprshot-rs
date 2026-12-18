@@ -341,7 +341,12 @@ pub fn prewarm_fonts() {
 pub fn fast_copy_rgba_to_pixmap(base: &RgbaImage, pixmap: &mut Pixmap) {
     let src = base.as_raw();
     let dst = pixmap.data_mut();
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = s[3];
         if a == 255 {
             d.copy_from_slice(s);
@@ -366,8 +371,10 @@ pub fn pixmap_to_rgba_image(pixmap: &Pixmap) -> RgbaImage {
     let mut output = RgbaImage::new(width, height);
     for (src_chunk, dst_chunk) in pixmap
         .data()
-        .chunks_exact(4)
-        .zip(output.chunks_exact_mut(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<4>().0.iter_mut())
     {
         let a = src_chunk[3];
         if a == 0 {
@@ -391,7 +398,7 @@ pub fn pixmap_to_rgba_image(pixmap: &Pixmap) -> RgbaImage {
 pub fn pixmap_to_render_image(mut pixmap: Pixmap) -> Arc<gpui::RenderImage> {
     let width = pixmap.width();
     let height = pixmap.height();
-    for chunk in pixmap.data_mut().chunks_exact_mut(4) {
+    for chunk in pixmap.data_mut().as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
     }
     let img = RgbaImage::from_raw(width, height, pixmap.take()).unwrap();
@@ -414,7 +421,12 @@ fn rgba_to_premultiplied_bgra_frame(base: &RgbaImage, delay: Delay) -> image::Fr
     let height = base.height();
     let src = base.as_raw();
     let mut bgra = vec![0u8; src.len()];
-    for (s, d) in src.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = s[3];
         if a == 255 {
             d[0] = s[2];
@@ -2010,7 +2022,7 @@ pub fn render_app_icon_argb32(size: u32) -> (i32, i32, Vec<u8>) {
 
     let rgba = pixmap_to_rgba_image(&pixmap);
     let mut argb = Vec::with_capacity(rgba.as_raw().len());
-    for px in rgba.as_raw().chunks_exact(4) {
+    for px in rgba.as_raw().as_chunks::<4>().0 {
         argb.push(px[3]);
         argb.push(px[0]);
         argb.push(px[1]);

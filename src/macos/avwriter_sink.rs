@@ -270,7 +270,12 @@ fn rgba_to_bgra_pixel_buffer(
             let d_off = row * dst_bpr;
             let src_row = &rgba[s_off..s_off + copy_w * 4];
             let dst_row = unsafe { std::slice::from_raw_parts_mut(base.add(d_off), copy_w * 4) };
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (s, d) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 d[0] = s[2];
                 d[1] = s[1];
                 d[2] = s[0];

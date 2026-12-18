@@ -1235,7 +1235,7 @@ mod tests {
         );
         // Jump to completely unrelated content (no overlap) -> reports NoMatch & keeps last anchor
         let mut jumped = synthetic_frame(64, 120, 90, 12);
-        for px in jumped[12 * 64 * 3..108 * 64 * 3].chunks_exact_mut(3) {
+        for px in jumped[12 * 64 * 3..108 * 64 * 3].as_chunks_mut::<3>().0 {
             px[0] = 255 - px[0];
             px[1] = px[1].wrapping_add(97);
             px[2] ^= 0xA5;

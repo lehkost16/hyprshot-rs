@@ -58,12 +58,11 @@ pub fn line_profile_max_diff(a: &Profile, b: &Profile) -> u8 {
 fn hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut hash = bytes.len() as u64;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         hash = (hash.rotate_left(5) ^ word).wrapping_mul(K);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u8; 8];
         tail[..rem.len()].copy_from_slice(rem);
@@ -77,7 +76,7 @@ fn rgb_slice_has_detail(slice: &[u8]) -> bool {
     let Some(first) = slice.get(..3) else {
         return false;
     };
-    slice.chunks_exact(3).any(|px| {
+    slice.as_chunks::<3>().0.iter().any(|px| {
         px[0].abs_diff(first[0]) > FLAT_SPAN
             || px[1].abs_diff(first[1]) > FLAT_SPAN
             || px[2].abs_diff(first[2]) > FLAT_SPAN
@@ -96,7 +95,7 @@ fn profile_rgb_slice(slice: &[u8]) -> Profile {
             continue;
         }
         let mut sum = 0u32;
-        for px in slice[start * 3..end * 3].chunks_exact(3) {
+        for px in slice[start * 3..end * 3].as_chunks::<3>().0 {
             sum += (u32::from(px[0]) * 2 + u32::from(px[1]) * 5 + u32::from(px[2])) >> 3;
         }
         *value = (sum / (end - start) as u32) as u8;

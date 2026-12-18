@@ -572,12 +572,17 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
         }
         wl_shm::Format::Xbgr8888 => {
             out.copy_from_slice(raw);
-            for px in out.chunks_exact_mut(4) {
+            for px in out.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
         wl_shm::Format::Argb8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -585,7 +590,12 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
             }
         }
         wl_shm::Format::Xrgb8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
@@ -593,7 +603,12 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
             }
         }
         wl_shm::Format::Bgra8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[1];
                 dst[1] = src[2];
                 dst[2] = src[3];
@@ -601,7 +616,12 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
             }
         }
         wl_shm::Format::Bgrx8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[1];
                 dst[1] = src[2];
                 dst[2] = src[3];
@@ -609,7 +629,12 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
             }
         }
         wl_shm::Format::Rgba8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[3];
                 dst[1] = src[2];
                 dst[2] = src[1];
@@ -617,7 +642,12 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
             }
         }
         wl_shm::Format::Rgbx8888 => {
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[3];
                 dst[1] = src[2];
                 dst[2] = src[1];
@@ -626,8 +656,13 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
         }
         wl_shm::Format::Argb2101010 | wl_shm::Format::Xrgb2101010 => {
             let opaque = format == wl_shm::Format::Xrgb2101010;
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let v = u32::from_le_bytes(*src);
                 dst[0] = ((((v >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
                 dst[1] = ((((v >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
                 dst[2] = (((v & 0x3ff) * 255 + 511) / 1023) as u8;
@@ -640,8 +675,13 @@ pub(crate) fn convert_shm_chunk(raw: &[u8], out: &mut [u8], format: wl_shm::Form
         }
         wl_shm::Format::Abgr2101010 | wl_shm::Format::Xbgr2101010 => {
             let opaque = format == wl_shm::Format::Xbgr2101010;
-            for (src, dst) in raw.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                let v = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            for (src, dst) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let v = u32::from_le_bytes(*src);
                 dst[0] = (((v & 0x3ff) * 255 + 511) / 1023) as u8;
                 dst[1] = ((((v >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
                 dst[2] = ((((v >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;

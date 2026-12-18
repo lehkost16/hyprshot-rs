@@ -569,7 +569,7 @@ mod tests {
             assert_eq!(bytes[0], 0);
             let center_off = (((*h / 2) * *w + (*w / 2)) * 4) as usize;
             assert_eq!(bytes[center_off], 0);
-            assert!(bytes.chunks_exact(4).any(|px| px[0] > 200));
+            assert!(bytes.as_chunks::<4>().0.iter().any(|px| px[0] > 200));
         }
     }
 

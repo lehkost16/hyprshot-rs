@@ -40,7 +40,7 @@ pub fn redact_patch(
     match mode {
         RedactMode::BlackOut => {
             let mut out = vec![0u8; rw * rh * 4];
-            for px in out.chunks_exact_mut(4) {
+            for px in out.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[18, 20, 26, 255]);
             }
             Some(out)
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn blackout_fills_solid_dark_and_secure_blur_is_deterministic_per_seed() {
         let mut img = vec![0u8; 32 * 32 * 4];
-        for (i, px) in img.chunks_exact_mut(4).enumerate() {
+        for (i, px) in img.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px.copy_from_slice(&[(i % 251) as u8, ((i * 7) % 251) as u8, 120, 255]);
         }
         let black =

@@ -2,6 +2,7 @@ use gpui::Window;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSFloatingWindowLevel, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel,
+    NSWindowStyleMask,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -29,6 +30,10 @@ pub fn configure_capture_overlay(window: &Window) {
     let Some(ns_win) = ns_window_from(window) else {
         return;
     };
+    ns_win.setStyleMask(NSWindowStyleMask::Borderless);
+    if let Some(screen) = ns_win.screen() {
+        ns_win.setFrame_display(screen.frame(), true);
+    }
     ns_win.setLevel(SCREEN_SAVER_WINDOW_LEVEL);
     ns_win.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces

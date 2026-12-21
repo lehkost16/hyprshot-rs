@@ -268,6 +268,27 @@ impl SharedCaptureSession {
     }
 }
 
+pub(crate) fn resolve_display_id(
+    displays: &[std::rc::Rc<dyn gpui::PlatformDisplay>],
+    name: &str,
+) -> Option<gpui::DisplayId> {
+    if let Some(d) = displays.iter().find(|d| d.name().as_deref() == Some(name)) {
+        return Some(d.id());
+    }
+    // macOS `MacDisplay` leaves `name()` as `None` and stores `CGDirectDisplayID` in `id()`.
+    #[cfg(target_os = "macos")]
+    if let Some(raw_id) = name
+        .strip_prefix("display-")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        return displays
+            .iter()
+            .find(|d| u32::from(d.id()) == raw_id)
+            .map(|d| d.id());
+    }
+    None
+}
+
 pub fn run_capture_overlay(
     options: CaptureOverlayOptions,
 ) -> Result<(Option<CaptureOutcome>, EditorToolState, CaptureRuntimePrefs)> {
@@ -317,12 +338,9 @@ pub fn run_capture_overlay(
                 .enumerate()
                 .filter_map(|(idx, mon)| {
                     let is_initial = idx == initial_idx;
-                    let display_id = displays
-                        .iter()
-                        .find(|d| d.name().as_deref() == Some(mon.name.as_str()))
-                        .map(|d| d.id());
+                    let display_id = resolve_display_id(&displays, &mon.name);
                     // Avoid stacking an unbound fullscreen window over the initial monitor
-                    // if the backend cannot resolve per-output Wayland names.
+                    // if the backend cannot resolve per-output display handles.
                     if monitor_count > 1 && !is_initial && display_id.is_none() {
                         return None;
                     }

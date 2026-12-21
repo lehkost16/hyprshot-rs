@@ -89,12 +89,10 @@ pub struct ControlPillOptions {
 pub fn run_control_pill(options: ControlPillOptions) -> Result<()> {
     let app = Application::new().with_assets(EditorAssets);
     app.run(move |cx| {
-        let display_id = options.monitor.as_deref().and_then(|name| {
-            cx.displays()
-                .into_iter()
-                .find(|d| d.name().as_deref() == Some(name))
-                .map(|d| d.id())
-        });
+        let display_id = options
+            .monitor
+            .as_deref()
+            .and_then(|name| crate::capture_ui::resolve_display_id(&cx.displays(), name));
         let (margin_x, margin_y) = options
             .target_pos
             .map(|(x, y)| (x.max(0), y.max(0)))

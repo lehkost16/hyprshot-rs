@@ -4,9 +4,37 @@
 use anyhow::Result;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSRunLoop};
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "HyshotTrayDelegate"]
+    struct HyshotTrayDelegate;
+
+    unsafe impl NSObjectProtocol for HyshotTrayDelegate {}
+
+    unsafe impl NSApplicationDelegate for HyshotTrayDelegate {
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
+            if !has_visible {
+                spawn_action("studio");
+            }
+            false
+        }
+    }
+);
+
+impl HyshotTrayDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let alloc = mtm.alloc::<Self>();
+        unsafe { objc2::msg_send![alloc, init] }
+    }
+}
 use std::process::{Command, Stdio};
 use std::str::FromStr as _;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -107,10 +135,19 @@ pub fn run_tray(debug: bool) -> Result<()> {
         }
     };
 
-    if let Some(mtm) = MainThreadMarker::new() {
+    let _delegate = if let Some(mtm) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    }
+        let delegate = HyshotTrayDelegate::new(mtm);
+        let proto: &ProtocolObject<dyn NSApplicationDelegate> =
+            ProtocolObject::from_ref(&*delegate);
+        app.setDelegate(Some(proto));
+        // Complete the AppKit launch handshake so LaunchServices routes reopen events to the tray.
+        app.finishLaunching();
+        Some(delegate)
+    } else {
+        None
+    };
 
     let menu = Menu::new();
     let item_capture = MenuItem::new("智能截图", true, None);

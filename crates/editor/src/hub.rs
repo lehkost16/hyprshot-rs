@@ -5,8 +5,8 @@ use crate::ui::hub_view::HubView;
 use crate::ui::theme::StudioTheme;
 use anyhow::Result;
 use gpui::{
-    AppContext, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowKind, WindowOptions, px, size,
+    AppContext, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, px, size,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -198,7 +198,7 @@ pub fn run_hub(options: HubOptions) -> Result<Option<HubAction>> {
                 window_min_size: Some(size(px(min_w), px(min_h))),
                 app_id: Some("hyshot-studio".into()),
                 window_background: WindowBackgroundAppearance::Opaque,
-                window_decorations: Some(WindowDecorations::Client),
+                window_decorations: Some(crate::ui::window_frame::normal_window_decorations()),
                 kind: WindowKind::Normal,
                 is_resizable: true,
                 focus: true,

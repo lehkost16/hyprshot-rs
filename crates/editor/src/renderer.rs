@@ -138,6 +138,7 @@ fn leak_family_list(mut dynamic: Vec<String>, tail: &[&'static str]) -> &'static
     Box::leak(out.into_boxed_slice())
 }
 
+#[cfg(target_os = "linux")]
 fn han_lang_for_locale(locale: &str) -> &'static str {
     let lower = locale.to_ascii_lowercase();
     if lower.starts_with("ja") {

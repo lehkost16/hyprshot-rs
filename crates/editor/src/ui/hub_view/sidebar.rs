@@ -307,6 +307,10 @@ impl HubView {
                     .when(is_workshop, |row| {
                         row.child(
                             segmented_trough(t)
+                                // Prevent header drag (`start_window_move`) on mouse-down before tab `on_click` fires.
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(filter_pill(
                                     "workshop-tab-ocr",
                                     t,
@@ -343,6 +347,10 @@ impl HubView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    // Keep header buttons from triggering `start_window_move` on mouse-down.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .when(!matches!(self.toast, ToastState::Idle), |row| {
                         row.child(match &self.toast {
                             ToastState::Success(msg) => div()

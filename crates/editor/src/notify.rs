@@ -38,7 +38,6 @@ pub fn spawn_url_notification(summary: &str, body: &str, url: &str, timeout_ms: 
     {
         let _ = url;
         send(summary, body, "dialog-information", timeout_ms);
-        return;
     }
     #[cfg(target_os = "linux")]
     {

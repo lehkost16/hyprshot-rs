@@ -110,7 +110,7 @@ impl StudioTheme {
                 .filter(|o| o.status.success())
                 .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark");
             if is_dark {
-                return Self::dark_preset(
+                Self::dark_preset(
                     0x1E1E1E,
                     0x262626,
                     0xF5F5F7,
@@ -118,17 +118,18 @@ impl StudioTheme {
                     0xFFFFFF,
                     ACCENT_ROSE,
                     "macOS 深色".to_string(),
-                );
+                )
+            } else {
+                Self::light_preset(
+                    BG_CANVAS,
+                    BG_SIDEBAR,
+                    TEXT_PRIMARY,
+                    ACCENT_BLUE,
+                    0xFAFAFA,
+                    ACCENT_ROSE,
+                    "macOS 浅色".to_string(),
+                )
             }
-            return Self::light_preset(
-                BG_CANVAS,
-                BG_SIDEBAR,
-                TEXT_PRIMARY,
-                ACCENT_BLUE,
-                0xFAFAFA,
-                ACCENT_ROSE,
-                "macOS 浅色".to_string(),
-            );
         }
         #[cfg(target_os = "windows")]
         {

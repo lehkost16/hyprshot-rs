@@ -14,8 +14,7 @@ use anyhow::Result;
 use gpui::{
     App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, Render, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowOptions, div, prelude::*, px, rgb, size,
-    svg,
+    WindowBounds, WindowKind, WindowOptions, div, prelude::*, px, rgb, size, svg,
 };
 use std::sync::{Arc, Mutex};
 
@@ -73,7 +72,7 @@ pub fn run_ocr_result_window(lines: Vec<String>) -> Result<Option<OcrWindowActio
                 window_min_size: Some(size(px(min_w), px(min_h))),
                 app_id: Some("hyshot-studio".into()),
                 window_background: WindowBackgroundAppearance::Opaque,
-                window_decorations: Some(WindowDecorations::Client),
+                window_decorations: Some(crate::ui::window_frame::normal_window_decorations()),
                 kind: WindowKind::Normal,
                 is_resizable: true,
                 focus: true,
@@ -398,6 +397,10 @@ impl Render for OcrResultView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
+                            // Keep titlebar buttons from triggering `start_window_move` on mouse-down.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .px(t.sp(10.0))

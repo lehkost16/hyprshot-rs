@@ -1,11 +1,14 @@
 //! Native Wayland cross-app file drag-out (`wl_data_device.start_drag`) with a crisp
 //! scale-aligned preview icon under the pointer.
 
-use gpui::{FileDragIcon, Window};
+#[cfg(target_os = "linux")]
+use gpui::FileDragIcon;
+use gpui::Window;
 use image::RgbaImage;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(any(target_os = "linux", test))]
 const DRAG_ICON_MAX_SIDE: f32 = 148.0;
 
 /// Starts a native file drag for an existing file on disk (Wayland on Linux, NSDraggingSession on macOS).
@@ -14,15 +17,11 @@ pub fn begin_file_drag(window: &Window, file_path: &Path, preview: Option<&RgbaI
         return false;
     }
     #[cfg(target_os = "macos")]
-    {
-        return crate::macos::drag::begin_file_drag(window, file_path, preview);
-    }
+    let started = crate::macos::drag::begin_file_drag(window, file_path, preview);
     #[cfg(target_os = "windows")]
-    {
-        return crate::windows::drag::begin_file_drag(window, file_path, preview);
-    }
+    let started = crate::windows::drag::begin_file_drag(window, file_path, preview);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
+    let started = {
         let uri = crate::clipboard::file_uri(file_path);
         let uri_list = format!("{uri}\r\n");
         let gnome_list = format!("copy\n{uri}");
@@ -30,7 +29,8 @@ pub fn begin_file_drag(window: &Window, file_path: &Path, preview: Option<&RgbaI
         // Callers pass pre-decoded thumbnails so file drag never blocks the UI thread on disk decode.
         let icon = preview.map(|img| build_drag_icon(img, scale));
         window.start_file_drag(&uri_list, &gnome_list, icon)
-    }
+    };
+    started
 }
 
 /// Writes an in-memory image to a clean staged PNG file inside `$XDG_RUNTIME_DIR/hyshot/drag/`
@@ -84,6 +84,7 @@ fn prune_old_staged(dir: &Path, keep: usize) {
 
 /// Builds a scale-aligned premultiplied BGRA drag icon buffer so Wayland compositors
 /// never reject non-divisible buffer sizes under HiDPI scaling.
+#[cfg(target_os = "linux")]
 pub(crate) fn build_drag_icon(image: &RgbaImage, scale: u32) -> FileDragIcon {
     let scale = scale.max(1);
     let (w, h) = drag_icon_pixels(image.width(), image.height(), scale);
@@ -96,6 +97,7 @@ pub(crate) fn build_drag_icon(image: &RgbaImage, scale: u32) -> FileDragIcon {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn drag_icon_pixels(src_w: u32, src_h: u32, scale: u32) -> (u32, u32) {
     let w = src_w.max(1) as f32;
     let h = src_h.max(1) as f32;

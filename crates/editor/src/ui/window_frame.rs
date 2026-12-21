@@ -1,9 +1,35 @@
 //! Client-side window edge and corner resize strips for Wayland/X11 CSD frames.
 
 use gpui::{
-    App, CursorStyle, IntoElement, MouseButton, MouseDownEvent, ResizeEdge, Window, div,
-    prelude::*, px,
+    App, CursorStyle, IntoElement, MouseButton, MouseDownEvent, ResizeEdge, Window,
+    WindowDecorations, div, prelude::*, px,
 };
+
+/// Uses server-side decorations on tiling Wayland compositors so GPUI enables an opaque
+/// swapchain and `set_opaque_region` (avoiding transparent-black seams under fractional scaling).
+pub fn normal_window_decorations() -> WindowDecorations {
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_tiling_wl = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            || std::env::var_os("SWAYSOCK").is_some()
+            || std::env::var_os("NIRI_SOCKET").is_some()
+            || (!desktop.contains("gnome")
+                && !desktop.contains("kde")
+                && !desktop.contains("plasma"));
+        if is_tiling_wl {
+            WindowDecorations::Server
+        } else {
+            WindowDecorations::Client
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        WindowDecorations::Client
+    }
+}
 
 const EDGE_HIT: f32 = 6.0;
 const CORNER_HIT: f32 = 12.0;

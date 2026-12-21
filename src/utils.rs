@@ -455,6 +455,7 @@ mod tests {
         assert_eq!(shell_quote("`id`"), "'`id`'");
         assert_eq!(shell_quote("a;b|c&d"), "'a;b|c&d'");
 
+        #[cfg(unix)]
         for original in [
             "/tmp/a b/x.png",
             "/tmp/a'b;$(rm -rf /).png",

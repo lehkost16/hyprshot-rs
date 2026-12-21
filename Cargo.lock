@@ -3331,6 +3331,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols 0.32.13",
  "wayland-protocols-wlr",
+ "windows-sys 0.59.0",
  "zbus",
 ]
 
@@ -3373,6 +3374,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols 0.32.13",
  "wayland-protocols-wlr",
+ "windows-sys 0.59.0",
  "wl-clipboard-rs",
 ]
 

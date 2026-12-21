@@ -164,7 +164,6 @@ pub enum ArrowStyle {
     #[default]
     Standard,
     Curved,
-    Double,
 }
 
 impl ArrowStyle {
@@ -172,15 +171,14 @@ impl ArrowStyle {
         match self {
             Self::Standard => "直箭",
             Self::Curved => "弯箭",
-            Self::Double => "双向",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextStyle {
-    Plain,
     #[default]
+    Plain,
     Outlined,
     Pill,
 }
@@ -207,6 +205,127 @@ pub enum StrokeType {
     SolidLine,
     DashedLine,
     DottedLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolGroupState {
+    pub preferred_shape: ToolKind,
+    pub preferred_connector: ToolKind,
+    pub preferred_pen: ToolKind,
+    pub arrow_style: ArrowStyle,
+}
+
+impl Default for ToolGroupState {
+    fn default() -> Self {
+        Self {
+            preferred_shape: ToolKind::Rectangle,
+            preferred_connector: ToolKind::Arrow,
+            preferred_pen: ToolKind::Freehand,
+            arrow_style: ArrowStyle::Standard,
+        }
+    }
+}
+
+impl ToolGroupState {
+    pub fn from_default_tool(default_tool: ToolKind) -> Self {
+        let preferred_shape = match default_tool {
+            ToolKind::Ellipse | ToolKind::Spotlight => default_tool,
+            _ => ToolKind::Rectangle,
+        };
+        let preferred_connector = if default_tool == ToolKind::Line {
+            ToolKind::Line
+        } else {
+            ToolKind::Arrow
+        };
+        let preferred_pen = if default_tool == ToolKind::Highlight {
+            ToolKind::Highlight
+        } else {
+            ToolKind::Freehand
+        };
+        Self {
+            preferred_shape,
+            preferred_connector,
+            preferred_pen,
+            arrow_style: ArrowStyle::Standard,
+        }
+    }
+
+    pub fn record_tool(&mut self, tool: ToolKind) {
+        match tool {
+            ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
+                self.preferred_shape = tool
+            }
+            ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
+            ToolKind::Freehand | ToolKind::Highlight => self.preferred_pen = tool,
+            _ => {}
+        }
+    }
+
+    pub fn is_shape_active(active_tool: Option<ToolKind>) -> bool {
+        matches!(
+            active_tool,
+            Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
+        )
+    }
+
+    pub fn is_connector_active(active_tool: Option<ToolKind>) -> bool {
+        matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line))
+    }
+
+    pub fn is_pen_active(active_tool: Option<ToolKind>) -> bool {
+        matches!(active_tool, Some(ToolKind::Freehand | ToolKind::Highlight))
+    }
+
+    pub fn toggle_shape(&self, active_tool: Option<ToolKind>) -> Option<ToolKind> {
+        if Self::is_shape_active(active_tool) {
+            None
+        } else {
+            Some(self.preferred_shape)
+        }
+    }
+
+    pub fn toggle_connector(&self, active_tool: Option<ToolKind>) -> Option<ToolKind> {
+        if Self::is_connector_active(active_tool) {
+            None
+        } else {
+            Some(self.preferred_connector)
+        }
+    }
+
+    pub fn toggle_pen(&self, active_tool: Option<ToolKind>) -> Option<ToolKind> {
+        if Self::is_pen_active(active_tool) {
+            None
+        } else {
+            Some(self.preferred_pen)
+        }
+    }
+
+    pub fn shape_icon(&self) -> &'static str {
+        match self.preferred_shape {
+            ToolKind::Ellipse => "draw-ellipse.svg",
+            ToolKind::Spotlight => "spotlight.svg",
+            _ => "draw-rectangle.svg",
+        }
+    }
+
+    pub fn connector_icon(&self) -> &'static str {
+        if self.preferred_connector == ToolKind::Line {
+            "draw-line.svg"
+        } else {
+            match self.arrow_style {
+                ArrowStyle::Standard => "draw-arrow.svg",
+                ArrowStyle::Curved => "arrow-curved.svg",
+            }
+        }
+    }
+
+    pub fn pen_icon(&self) -> &'static str {
+        if self.preferred_pen == ToolKind::Highlight {
+            "draw-highlight.svg"
+        } else {
+            "draw-freehand.svg"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1086,10 +1205,33 @@ impl Annotation {
             }
             Self::Line {
                 start, end, width, ..
-            }
-            | Self::Arrow {
-                start, end, width, ..
             } => point_to_segment_distance(p, *start, *end) <= (width * 0.5 + margin).max(10.0),
+            Self::Arrow {
+                start,
+                end,
+                width,
+                style,
+                ..
+            } => {
+                let tol = (width * 0.5 + margin).max(10.0);
+                if *style == ArrowStyle::Curved {
+                    let ctrl = curved_arrow_control(*start, *end);
+                    let mut prev = *start;
+                    (1..=8).any(|step| {
+                        let t = step as f32 / 8.0;
+                        let inv = 1.0 - t;
+                        let cur = Point::new(
+                            inv * inv * start.x + 2.0 * inv * t * ctrl.x + t * t * end.x,
+                            inv * inv * start.y + 2.0 * inv * t * ctrl.y + t * t * end.y,
+                        );
+                        let hit = point_to_segment_distance(p, prev, cur) <= tol;
+                        prev = cur;
+                        hit
+                    })
+                } else {
+                    point_to_segment_distance(p, *start, *end) <= tol
+                }
+            }
             Self::Freehand { points, width, .. } | Self::Highlight { points, width, .. } => {
                 let tol = (width * 0.5 + margin).max(10.0);
                 if points.len() == 1 {
@@ -1143,7 +1285,7 @@ pub fn curved_arrow_control(start: Point<f32>, end: Point<f32>) -> Point<f32> {
     let dy = end.y - start.y;
     let mid_x = (start.x + end.x) * 0.5;
     let mid_y = (start.y + end.y) * 0.5;
-    let bend = 0.24;
+    let bend = 0.34;
     Point::new(mid_x - dy * bend, mid_y + dx * bend)
 }
 
@@ -1414,5 +1556,40 @@ mod tests {
             radius: 16.0,
         };
         assert!(badge.handles().is_empty());
+
+        // Curved arrow apex deflects noticeably from its chord and stays selectable along the arc.
+        let curved = Annotation::Arrow {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(200.0, 0.0),
+            color: PALETTE[0],
+            width: 3.5,
+            style: ArrowStyle::Curved,
+        };
+        let ctrl = curved_arrow_control(Point::new(0.0, 0.0), Point::new(200.0, 0.0));
+        assert!((ctrl.y - 68.0).abs() < 1e-3);
+        // Midpoint of quadratic Bezier at t=0.5 sits at y = 0.5 * ctrl.y (~34px away from chord).
+        assert!(curved.hit_test_point(Point::new(100.0, 34.0), 8.0));
+        assert!(!curved.hit_test_point(Point::new(100.0, 0.0), 8.0));
+    }
+
+    #[test]
+    fn tool_group_state_tracks_preferences_and_icons() {
+        let mut groups = ToolGroupState::from_default_tool(ToolKind::Spotlight);
+        assert_eq!(groups.preferred_shape, ToolKind::Spotlight);
+        assert_eq!(groups.shape_icon(), "spotlight.svg");
+        assert_eq!(groups.toggle_shape(None), Some(ToolKind::Spotlight));
+        assert_eq!(groups.toggle_shape(Some(ToolKind::Rectangle)), None);
+
+        groups.record_tool(ToolKind::Highlight);
+        assert_eq!(groups.preferred_pen, ToolKind::Highlight);
+        assert_eq!(groups.pen_icon(), "draw-highlight.svg");
+        assert_eq!(groups.toggle_pen(None), Some(ToolKind::Highlight));
+        assert_eq!(groups.toggle_pen(Some(ToolKind::Freehand)), None);
+
+        groups.arrow_style = ArrowStyle::Curved;
+        assert_eq!(groups.connector_icon(), "arrow-curved.svg");
+        groups.record_tool(ToolKind::Line);
+        assert_eq!(groups.connector_icon(), "draw-line.svg");
+        assert_eq!(groups.toggle_connector(Some(ToolKind::Arrow)), None);
     }
 }

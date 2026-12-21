@@ -79,8 +79,18 @@ pub fn run(
     // the whole point of the external workflow is a quick round trip.
     let output = crate::utils::output_with_timeout(
         {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(&cmd_str);
+            #[cfg(target_os = "windows")]
+            let mut cmd = {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&cmd_str);
+                c
+            };
+            #[cfg(not(target_os = "windows"))]
+            let mut cmd = {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(&cmd_str);
+                c
+            };
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             cmd
         },
@@ -115,7 +125,7 @@ pub fn run(
         // Send notification
         if !silent {
             let _ = Notification::new()
-                .summary("External tool completed")
+                .summary("外部工具已完成")
                 .body(&cleaned_txt)
                 .timeout(notif_timeout as i32)
                 .appname("Hyshot")
@@ -124,7 +134,7 @@ pub fn run(
     } else {
         if !silent {
             let _ = Notification::new()
-                .summary("External tool completed")
+                .summary("外部工具已完成")
                 .body("未识别出文字")
                 .timeout(notif_timeout as i32)
                 .appname("Hyshot")
@@ -210,6 +220,7 @@ The device supports: i8sdot:0
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_external_command_does_not_treat_stdout_as_success() {
         let geometry = Geometry::new(0, 0, 10, 10).unwrap();
@@ -223,6 +234,7 @@ The device supports: i8sdot:0
         assert!(error.to_string().contains("External command failed"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn external_command_receives_live_temporary_file() {
         let geometry = Geometry::new(0, 0, 10, 10).unwrap();

@@ -4,6 +4,9 @@ pub(crate) mod input_overlay;
 #[cfg(target_os = "macos")]
 #[path = "../macos/input_overlay.rs"]
 pub(crate) mod input_overlay;
+#[cfg(target_os = "windows")]
+#[path = "../windows/input_overlay.rs"]
+pub(crate) mod input_overlay;
 #[allow(dead_code)]
 pub(crate) mod input_tracker;
 #[cfg(target_os = "linux")]
@@ -13,6 +16,9 @@ pub(crate) mod sink;
 pub(crate) mod worker;
 #[cfg(target_os = "macos")]
 #[path = "../macos/record_worker.rs"]
+pub(crate) mod worker;
+#[cfg(target_os = "windows")]
+#[path = "../windows/record_worker.rs"]
 pub(crate) mod worker;
 
 use anyhow::{Context, Result};
@@ -137,18 +143,22 @@ pub fn handle_record(
         } else if after_save.eq_ignore_ascii_case("open") {
             crate::save::open_path(Path::new(final_path));
         }
-        if !silent {
+        if !silent && !after_save.eq_ignore_ascii_case("open") {
+            let file_name = Path::new(final_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(final_path.as_str());
             let copy_suffix = match copied {
-                Some(true) => "\n文件已复制到剪贴板",
-                Some(false) => "\n剪贴板复制失败",
+                Some(true) => " · 已复制到剪贴板",
+                Some(false) => " · 剪贴板复制失败",
                 None => "",
             };
-            let body = format!("视频已保存至: {}{}", final_path, copy_suffix);
+            let body = format!("{file_name}{copy_suffix}");
             crate::save::spawn_notification_with_actions(
                 if state.gif_fps.is_some() {
-                    "GIF已生成".to_string()
+                    "GIF 已存入画廊".to_string()
                 } else {
-                    "录屏已完成".to_string()
+                    "录屏已存入画廊".to_string()
                 },
                 body,
                 String::new(),
@@ -273,7 +283,13 @@ pub fn handle_record(
         }
         let mut input_overlay_warning = false;
         if rec_cfg.show_keys {
-            if input_overlay::is_evdev_readable() {
+            let evdev_ok = input_overlay::is_evdev_readable();
+            if !evdev_ok {
+                input_overlay_warning = true;
+            }
+            // On Linux Wayland, still spawn the overlay when evdev is unavailable so standard
+            // `ext-image-copy-capture-v1` cursor trails work out of the box without `input` group.
+            if evdev_ok || cfg!(target_os = "linux") {
                 let input_ov = crate::capture_session::spawn_input_overlay(
                     &geometry,
                     &monitor_info,
@@ -283,8 +299,6 @@ pub fn handle_record(
                 if input_ov.is_some() {
                     state.session.attach_input_overlay(input_ov);
                 }
-            } else {
-                input_overlay_warning = true;
             }
         }
         if state.session.is_any_process_alive() {
@@ -292,19 +306,15 @@ pub fn handle_record(
             let _ = capture_session::write_state(&state_file, &state);
         }
 
-        // Send starting notification
-        if !silent {
-            let body = if input_overlay_warning {
-                if cfg!(target_os = "macos") {
-                    "再次触发快捷键或点击控制条完成\n提示：缺少「输入监控」权限，键位显示未启用"
-                } else {
-                    "再次触发快捷键或点击控制条完成\n提示：缺少 /dev/input 权限，键位显示未启用（需加入 input 组）"
-                }
+        // Control Pill already shows active recording; only warn when keystroke permissions are missing.
+        if !silent && input_overlay_warning {
+            let body = if cfg!(target_os = "macos") {
+                "缺少「输入监控」权限，键位显示未启用"
             } else {
-                "再次触发快捷键或点击控制条完成"
+                "缺少 /dev/input 权限，仅启用鼠标轨迹，按键与点击反馈需加入 input 组"
             };
             let _ = Notification::new()
-                .summary("屏幕录制中")
+                .summary("录屏输入提示")
                 .body(body)
                 .timeout(notif_timeout as i32)
                 .appname("Hyshot")
@@ -315,7 +325,7 @@ pub fn handle_record(
     }
 }
 
-pub fn abort_record(silent: bool, notif_timeout: u32) -> Result<()> {
+pub fn abort_record() -> Result<()> {
     let state_file = state_file_path()?;
     let _lock = SessionLock::acquire(&state_file)?;
     if !state_file.exists() {
@@ -329,14 +339,6 @@ pub fn abort_record(silent: bool, notif_timeout: u32) -> Result<()> {
     }
     let _ = fs::remove_file(&state_file);
     let _ = crate::capture_session::clear_journal(&state_file);
-    if !silent {
-        let _ = Notification::new()
-            .summary("已取消录屏")
-            .body("临时录像已清理")
-            .timeout(notif_timeout as i32)
-            .appname("Hyshot")
-            .show();
-    }
     Ok(())
 }
 

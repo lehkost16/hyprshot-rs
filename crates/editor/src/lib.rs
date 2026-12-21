@@ -6,6 +6,9 @@ pub mod clipboard;
 #[cfg(target_os = "macos")]
 #[path = "macos/clipboard.rs"]
 pub mod clipboard;
+#[cfg(target_os = "windows")]
+#[path = "windows/clipboard.rs"]
+pub mod clipboard;
 pub mod color_history;
 pub mod config;
 pub mod control_pill;
@@ -21,6 +24,8 @@ pub mod qr;
 pub mod renderer;
 pub mod ui;
 pub mod wayland_drag;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 pub mod window_ext {
     use gpui::Window;
@@ -28,16 +33,22 @@ pub mod window_ext {
     pub fn configure_capture_overlay(_window: &Window) {
         #[cfg(target_os = "macos")]
         crate::macos::window_ext::configure_capture_overlay(_window);
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::configure_capture_overlay(_window);
     }
 
     pub fn configure_floating_window(_window: &Window) {
         #[cfg(target_os = "macos")]
         crate::macos::window_ext::configure_floating_window(_window);
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::configure_floating_window(_window);
     }
 
     pub fn set_click_through(_window: &Window, _ignore: bool) {
         #[cfg(target_os = "macos")]
         crate::macos::window_ext::set_click_through(_window, _ignore);
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::set_click_through(_window, _ignore);
     }
 }
 
@@ -52,11 +63,13 @@ pub use hub::{
 };
 pub use image_save::SavePreferences;
 pub use input_overlay::{
+    ClickFeedbackKind, ClickRipple, CursorHighlight, CursorTrailPoint,
     INPUT_OVERLAY_LOGICAL_HEIGHT, InputOverlayFrame, KeyOverlayPosition, KeycapItem,
-    MouseOverlayState, MouseScrollDir, render_input_overlay_frame,
+    MouseScrollDir, render_input_overlay_frame,
 };
 pub use ocr::{OcrModelPreset, OcrPreferences};
 pub use ocr_view::{OcrWindowAction, run_ocr_result_window};
+pub use ui::theme::{BORDER_LONGSHOT, BORDER_RECORD, BorderColor};
 
 use anyhow::Result;
 use assets::EditorAssets;
@@ -64,7 +77,7 @@ pub use config::{
     CaptureRuntimePrefs, EditorPreferences, EditorToolState, ToolSettings,
     adjust_fps_for_record_format, effective_gif_fps, effective_longshot_fps, gif_quality_params,
     is_gif_format, normalize_file_type_key, normalize_longshot_after_save_key,
-    normalize_record_after_save_key, normalize_record_format_key,
+    normalize_longshot_direction_key, normalize_record_after_save_key, normalize_record_format_key,
     normalize_record_keys_position_key, normalize_record_quality_key, parse_hotkey_spec,
     video_poster_path,
 };

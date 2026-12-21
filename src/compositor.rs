@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use hyshot_editor::WindowCandidate;
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,11 +52,55 @@ struct HyprlandBackend;
 struct GenericWaylandBackend;
 #[cfg(target_os = "macos")]
 struct MacBackend;
+#[cfg(target_os = "windows")]
+struct WindowsBackend;
 
 static HYPRLAND_BACKEND: HyprlandBackend = HyprlandBackend;
 static GENERIC_WAYLAND_BACKEND: GenericWaylandBackend = GenericWaylandBackend;
 #[cfg(target_os = "macos")]
 static MAC_BACKEND: MacBackend = MacBackend;
+#[cfg(target_os = "windows")]
+static WINDOWS_BACKEND: WindowsBackend = WindowsBackend;
+
+#[cfg(target_os = "windows")]
+impl CompositorBackend for WindowsBackend {
+    fn name(&self) -> &'static str {
+        "Windows DWM"
+    }
+
+    fn query_monitors_fallback(&self) -> Option<Vec<MonitorInfo>> {
+        crate::windows::display::query_all_monitors().ok()
+    }
+
+    fn focused_monitor(&self, monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
+        crate::windows::display::focused_monitor(monitors)
+    }
+
+    fn window_candidates(&self, monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+        crate::windows::display::window_candidates(monitors)
+    }
+
+    fn spawn_pin_at_rect(
+        &self,
+        exe: &Path,
+        image_path: &Path,
+        _monitor: &MonitorInfo,
+        _local_x: i32,
+        _local_y: i32,
+        debug: bool,
+    ) -> bool {
+        let mut cmd = Command::new(exe);
+        cmd.arg("pin").arg(image_path);
+        if debug {
+            cmd.arg("--debug");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
 
 #[cfg(target_os = "macos")]
 impl CompositorBackend for MacBackend {
@@ -101,7 +147,11 @@ fn active_backend() -> &'static dyn CompositorBackend {
     {
         &MAC_BACKEND
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        &WINDOWS_BACKEND
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         &HYPRLAND_BACKEND
     } else {
@@ -160,7 +210,11 @@ pub(crate) fn active_window_info() -> (String, String) {
     {
         return crate::macos::display::active_window_info();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows::display::active_window_info();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
             return (String::new(), String::new());
@@ -276,6 +330,7 @@ fn hypr_socket_path() -> Option<PathBuf> {
     )
 }
 
+#[cfg(unix)]
 fn hypr_ipc_query_socket(sock_path: &Path, request: &str, timeout: Duration) -> Option<Vec<u8>> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -284,6 +339,11 @@ fn hypr_ipc_query_socket(sock_path: &Path, request: &str, timeout: Duration) -> 
     let mut buf = Vec::with_capacity(8192);
     stream.read_to_end(&mut buf).ok()?;
     (!buf.is_empty()).then_some(buf)
+}
+
+#[cfg(not(unix))]
+fn hypr_ipc_query_socket(_sock_path: &Path, _request: &str, _timeout: Duration) -> Option<Vec<u8>> {
+    None
 }
 
 fn hypr_ipc_query(request: &str, cli_args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
@@ -600,6 +660,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn single_monitor_focus_short_circuits_and_socket_query_roundtrips() {
         use std::os::unix::net::UnixListener;

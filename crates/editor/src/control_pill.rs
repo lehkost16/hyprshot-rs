@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const PILL_WIDTH: f32 = 236.0;
+pub const PILL_WIDTH: f32 = 224.0;
+pub const LONGSHOT_PILL_WIDTH: f32 = 264.0;
 pub const PILL_HEIGHT: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +24,11 @@ pub enum PillKind {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct LiveTelemetry {
     #[serde(default)]
+    stitched_px: usize,
+    #[serde(default)]
     state: String,
+    #[serde(default)]
+    axis: String,
 }
 
 impl LiveTelemetry {
@@ -47,7 +52,28 @@ fn state_file_recorder_alive(state_file: &std::path::Path) -> bool {
     else {
         return true;
     };
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(pid_i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pid;
+        state_file.exists()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 pub struct ControlPillOptions {
@@ -73,7 +99,10 @@ pub fn run_control_pill(options: ControlPillOptions) -> Result<()> {
             .target_pos
             .map(|(x, y)| (x.max(0), y.max(0)))
             .unwrap_or((24, 24));
-        let surface_w = PILL_WIDTH;
+        let surface_w = match options.kind {
+            PillKind::Longshot => LONGSHOT_PILL_WIDTH,
+            PillKind::Record => PILL_WIDTH,
+        };
         let surface_h = PILL_HEIGHT;
         let bounds = Bounds::new(
             gpui::point(px(margin_x as f32), px(margin_y as f32)),
@@ -219,8 +248,33 @@ impl Render for ControlPillView {
 
         let (base_accent, mode_label) = match self.kind {
             PillKind::Record => (t.danger, "录屏"),
-            PillKind::Longshot => (t.teal, "长图"),
+            PillKind::Longshot => {
+                let lbl = if slow_or_lost {
+                    "慢一点"
+                } else {
+                    match self.telemetry.as_ref().map(|tm| tm.axis.as_str()) {
+                        Some("horizontal") => "横向",
+                        Some("vertical") => "纵向",
+                        _ => "长图",
+                    }
+                };
+                (t.teal, lbl)
+            }
         };
+        let progress_badge = (self.kind == PillKind::Longshot)
+            .then(|| {
+                self.telemetry.as_ref().and_then(|tm| {
+                    (tm.stitched_px > 0).then(|| {
+                        let arrow = match tm.axis.as_str() {
+                            "horizontal" => "↔",
+                            "vertical" => "↕",
+                            _ => "·",
+                        };
+                        format!("{arrow}{}px", tm.stitched_px)
+                    })
+                })
+            })
+            .flatten();
         let indicator_accent = if slow_or_lost { t.amber } else { base_accent };
 
         let stop_bg = theme::with_alpha(base_accent, if t.is_dark { 0.20 } else { 0.11 });
@@ -246,7 +300,7 @@ impl Render for ControlPillView {
         // wide Gaussian blurs at the surface rect, creating a semi-blurred box mask.
         // Inset all hoverable inner pills concentrically (R=20, r=14, 1px border + 5px pad)
         // because GPUI `overflow_hidden` clips to a rectangle rather than `border_radius`.
-        let pill_bg = if t.is_dark { 0x16171C } else { 0xFFFFFF };
+        let pill_bg = if t.is_dark { 0x16171C } else { t.bg_surface };
         div()
             .size_full()
             .rounded_full()
@@ -309,7 +363,21 @@ impl Render for ControlPillView {
                             .text_color(rgb(t.text_primary))
                             .whitespace_nowrap()
                             .child(timer_text),
-                    ),
+                    )
+                    .when_some(progress_badge, |row, badge| {
+                        row.child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(if slow_or_lost {
+                                    t.amber
+                                } else {
+                                    t.text_secondary
+                                }))
+                                .whitespace_nowrap()
+                                .child(badge),
+                        )
+                    }),
             )
             .child(div().w(px(1.0)).h(px(16.0)).bg(hairline).flex_shrink_0())
             // Unified finish + discard actions nested concentrically inside the right cap.

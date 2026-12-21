@@ -653,9 +653,41 @@ impl LineSignatures {
     }
 }
 
-/// Real-time incremental vertical stitcher with online sticky header/footer isolation,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LongshotDirection {
+    #[default]
+    Auto,
+    Vertical,
+    Horizontal,
+}
+
+impl LongshotDirection {
+    pub fn from_str_lossy(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "vertical" | "v" => Self::Vertical,
+            "horizontal" | "h" => Self::Horizontal,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockedAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Real-time incremental vertical stitcher core with online sticky header/footer isolation,
 /// blank-row guards, and scroll-back recovery.
-pub struct LiveStitcher {
+struct VerticalCore {
     work_w: usize,
     work_h: usize,
     canvas: Canvas,
@@ -677,13 +709,8 @@ pub struct LiveStitcher {
     debug: bool,
 }
 
-impl LiveStitcher {
-    pub fn new(
-        width: usize,
-        height: usize,
-        config: &crate::config::Config,
-        debug: bool,
-    ) -> Result<Self> {
+impl VerticalCore {
+    fn new(width: usize, height: usize, sad_threshold: f32, debug: bool) -> Result<Self> {
         anyhow::ensure!(width > 0 && height > 0, "Empty live longshot dimensions");
         Ok(Self {
             work_w: width,
@@ -703,21 +730,21 @@ impl LiveStitcher {
             placed: 0,
             consecutive_lost: 0,
             status: LiveStatus::Ready,
-            sad_threshold: config.longshot.sad_threshold.max(4.0),
+            sad_threshold: sad_threshold.max(4.0),
             debug,
         })
     }
 
-    pub fn status(&self) -> LiveStatus {
-        self.status
+    fn seed_first(&mut self, rgb: Vec<u8>, sig: LineSignatures, frames: usize) {
+        self.first_frame = Some(rgb.clone());
+        self.previous_rgb = Some(rgb);
+        self.previous_sig = Some(sig);
+        self.frames = frames;
+        self.placed = 1;
+        self.status = LiveStatus::Stitching;
     }
 
-    pub fn frames(&self) -> usize {
-        self.frames
-    }
-
-    /// Total stitched height in pixels.
-    pub fn stitched_px(&self) -> usize {
+    fn stitched_px(&self) -> usize {
         if self.borders_locked {
             self.canvas.height() + self.top + self.bottom
         } else if self.first_frame.is_some() {
@@ -727,16 +754,7 @@ impl LiveStitcher {
         }
     }
 
-    pub fn push_rgba(&mut self, rgba: &[u8]) -> Result<StitchUpdate> {
-        anyhow::ensure!(
-            rgba.len() == self.work_w * self.work_h * 4,
-            "Live longshot RGBA frame size mismatch"
-        );
-        let rgb = hyshot_kernels::codec::rgba_to_rgb(rgba);
-        self.push_rgb(rgb)
-    }
-
-    pub fn push_rgb(&mut self, rgb: Vec<u8>) -> Result<StitchUpdate> {
+    fn push_rgb(&mut self, rgb: Vec<u8>) -> Result<StitchUpdate> {
         anyhow::ensure!(
             rgb.len() == self.work_w * self.work_h * 3,
             "Live longshot RGB frame size mismatch"
@@ -848,7 +866,7 @@ impl LiveStitcher {
         })
     }
 
-    pub fn finish(mut self) -> Result<image::RgbImage> {
+    fn finish(mut self) -> Result<image::RgbImage> {
         if self.borders_locked {
             if self.top > 0 {
                 self.canvas
@@ -863,6 +881,305 @@ impl LiveStitcher {
                 .context("Invalid single-frame longshot image")
         } else {
             anyhow::bail!("No frames captured for longshot")
+        }
+    }
+}
+
+struct PendingAutoAnchor {
+    v_rgb: Vec<u8>,
+    v_sig: LineSignatures,
+    h_rgb: Vec<u8>,
+    h_sig: LineSignatures,
+}
+
+enum LiveMode {
+    PendingAuto {
+        anchor: Option<PendingAutoAnchor>,
+        frames: usize,
+        consecutive_lost: usize,
+        status: LiveStatus,
+    },
+    Locked {
+        axis: LockedAxis,
+        core: VerticalCore,
+    },
+}
+
+/// Real-time incremental stitcher supporting vertical, horizontal (via RGB transposition),
+/// and automatic first-motion scroll-axis detection.
+pub struct LiveStitcher {
+    orig_w: usize,
+    orig_h: usize,
+    sad_threshold: f32,
+    debug: bool,
+    mode: LiveMode,
+}
+
+impl LiveStitcher {
+    #[allow(dead_code)]
+    pub fn new(
+        width: usize,
+        height: usize,
+        config: &crate::config::Config,
+        debug: bool,
+    ) -> Result<Self> {
+        Self::new_with_direction(width, height, LongshotDirection::Vertical, config, debug)
+    }
+
+    pub fn new_with_direction(
+        width: usize,
+        height: usize,
+        direction: LongshotDirection,
+        config: &crate::config::Config,
+        debug: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(width > 0 && height > 0, "Empty live longshot dimensions");
+        let sad_threshold = config.longshot.sad_threshold.max(4.0);
+        let mode = match direction {
+            LongshotDirection::Vertical => LiveMode::Locked {
+                axis: LockedAxis::Vertical,
+                core: VerticalCore::new(width, height, sad_threshold, debug)?,
+            },
+            LongshotDirection::Horizontal => LiveMode::Locked {
+                axis: LockedAxis::Horizontal,
+                core: VerticalCore::new(height, width, sad_threshold, debug)?,
+            },
+            LongshotDirection::Auto => LiveMode::PendingAuto {
+                anchor: None,
+                frames: 0,
+                consecutive_lost: 0,
+                status: LiveStatus::Ready,
+            },
+        };
+        Ok(Self {
+            orig_w: width,
+            orig_h: height,
+            sad_threshold,
+            debug,
+            mode,
+        })
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        match &self.mode {
+            LiveMode::PendingAuto { status, .. } => *status,
+            LiveMode::Locked { core, .. } => core.status,
+        }
+    }
+
+    pub fn frames(&self) -> usize {
+        match &self.mode {
+            LiveMode::PendingAuto { frames, .. } => *frames,
+            LiveMode::Locked { core, .. } => core.frames,
+        }
+    }
+
+    pub fn resolved_axis(&self) -> &'static str {
+        match &self.mode {
+            LiveMode::PendingAuto { .. } => "auto",
+            LiveMode::Locked {
+                axis: LockedAxis::Vertical,
+                ..
+            } => "vertical",
+            LiveMode::Locked {
+                axis: LockedAxis::Horizontal,
+                ..
+            } => "horizontal",
+        }
+    }
+
+    /// Total stitched extent along the active scroll axis (height for vertical, width for horizontal).
+    pub fn stitched_px(&self) -> usize {
+        match &self.mode {
+            LiveMode::PendingAuto { anchor, .. } => {
+                if anchor.is_some() {
+                    self.orig_h
+                } else {
+                    0
+                }
+            }
+            LiveMode::Locked { core, .. } => core.stitched_px(),
+        }
+    }
+
+    pub fn push_rgba(&mut self, rgba: &[u8]) -> Result<StitchUpdate> {
+        anyhow::ensure!(
+            rgba.len() == self.orig_w * self.orig_h * 4,
+            "Live longshot RGBA frame size mismatch"
+        );
+        let rgb = hyshot_kernels::codec::rgba_to_rgb(rgba);
+        self.push_rgb(rgb)
+    }
+
+    pub fn push_rgb(&mut self, rgb: Vec<u8>) -> Result<StitchUpdate> {
+        anyhow::ensure!(
+            rgb.len() == self.orig_w * self.orig_h * 3,
+            "Live longshot RGB frame size mismatch"
+        );
+        match &mut self.mode {
+            LiveMode::Locked {
+                axis: LockedAxis::Vertical,
+                core,
+            } => core.push_rgb(rgb),
+            LiveMode::Locked {
+                axis: LockedAxis::Horizontal,
+                core,
+            } => {
+                let transposed =
+                    hyshot_kernels::scroll::transpose_rgb(&rgb, self.orig_w, self.orig_h);
+                core.push_rgb(transposed)
+            }
+            LiveMode::PendingAuto {
+                anchor,
+                frames,
+                consecutive_lost,
+                status,
+            } => {
+                *frames += 1;
+                let cur_v_sig = LineSignatures::from_rgb(&rgb, self.orig_w, self.orig_h);
+                let Some(prev) = anchor.as_ref() else {
+                    let h_rgb =
+                        hyshot_kernels::scroll::transpose_rgb(&rgb, self.orig_w, self.orig_h);
+                    let h_sig = LineSignatures::from_rgb(&h_rgb, self.orig_h, self.orig_w);
+                    *anchor = Some(PendingAutoAnchor {
+                        v_rgb: rgb,
+                        v_sig: cur_v_sig,
+                        h_rgb,
+                        h_sig,
+                    });
+                    *status = LiveStatus::Stitching;
+                    return Ok(StitchUpdate::FirstFrame);
+                };
+
+                let idle_err = hyshot_kernels::scroll::profile_error(
+                    &prev.v_sig.profiles,
+                    &cur_v_sig.profiles,
+                    2,
+                );
+                if idle_err < 0.75 {
+                    return Ok(StitchUpdate::NoProgress);
+                }
+
+                let (v_top, v_bot) = detect_dynamic_borders(&prev.v_sig, &cur_v_sig, self.orig_h);
+                let v_active = self.orig_h.saturating_sub(v_top + v_bot);
+                let v_match = (v_active >= 24)
+                    .then(|| {
+                        match_live_lines(
+                            &prev.v_rgb,
+                            &prev.v_sig,
+                            &rgb,
+                            &cur_v_sig,
+                            self.orig_w,
+                            v_top,
+                            v_active,
+                            0,
+                            self.sad_threshold,
+                        )
+                    })
+                    .flatten()
+                    .filter(|(off, _)| off.abs() >= 3);
+
+                let cur_h_rgb =
+                    hyshot_kernels::scroll::transpose_rgb(&rgb, self.orig_w, self.orig_h);
+                let cur_h_sig = LineSignatures::from_rgb(&cur_h_rgb, self.orig_h, self.orig_w);
+                let (h_top, h_bot) = detect_dynamic_borders(&prev.h_sig, &cur_h_sig, self.orig_w);
+                let h_active = self.orig_w.saturating_sub(h_top + h_bot);
+                let h_match = (h_active >= 24)
+                    .then(|| {
+                        match_live_lines(
+                            &prev.h_rgb,
+                            &prev.h_sig,
+                            &cur_h_rgb,
+                            &cur_h_sig,
+                            self.orig_h,
+                            h_top,
+                            h_active,
+                            0,
+                            self.sad_threshold,
+                        )
+                    })
+                    .flatten()
+                    .filter(|(off, _)| off.abs() >= 3);
+
+                let chosen = match (v_match, h_match) {
+                    (Some((_, ve)), Some((_, he))) => {
+                        if he < ve {
+                            Some(LockedAxis::Horizontal)
+                        } else {
+                            Some(LockedAxis::Vertical)
+                        }
+                    }
+                    (Some(_), None) => Some(LockedAxis::Vertical),
+                    (None, Some(_)) => Some(LockedAxis::Horizontal),
+                    (None, None) => None,
+                };
+
+                let Some(axis) = chosen else {
+                    *consecutive_lost += 1;
+                    *status = if *consecutive_lost >= 2 {
+                        LiveStatus::Lost
+                    } else {
+                        LiveStatus::SlowDown
+                    };
+                    return Ok(StitchUpdate::NoMatch);
+                };
+
+                let prev_frames = (*frames).saturating_sub(1);
+                let prev_anchor = anchor.take().expect("anchor verified above");
+                let (mut core, next_frame) = match axis {
+                    LockedAxis::Vertical => {
+                        let mut c = VerticalCore::new(
+                            self.orig_w,
+                            self.orig_h,
+                            self.sad_threshold,
+                            self.debug,
+                        )?;
+                        c.seed_first(prev_anchor.v_rgb, prev_anchor.v_sig, prev_frames);
+                        (c, rgb)
+                    }
+                    LockedAxis::Horizontal => {
+                        let mut c = VerticalCore::new(
+                            self.orig_h,
+                            self.orig_w,
+                            self.sad_threshold,
+                            self.debug,
+                        )?;
+                        c.seed_first(prev_anchor.h_rgb, prev_anchor.h_sig, prev_frames);
+                        (c, cur_h_rgb)
+                    }
+                };
+                let update = core.push_rgb(next_frame)?;
+                self.mode = LiveMode::Locked { axis, core };
+                Ok(update)
+            }
+        }
+    }
+
+    pub fn finish(self) -> Result<image::RgbImage> {
+        match self.mode {
+            LiveMode::PendingAuto { anchor, .. } => {
+                if let Some(first) = anchor {
+                    image::RgbImage::from_raw(self.orig_w as u32, self.orig_h as u32, first.v_rgb)
+                        .context("Invalid single-frame longshot image")
+                } else {
+                    anyhow::bail!("No frames captured for longshot")
+                }
+            }
+            LiveMode::Locked {
+                axis: LockedAxis::Vertical,
+                core,
+            } => core.finish(),
+            LiveMode::Locked {
+                axis: LockedAxis::Horizontal,
+                core,
+            } => {
+                let transposed = core.finish()?;
+                let tw = transposed.width() as usize;
+                let th = transposed.height() as usize;
+                let raw = hyshot_kernels::scroll::transpose_rgb(transposed.as_raw(), tw, th);
+                image::RgbImage::from_raw(th as u32, tw as u32, raw)
+                    .context("Invalid horizontal longshot image")
+            }
         }
     }
 }
@@ -1255,5 +1572,93 @@ mod tests {
         assert_eq!(img.dimensions(), (64, 180));
         assert_eq!(img.get_pixel(0, 0).0, [255, 20, 30]);
         assert_eq!(img.get_pixel(0, 179).0, [10, 20, 255]);
+    }
+
+    fn synthetic_horizontal_frame(
+        width: usize,
+        height: usize,
+        offset: usize,
+        border: usize,
+    ) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for row in 0..height {
+            for col in 0..width {
+                let pixel = if col < border {
+                    [255, 20, 30]
+                } else if col >= width - border {
+                    [10, 20, 255]
+                } else {
+                    let x = col + offset;
+                    let value = (x * 73 + row * 31 + x * x * 17) as u8;
+                    [value, value, value]
+                };
+                rgb.extend_from_slice(&pixel);
+            }
+        }
+        rgb
+    }
+
+    #[test]
+    fn live_stitcher_handles_horizontal_scroll_with_sticky_sidebars() {
+        let config = crate::config::Config::default();
+        let mut live = LiveStitcher::new_with_direction(
+            120,
+            64,
+            LongshotDirection::Horizontal,
+            &config,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            live.push_rgb(synthetic_horizontal_frame(120, 64, 0, 12))
+                .unwrap(),
+            StitchUpdate::FirstFrame
+        );
+        assert_eq!(
+            live.push_rgb(synthetic_horizontal_frame(120, 64, 30, 12))
+                .unwrap(),
+            StitchUpdate::Appended
+        );
+        assert_eq!(
+            live.push_rgb(synthetic_horizontal_frame(120, 64, 60, 12))
+                .unwrap(),
+            StitchUpdate::Appended
+        );
+        assert_eq!(live.resolved_axis(), "horizontal");
+        let img = live.finish().unwrap();
+        assert_eq!(img.dimensions(), (180, 64));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 20, 30]);
+        assert_eq!(img.get_pixel(179, 0).0, [10, 20, 255]);
+    }
+
+    #[test]
+    fn live_stitcher_auto_detects_horizontal_and_vertical_axes() {
+        let config = crate::config::Config::default();
+        let mut auto_h =
+            LiveStitcher::new_with_direction(120, 64, LongshotDirection::Auto, &config, false)
+                .unwrap();
+        assert_eq!(auto_h.resolved_axis(), "auto");
+        auto_h
+            .push_rgb(synthetic_horizontal_frame(120, 64, 0, 10))
+            .unwrap();
+        assert_eq!(
+            auto_h
+                .push_rgb(synthetic_horizontal_frame(120, 64, 28, 10))
+                .unwrap(),
+            StitchUpdate::Appended
+        );
+        assert_eq!(auto_h.resolved_axis(), "horizontal");
+        assert_eq!(auto_h.finish().unwrap().dimensions(), (148, 64));
+
+        let mut auto_v =
+            LiveStitcher::new_with_direction(64, 120, LongshotDirection::Auto, &config, false)
+                .unwrap();
+        auto_v.push_rgb(synthetic_frame(64, 120, 0, 10)).unwrap();
+        assert_eq!(
+            auto_v.push_rgb(synthetic_frame(64, 120, 28, 10)).unwrap(),
+            StitchUpdate::Appended
+        );
+        assert_eq!(auto_v.resolved_axis(), "vertical");
+        assert_eq!(auto_v.finish().unwrap().dimensions(), (64, 148));
     }
 }

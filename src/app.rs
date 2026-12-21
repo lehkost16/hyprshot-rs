@@ -151,6 +151,7 @@ pub fn run(mut args: Args) -> Result<()> {
             ow,
             oh,
             fps,
+            direction,
             debug,
         }) => {
             let geometry = crate::geometry::Geometry::new(*x, *y, *w, *h)?;
@@ -165,6 +166,7 @@ pub fn run(mut args: Args) -> Result<()> {
                     geometry,
                     monitor_geometry,
                     fps: *fps,
+                    direction: longshot::stitcher::LongshotDirection::from_str_lossy(direction),
                     debug: *debug,
                 },
             );
@@ -275,12 +277,19 @@ pub fn run(mut args: Args) -> Result<()> {
         Subcommands::External { name } => {
             capture_studio::run_smart_capture(CaptureMode::External(name), debug, &config)
         }
-        Subcommands::Longshot { geometry } => {
+        Subcommands::Longshot {
+            geometry,
+            direction,
+        } => {
             let preselected = geometry
                 .as_deref()
                 .map(|g| g.parse::<crate::geometry::Geometry>())
                 .transpose()?;
-            longshot::handle_longshot(debug, &config, preselected)
+            let mut effective_cfg = config.clone();
+            if let Some(dir) = direction.as_deref() {
+                effective_cfg.longshot.direction = config::normalize_longshot_direction(dir);
+            }
+            longshot::handle_longshot(debug, &effective_cfg, preselected)
         }
         Subcommands::Record { geometry } => {
             let preselected = geometry
@@ -290,12 +299,10 @@ pub fn run(mut args: Args) -> Result<()> {
             record::handle_record(debug, &config, preselected)
         }
         Subcommands::AbortSession { kind } => {
-            let silent = !config.capture.notification;
-            let timeout = config.capture.notification_timeout;
             if kind == "longshot" {
-                longshot::abort_longshot(silent, timeout)
+                longshot::abort_longshot()
             } else {
-                record::abort_record(silent, timeout)
+                record::abort_record()
             }
         }
         Subcommands::Tray

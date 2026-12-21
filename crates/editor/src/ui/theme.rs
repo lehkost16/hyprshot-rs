@@ -3,40 +3,40 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-// Studio-grade layered neutral tokens (window < card < control) for overlays and light preset.
-pub const BG_CANVAS: u32 = 0xF7F7F9;
-pub const BG_SIDEBAR: u32 = 0xF2F2EF;
+// Xuan-paper & Song porcelain neutral tokens paired with calm mineral-ink accents.
+pub const BG_CANVAS: u32 = 0xF7F6F2;
+pub const BG_SIDEBAR: u32 = 0xF1EFEA;
 pub const BG_SURFACE: u32 = 0xFFFFFF;
 pub const BG_FLOAT: u32 = 0xFFFFFF;
-pub const BG_SURFACE_ELEVATED: u32 = 0xF1F2F5;
-pub const BG_SURFACE_HOVER: u32 = 0xE8E9EE;
-pub const BG_INPUT: u32 = 0xECEEF2;
-pub const BG_MAT: u32 = 0xEFECE6;
+pub const BG_SURFACE_ELEVATED: u32 = 0xEFECE6;
+pub const BG_SURFACE_HOVER: u32 = 0xE6E3DC;
+pub const BG_INPUT: u32 = 0xEBE9E2;
+pub const BG_MAT: u32 = 0xECE8DF;
 
-pub const BORDER_SUBTLE: u32 = 0xE5E6EB;
-pub const BORDER_DEFAULT: u32 = 0xD6D8E0;
-pub const BORDER_STRONG: u32 = 0xBCBFD0;
-pub const BORDER_FLOAT: u32 = 0xD2D5DE;
+pub const BORDER_SUBTLE: u32 = 0xE4E2DC;
+pub const BORDER_DEFAULT: u32 = 0xD5D2CA;
+pub const BORDER_STRONG: u32 = 0xBBB8AE;
+pub const BORDER_FLOAT: u32 = 0xD3D0C8;
 
-pub const TEXT_PRIMARY: u32 = 0x17171A;
-pub const TEXT_SECONDARY: u32 = 0x4F4F56;
-pub const TEXT_MUTED: u32 = 0x71717A;
+pub const TEXT_PRIMARY: u32 = 0x18191C;
+pub const TEXT_SECONDARY: u32 = 0x4E5056;
+pub const TEXT_MUTED: u32 = 0x76787E;
 pub const ICON_DISABLED: u32 = 0x9CA3AFAA;
 
-pub const ACCENT_BLUE: u32 = 0x0A7CFF;
-pub const ACCENT_BLUE_BG: u32 = 0xEBF3FF;
-pub const ACCENT_BLUE_BORDER: u32 = 0xBBD7FF;
+pub const ACCENT_BLUE: u32 = 0x1D63B8;
+pub const ACCENT_BLUE_BG: u32 = 0xECF2FA;
+pub const ACCENT_BLUE_BORDER: u32 = 0xBED3EE;
 
-pub const ACCENT_TEAL: u32 = 0x0D9488;
-pub const ACCENT_TEAL_BG: u32 = 0xE9F8F6;
+pub const ACCENT_TEAL: u32 = 0x168A7B;
+pub const ACCENT_TEAL_BG: u32 = 0xE9F6F3;
 
-pub const ACCENT_ROSE: u32 = 0xE5484D;
-pub const ACCENT_ROSE_BG: u32 = 0xFEF0F0;
-pub const ACCENT_ROSE_BORDER: u32 = 0xF8C5C7;
+pub const ACCENT_ROSE: u32 = 0xC94A4A;
+pub const ACCENT_ROSE_BG: u32 = 0xFCF0F0;
+pub const ACCENT_ROSE_BORDER: u32 = 0xF2C6C6;
 
-pub const ACCENT_EMERALD: u32 = 0x2F9E69;
-pub const ACCENT_EMERALD_BG: u32 = 0xECF9F2;
-pub const ACCENT_EMERALD_BORDER: u32 = 0xB8E5CE;
+pub const ACCENT_EMERALD: u32 = 0x2A8C64;
+pub const ACCENT_EMERALD_BG: u32 = 0xECF7F2;
+pub const ACCENT_EMERALD_BORDER: u32 = 0xB8E0CE;
 
 /// Desktop-adaptive palette loaded from GTK CSS (`noctalia.css` / `gtk.css`) with
 /// automatic light/dark luminance derivation so Studio and OCR windows match
@@ -91,7 +91,7 @@ impl Default for StudioTheme {
             ACCENT_BLUE,
             0xFAFAFA,
             ACCENT_ROSE,
-            "默认浅色".to_string(),
+            "宣纸浅色".to_string(),
         )
     }
 }
@@ -128,7 +128,30 @@ impl StudioTheme {
                 "macOS 浅色".to_string(),
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            if windows_apps_use_dark_theme() {
+                return Self::dark_preset(
+                    0x1E1E1E,
+                    0x262626,
+                    0xF5F5F7,
+                    0x2563EB,
+                    0xFFFFFF,
+                    ACCENT_ROSE,
+                    "Windows 深色".to_string(),
+                );
+            }
+            return Self::light_preset(
+                BG_CANVAS,
+                BG_SIDEBAR,
+                TEXT_PRIMARY,
+                ACCENT_BLUE,
+                0xFAFAFA,
+                ACCENT_ROSE,
+                "Windows 浅色".to_string(),
+            );
+        }
+        #[cfg(target_os = "linux")]
         {
             for path in gtk_css_candidates() {
                 if let Ok(css) = fs::read_to_string(&path)
@@ -139,12 +162,16 @@ impl StudioTheme {
             }
             Self::default()
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            Self::default()
+        }
     }
 
     /// Detects the active desktop palette plus UI typography scale.
     pub fn detect_with_ui_scale() -> Self {
         let mut theme = Self::detect();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             theme.ui_scale_pct = detect_desktop_ui_scale_pct();
         }
@@ -526,7 +553,30 @@ pub fn with_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
     color
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn windows_apps_use_dark_theme() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &raw mut size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+#[cfg(target_os = "linux")]
 fn gtk_css_candidates() -> Vec<PathBuf> {
     let Some(cfg) = dirs::config_dir() else {
         return Vec::new();
@@ -539,7 +589,7 @@ fn gtk_css_candidates() -> Vec<PathBuf> {
     ]
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn detect_desktop_ui_scale_pct() -> u16 {
     let Some(cfg) = dirs::config_dir() else {
         return 100;
@@ -656,6 +706,56 @@ pub fn color_alpha(hex_rgba: u32) -> Rgba {
 
 pub fn rgba_u8(c: [u8; 4]) -> Rgba {
     rgba(((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | (c[3] as u32))
+}
+
+/// Border colour for capture selection overlays; channels stay in `1..=254` for contrast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorderColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Screen recording border: soft rose matching Studio & floating pill.
+pub const BORDER_RECORD: BorderColor = BorderColor {
+    r: 228,
+    g: 86,
+    b: 73,
+};
+
+/// Long screenshot border: cyan-teal so both capture modes stay clearly distinct.
+pub const BORDER_LONGSHOT: BorderColor = BorderColor {
+    r: 16,
+    g: 136,
+    b: 188,
+};
+
+impl BorderColor {
+    /// Resolves a CLI kind string into its deterministic default border colour.
+    pub fn for_kind(kind: &str) -> Self {
+        match kind {
+            "longshot" => BORDER_LONGSHOT,
+            _ => BORDER_RECORD,
+        }
+    }
+
+    /// Resolves the active border colour from the detected desktop theme.
+    pub fn for_kind_desktop(kind: &str) -> Self {
+        let fallback = Self::for_kind(kind);
+        let theme = StudioTheme::detect();
+        if !theme.is_dark && theme.accent == ACCENT_BLUE {
+            return fallback;
+        }
+        let hex = match kind {
+            "longshot" => theme.teal,
+            _ => theme.danger,
+        };
+        Self {
+            r: (((hex >> 16) & 0xFF) as u8).clamp(1, 254),
+            g: (((hex >> 8) & 0xFF) as u8).clamp(1, 254),
+            b: ((hex & 0xFF) as u8).clamp(1, 254),
+        }
+    }
 }
 
 #[cfg(test)]

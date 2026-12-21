@@ -103,9 +103,54 @@ fn profile_rgb_slice(slice: &[u8]) -> Profile {
     profile
 }
 
+/// Cache-friendly 32×32 tiled transpose of an RGB24 frame `(width, height) -> (height, width)`.
+/// Turns horizontal scroll stitching into the exact same row-based algorithm as vertical stitching.
+pub fn transpose_rgb(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let expected = width.saturating_mul(height).saturating_mul(3);
+    if expected == 0 || src.len() != expected {
+        return Vec::new();
+    }
+    let mut dst = vec![0u8; expected];
+    const TILE: usize = 32;
+    for y0 in (0..height).step_by(TILE) {
+        let y_end = (y0 + TILE).min(height);
+        for x0 in (0..width).step_by(TILE) {
+            let x_end = (x0 + TILE).min(width);
+            for y in y0..y_end {
+                let src_row = y * width;
+                for x in x0..x_end {
+                    let s = (src_row + x) * 3;
+                    let d = (x * height + y) * 3;
+                    dst[d] = src[s];
+                    dst[d + 1] = src[s + 1];
+                    dst[d + 2] = src[s + 2];
+                }
+            }
+        }
+    }
+    dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transpose_rgb_round_trips_and_swaps_coordinates() {
+        let (w, h) = (5, 3);
+        let mut src = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                src.extend_from_slice(&[x as u8, y as u8, (x * 10 + y) as u8]);
+            }
+        }
+        let transposed = transpose_rgb(&src, w, h);
+        assert_eq!(transposed.len(), src.len());
+        // Pixel (x=4, y=2) moves to (col=2, row=4) in (h=3, w=5) layout.
+        let idx = (4 * h + 2) * 3;
+        assert_eq!(&transposed[idx..idx + 3], &[4, 2, 42]);
+        assert_eq!(transpose_rgb(&transposed, h, w), src);
+    }
 
     #[test]
     fn describe_line_marks_flat_rows_as_not_detailed_and_ignores_right_scrollbar() {

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::geometry::Geometry;
-use crate::longshot::stitcher::LiveStitcher;
+use crate::longshot::stitcher::{LiveStitcher, LongshotDirection};
 
 #[derive(Debug, Clone)]
 pub struct LongshotWorkerOptions {
@@ -18,6 +18,7 @@ pub struct LongshotWorkerOptions {
     pub geometry: Geometry,
     pub monitor_geometry: Option<Geometry>,
     pub fps: u32,
+    pub direction: LongshotDirection,
     pub debug: bool,
 }
 
@@ -26,6 +27,8 @@ pub struct LiveLongshotTelemetry {
     pub stitched_px: usize,
     pub frames: usize,
     pub state: String,
+    #[serde(default)]
+    pub axis: String,
 }
 
 pub fn run_longshot_worker(opts: LongshotWorkerOptions) -> Result<()> {
@@ -44,7 +47,13 @@ pub fn run_longshot_worker(opts: LongshotWorkerOptions) -> Result<()> {
             let live = match stitcher.as_mut() {
                 Some(s) => s,
                 None => {
-                    let s = LiveStitcher::new(w as usize, h as usize, &config, opts.debug)?;
+                    let s = LiveStitcher::new_with_direction(
+                        w as usize,
+                        h as usize,
+                        opts.direction,
+                        &config,
+                        opts.debug,
+                    )?;
                     stitcher.insert(s)
                 }
             };
@@ -63,6 +72,7 @@ pub fn run_longshot_worker(opts: LongshotWorkerOptions) -> Result<()> {
                         stitched_px: live.stitched_px(),
                         frames: live.frames(),
                         state: live.status().as_str().to_string(),
+                        axis: live.resolved_axis().to_string(),
                     },
                 );
                 last_write = Instant::now();
@@ -79,6 +89,7 @@ pub fn run_longshot_worker(opts: LongshotWorkerOptions) -> Result<()> {
     let live = stitcher.context("No frames received before longshot stopped")?;
     let stitched_px = live.stitched_px();
     let frames = live.frames();
+    let axis = live.resolved_axis().to_string();
     let image = live.finish()?;
 
     let parent = opts
@@ -111,6 +122,7 @@ pub fn run_longshot_worker(opts: LongshotWorkerOptions) -> Result<()> {
             stitched_px,
             frames,
             state: "done".to_string(),
+            axis,
         },
     );
     Ok(())

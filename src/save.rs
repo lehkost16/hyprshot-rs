@@ -16,6 +16,13 @@ pub fn save_image(
     save_image_with_clipboard(image_bytes, None, dest, silent, notif_timeout)
 }
 
+fn file_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 /// Saves `file_bytes` to `dest` while copying `clipboard_png` (or PNG-validated `file_bytes`)
 /// as `image/png` so JPEG/PPM disk saves never poison the Wayland clipboard MIME payload.
 pub fn save_image_with_clipboard(
@@ -54,11 +61,8 @@ pub fn save_image_with_clipboard(
             eprintln!("Warning: failed to copy screenshot to clipboard: {err}");
         }
         if !silent {
-            let summary = "Screenshot saved".to_string();
-            let body = format!(
-                "Image saved in <i>{}</i> and copied to the clipboard.",
-                save_fullpath.display()
-            );
+            let summary = "已存入画廊".to_string();
+            let body = format!("{} · 已复制到剪贴板", file_display_name(save_fullpath));
             let icon = save_fullpath.to_str().unwrap_or("screenshot").to_string();
             spawn_notification_with_actions(
                 summary,
@@ -72,9 +76,9 @@ pub fn save_image_with_clipboard(
         copy_image_to_clipboard(&png_for_clipboard)?;
         if !silent
             && let Err(err) = Notification::new()
-                .summary("Screenshot saved")
-                .body("Image copied to the clipboard")
-                .icon("edit-paste")
+                .summary("已复制截图")
+                .body("已写入剪贴板")
+                .icon("edit-copy")
                 .timeout(notif_timeout as i32)
                 .appname("Hyshot")
                 .show()
@@ -89,8 +93,8 @@ fn copy_image_to_clipboard(image_bytes: &[u8]) -> Result<()> {
     hyshot_editor::clipboard::copy_png_bytes_to_clipboard(image_bytes)
 }
 
-/// Action keys attached to the saved-screenshot notification.
-pub const ACTION_OPEN: &str = "open-folder";
+/// Action keys attached to the saved-media notification.
+pub const ACTION_GALLERY: &str = "open-gallery";
 pub const ACTION_DELETE: &str = "delete-file";
 
 /// Minimum on-screen time for a notification carrying action buttons.
@@ -127,7 +131,7 @@ pub fn spawn_notification_with_actions(
     timeout_ms: u32,
     path: PathBuf,
 ) {
-    if cfg!(target_os = "macos") || !should_offer_actions(&path) {
+    if !cfg!(target_os = "linux") || !should_offer_actions(&path) {
         if let Err(err) = Notification::new()
             .summary(&summary)
             .body(&body)
@@ -144,8 +148,9 @@ pub fn spawn_notification_with_actions(
         eprintln!("Warning: failed to locate hyshot executable for notification actions");
         return;
     };
-    if let Err(err) = Command::new(exe)
-        .args([
+    if let Err(err) = {
+        let mut cmd = Command::new(exe);
+        cmd.args([
             "notify-wait",
             "--summary",
             &summary,
@@ -158,26 +163,112 @@ pub fn spawn_notification_with_actions(
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        cmd.spawn()
+    } {
         eprintln!("Warning: failed to show notification: {err}");
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileNotificationAction {
+    OpenGallery,
+    DeleteFile,
+    Ignore,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_file_action(action: &str) -> FileNotificationAction {
+    match action {
+        ACTION_GALLERY | "default" => FileNotificationAction::OpenGallery,
+        ACTION_DELETE => FileNotificationAction::DeleteFile,
+        _ => FileNotificationAction::Ignore,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_exe_from_candidate(candidate: Option<PathBuf>) -> PathBuf {
+    if let Some(exe) = candidate {
+        let s = exe.to_string_lossy();
+        if !s.ends_with(" (deleted)") && exe.is_file() {
+            return exe;
+        }
+    }
+    PathBuf::from("hyshot")
+}
+
 /// Runs inside the detached `hyshot notify-wait` helper process.
+#[cfg(target_os = "linux")]
 pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, path: &Path) {
+    use std::collections::HashMap;
+    use zbus::zvariant::Value;
+
     let timeout_ms = timeout_ms.max(ACTION_NOTIFICATION_MIN_TIMEOUT_MS);
-    let handle = match Notification::new()
-        .appname("Hyshot")
-        .summary(summary)
-        .body(body)
-        .timeout(timeout_ms.min(i32::MAX as u32) as i32)
-        .action(ACTION_OPEN, "打开所在文件夹")
-        .action(ACTION_DELETE, "删除")
-        .show()
+    let conn = match zbus::blocking::Connection::session() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("Warning: failed to connect to session D-Bus: {err}");
+            return;
+        }
+    };
+    let rule = match zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.Notifications")
     {
-        Ok(h) => h,
+        Ok(b) => b.build(),
+        Err(err) => {
+            eprintln!("Warning: failed to build notification match rule: {err}");
+            return;
+        }
+    };
+    // Subscribe before calling Notify so fast clicks cannot race ahead of match-rule setup.
+    let stream = match zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(16)) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Warning: failed to listen for notification actions: {err}");
+            return;
+        }
+    };
+    let proxy = match zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("Warning: failed to open notifications proxy: {err}");
+            return;
+        }
+    };
+
+    let actions = vec![ACTION_GALLERY, "查看画廊", ACTION_DELETE, "删除"];
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("desktop-entry", Value::from("hyshot"));
+    let id: u32 = match proxy.call(
+        "Notify",
+        &(
+            "Hyshot",
+            0u32,
+            "hyshot",
+            summary,
+            body,
+            actions,
+            hints,
+            timeout_ms.min(i32::MAX as u32) as i32,
+        ),
+    ) {
+        Ok(id) => id,
         Err(err) => {
             eprintln!("Warning: failed to show notification: {err}");
             return;
@@ -191,41 +282,73 @@ pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, 
         std::process::exit(0);
     });
 
-    handle.wait_for_action(|action| match action {
-        ACTION_OPEN => open_parent_dir(path),
-        ACTION_DELETE => {
-            let _ = std::fs::remove_file(path);
+    let mut activation_token: Option<String> = None;
+    for msg in stream.flatten() {
+        let Some(member) = msg.header().member().map(|m| m.as_str().to_string()) else {
+            continue;
+        };
+        match member.as_str() {
+            "ActivationToken" => {
+                if let Ok((nid, token)) = msg.body().deserialize::<(u32, String)>()
+                    && nid == id
+                    && !token.is_empty()
+                {
+                    activation_token = Some(token);
+                }
+            }
+            "ActionInvoked" => {
+                if let Ok((nid, action)) = msg.body().deserialize::<(u32, String)>()
+                    && nid == id
+                {
+                    match classify_file_action(&action) {
+                        FileNotificationAction::OpenGallery => {
+                            let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,));
+                            exec_gallery(activation_token.as_deref());
+                            break;
+                        }
+                        FileNotificationAction::DeleteFile => {
+                            let _ = std::fs::remove_file(path);
+                            break;
+                        }
+                        FileNotificationAction::Ignore => break,
+                    }
+                }
+            }
+            "NotificationClosed" => {
+                if let Ok((nid, _reason)) = msg.body().deserialize::<(u32, u32)>()
+                    && nid == id
+                {
+                    break;
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    });
-}
-
-#[cfg(target_os = "linux")]
-fn open_parent_dir(path: &Path) {
-    let dir_path = path.parent().unwrap_or(path);
-    if let Some((program, args)) = desktop_handler_command(dir_path)
-        && Command::new(&program)
-            .args(&args)
-            .arg(dir_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-    {
-        return;
     }
-    let _ = Command::new("xdg-open")
-        .arg(dir_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_parent_dir(path: &Path) {
-    open_path(path.parent().unwrap_or(path));
+pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, _path: &Path) {
+    let _ = Notification::new()
+        .appname("Hyshot")
+        .summary(summary)
+        .body(body)
+        .timeout(timeout_ms.min(i32::MAX as u32) as i32)
+        .show();
+}
+
+#[cfg(target_os = "linux")]
+fn exec_gallery(activation_token: Option<&str>) {
+    use std::os::unix::process::CommandExt;
+
+    let exe = resolve_exe_from_candidate(std::env::current_exe().ok());
+    let mut cmd = Command::new(exe);
+    cmd.arg("gallery");
+    if let Some(token) = activation_token {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    // Replace the helper process so the watchdog thread vanishes and no child race occurs.
+    let err = cmd.exec();
+    eprintln!("Warning: failed to launch gallery: {err}");
 }
 
 pub fn open_path(path: &Path) {
@@ -237,7 +360,16 @@ pub fn open_path(path: &Path) {
         .stderr(Stdio::null())
         .spawn()
         .ok();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let spawned = Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let spawned = desktop_handler_command(path)
         .and_then(|(program, args)| {
             Command::new(&program)
@@ -519,6 +651,7 @@ mod tests {
 
     /// A handler that is not executable must not be selected: spawn would fail
     /// after we had already committed to it.
+    #[cfg(unix)]
     #[test]
     fn non_executable_files_are_not_handlers() {
         let dir = tempfile::tempdir().unwrap();
@@ -532,5 +665,31 @@ mod tests {
             std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(is_executable(&plain));
         }
+    }
+
+    #[test]
+    fn notification_action_classifier_and_exe_fallback_work() {
+        assert_eq!(
+            classify_file_action(ACTION_GALLERY),
+            FileNotificationAction::OpenGallery
+        );
+        assert_eq!(
+            classify_file_action("default"),
+            FileNotificationAction::OpenGallery
+        );
+        assert_eq!(
+            classify_file_action(ACTION_DELETE),
+            FileNotificationAction::DeleteFile
+        );
+        assert_eq!(
+            classify_file_action("unknown"),
+            FileNotificationAction::Ignore
+        );
+
+        assert_eq!(
+            resolve_exe_from_candidate(Some(PathBuf::from("/usr/bin/hyshot (deleted)"))),
+            PathBuf::from("hyshot")
+        );
+        assert_eq!(resolve_exe_from_candidate(None), PathBuf::from("hyshot"));
     }
 }

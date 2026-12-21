@@ -12,29 +12,33 @@ pub fn send(summary: &str, body: impl AsRef<str>, icon: &str, timeout: u32) {
         .show();
 }
 
-pub fn saved(path: impl std::fmt::Display, timeout: u32) {
+pub fn saved(path: &std::path::Path, timeout: u32) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("已保存图片");
     send(
-        "Hyshot",
-        format!("已成功保存图片至 {}", path),
+        "已存入画廊",
+        format!("{name} · 已复制到剪贴板"),
         "document-save",
         timeout,
     );
 }
 
 pub fn copied(timeout: u32) {
-    send("Hyshot", "已成功复制到剪贴板", "edit-copy", timeout);
+    send("已复制图片", "已写入剪贴板", "edit-copy", timeout);
 }
 
 /// Spawns a detached `hyshot notify-wait` helper so URL action buttons remain
 /// clickable even if the caller exits immediately after showing the toast.
 pub fn spawn_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u32) {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = url;
         send(summary, body, "dialog-information", timeout_ms);
         return;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let effective_timeout = timeout_ms.max(6000);
         let Ok(exe) = std::env::current_exe() else {
@@ -66,6 +70,7 @@ pub fn spawn_url_notification(summary: &str, body: &str, url: &str, timeout_ms: 
 }
 
 /// Runs inside the detached `hyshot notify-wait` helper process for URL actions.
+#[cfg(target_os = "linux")]
 pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u32) {
     let effective_timeout = timeout_ms.max(6000);
     let Ok(handle) = Notification::new()
@@ -86,14 +91,9 @@ pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u
         std::process::exit(0);
     });
 
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
     handle.wait_for_action(|action| {
         if action == "open" {
-            let _ = Command::new(opener)
+            let _ = Command::new("xdg-open")
                 .arg(url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -101,4 +101,9 @@ pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u
                 .spawn();
         }
     });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wait_url_notification(summary: &str, body: &str, _url: &str, timeout_ms: u32) {
+    send(summary, body, "dialog-information", timeout_ms);
 }

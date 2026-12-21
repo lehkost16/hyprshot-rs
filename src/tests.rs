@@ -375,7 +375,10 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
         crate::cli::Args::try_parse_from(["hyshot", "longshot"])
             .unwrap()
             .subcommand,
-        Some(crate::cli::Subcommands::Longshot { geometry: None })
+        Some(crate::cli::Subcommands::Longshot {
+            geometry: None,
+            direction: None,
+        })
     ));
     assert!(matches!(
         crate::cli::Args::try_parse_from(["hyshot", "tray"])

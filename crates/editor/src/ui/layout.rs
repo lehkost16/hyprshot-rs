@@ -5,8 +5,8 @@ pub const FLOATING_GAP: f32 = 4.0;
 pub const INSPECTOR_GAP: f32 = 8.0;
 pub const TOOLBAR_HEIGHT: f32 = 46.0;
 pub const SECONDARY_TOOLBAR_HEIGHT: f32 = 40.0;
-// Streamlined bar: 8 tools + 8 actions + hairline dividers + padding
-pub const PRIMARY_TOOLBAR_WIDTH: f32 = 648.0;
+// Compact bar: 7 grouped tools (Select/Shapes/Connectors/Pen/Mosaic/Text/Badge) + history + Save/Copy CTAs
+pub const PRIMARY_TOOLBAR_WIDTH: f32 = 538.0;
 pub const BEAUTIFY_INSPECTOR_WIDTH: f32 = 264.0;
 pub const BEAUTIFY_INSPECTOR_MIN_HEIGHT: f32 = 444.0;
 
@@ -41,6 +41,7 @@ pub fn secondary_toolbar_width_for_tool(tool: Option<ToolKind>) -> f32 {
         ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight
     );
     let show_connector_switch = matches!(tool, ToolKind::Arrow | ToolKind::Line);
+    let show_pen_switch = matches!(tool, ToolKind::Freehand | ToolKind::Highlight);
     let show_size = tool_shows_size_picker(tool);
     let show_palette = matches!(
         tool,
@@ -54,7 +55,12 @@ pub fn secondary_toolbar_width_for_tool(tool: Option<ToolKind>) -> f32 {
             | ToolKind::Badge
     );
 
-    if !show_shape_switch && !show_connector_switch && !show_size && !show_palette {
+    if !show_shape_switch
+        && !show_connector_switch
+        && !show_pen_switch
+        && !show_size
+        && !show_palette
+    {
         return 0.0;
     }
 
@@ -64,6 +70,9 @@ pub fn secondary_toolbar_width_for_tool(tool: Option<ToolKind>) -> f32 {
 
     if show_shape_switch || show_connector_switch {
         total_w += 96.0; // 3 crisp variant icon buttons
+        groups += 1;
+    } else if show_pen_switch {
+        total_w += 64.0; // 2 crisp pen/highlighter variant buttons
         groups += 1;
     }
     if show_size {

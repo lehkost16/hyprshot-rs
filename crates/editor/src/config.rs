@@ -53,6 +53,7 @@ pub struct CaptureRuntimePrefs {
     pub record_after_save: String,
     pub longshot_fps: u32,
     pub longshot_after_save: String,
+    pub longshot_direction: String,
 }
 
 impl Default for CaptureRuntimePrefs {
@@ -69,6 +70,7 @@ impl Default for CaptureRuntimePrefs {
             record_after_save: "save".to_string(),
             longshot_fps: 24,
             longshot_after_save: "save".to_string(),
+            longshot_direction: "auto".to_string(),
         }
     }
 }
@@ -153,6 +155,14 @@ pub fn normalize_longshot_after_save_key(value: &str) -> &'static str {
         "edit" => "edit",
         "open" => "open",
         _ => "save",
+    }
+}
+
+pub fn normalize_longshot_direction_key(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vertical" | "v" => "vertical",
+        "horizontal" | "h" => "horizontal",
+        _ => "auto",
     }
 }
 

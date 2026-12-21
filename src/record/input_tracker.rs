@@ -1,15 +1,18 @@
-//! Cross-platform input overlay state machine, chord/trail formatting, keycode mapping,
-//! and overlay geometry placement shared between Linux `evdev` and macOS `CGEventTap`.
+//! Cross-platform input overlay state machine: keyboard-only bottom keycap capsule,
+//! pointer motion trail, and click ripple feedback shared across Linux, macOS, and Windows.
 
 use hyshot_editor::{
-    INPUT_OVERLAY_LOGICAL_HEIGHT, InputOverlayFrame, KeyOverlayPosition, KeycapItem,
-    MouseOverlayState, MouseScrollDir,
+    ClickFeedbackKind, ClickRipple, CursorHighlight, CursorTrailPoint, InputOverlayFrame,
+    KeyOverlayPosition, KeycapItem, MouseScrollDir,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 pub(crate) const EV_KEY: u16 = 0x01;
 pub(crate) const EV_REL: u16 = 0x02;
+pub(crate) const EV_ABS: u16 = 0x03;
+pub(crate) const REL_X: u16 = 0x00;
+pub(crate) const REL_Y: u16 = 0x01;
 pub(crate) const REL_HWHEEL: u16 = 0x06;
 pub(crate) const REL_WHEEL: u16 = 0x08;
 
@@ -18,6 +21,7 @@ pub(crate) const BTN_RIGHT: u16 = 0x111;
 pub(crate) const BTN_MIDDLE: u16 = 0x112;
 pub(crate) const BTN_SIDE: u16 = 0x113;
 pub(crate) const BTN_EXTRA: u16 = 0x114;
+pub(crate) const BTN_TOUCH: u16 = 0x14a;
 
 pub(crate) const KEY_A: u16 = 30;
 pub(crate) const KEY_ENTER: u16 = 28;
@@ -26,8 +30,13 @@ pub(crate) const KEY_SPACE: u16 = 57;
 pub(crate) const HOLD_DURATION: Duration = Duration::from_millis(1350);
 pub(crate) const FADE_DURATION: Duration = Duration::from_millis(350);
 const REPEAT_WINDOW: Duration = Duration::from_millis(900);
-const SCROLL_HOLD: Duration = Duration::from_millis(700);
 const MAX_TRAIL_KEYS: usize = 5;
+
+const CURSOR_TRAIL_DURATION: Duration = Duration::from_millis(380);
+const CLICK_RIPPLE_DURATION: Duration = Duration::from_millis(560);
+const TOUCH_TAP_MAX_DURATION: Duration = Duration::from_millis(180);
+const MAX_CURSOR_TRAIL_POINTS: usize = 34;
+const MAX_ACTIVE_RIPPLES: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Modifier {
@@ -85,6 +94,14 @@ impl MouseButtonKind {
             BTN_SIDE => Some(Self::SideBack),
             BTN_EXTRA => Some(Self::SideFwd),
             _ => None,
+        }
+    }
+
+    pub(crate) fn feedback_kind(self) -> ClickFeedbackKind {
+        match self {
+            Self::Left => ClickFeedbackKind::Left,
+            Self::Right => ClickFeedbackKind::Right,
+            Self::Middle | Self::SideBack | Self::SideFwd => ClickFeedbackKind::Middle,
         }
     }
 }
@@ -191,7 +208,7 @@ pub(crate) fn keycode_label(code: u16) -> Option<&'static str> {
 }
 
 /// Maps macOS virtual keycodes (`kVK_*`) to canonical evdev keycodes so `InputStateTracker`
-/// shares identical chord/trail logic across Linux and macOS.
+/// shares identical chord/trail logic across Linux, macOS, and Windows.
 pub(crate) fn mac_vk_to_evdev(vk: u16) -> Option<u16> {
     Some(match vk {
         0 => 30,        // A
@@ -276,20 +293,43 @@ pub(crate) fn mac_vk_to_evdev(vk: u16) -> Option<u16> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum InputSignal {
     KeyPress(u16),
     KeyRelease(u16),
     MousePress(MouseButtonKind),
     MouseRelease(MouseButtonKind),
     MouseScroll(MouseScrollDir),
+    /// Pointer position in recording-region local logical pixels.
+    CursorMove {
+        x: f32,
+        y: f32,
+    },
+    /// Relative pointer delta fallback when absolute compositor coordinates are unavailable.
+    CursorMoveRel {
+        dx: f32,
+        dy: f32,
+    },
+    /// Touchpad/tablet `EV_ABS` activity hint prompting compositor cursor sync.
+    PointerActivityHint,
+    /// Touchpad finger down/up (`BTN_TOUCH`) for tap-to-click ripple detection without false drag halos.
+    TouchDown,
+    TouchUp,
+    /// Pointer left the captured output (`ext_image_copy_capture_cursor_session_v1::leave`).
+    CursorLeave,
 }
 
 impl InputSignal {
     pub(crate) fn from_raw_evdev(type_: u16, code: u16, value: i32) -> Option<Self> {
         match type_ {
             EV_KEY => {
-                if let Some(btn) = MouseButtonKind::from_keycode(code) {
+                if code == BTN_TOUCH {
+                    match value {
+                        1 => Some(Self::TouchDown),
+                        0 => Some(Self::TouchUp),
+                        _ => None,
+                    }
+                } else if let Some(btn) = MouseButtonKind::from_keycode(code) {
                     match value {
                         1 => Some(Self::MousePress(btn)),
                         0 => Some(Self::MouseRelease(btn)),
@@ -304,12 +344,21 @@ impl InputSignal {
                 }
             }
             EV_REL => match code {
+                REL_X if value != 0 => Some(Self::CursorMoveRel {
+                    dx: value as f32,
+                    dy: 0.0,
+                }),
+                REL_Y if value != 0 => Some(Self::CursorMoveRel {
+                    dx: 0.0,
+                    dy: value as f32,
+                }),
                 REL_WHEEL if value > 0 => Some(Self::MouseScroll(MouseScrollDir::Up)),
                 REL_WHEEL if value < 0 => Some(Self::MouseScroll(MouseScrollDir::Down)),
                 REL_HWHEEL if value > 0 => Some(Self::MouseScroll(MouseScrollDir::Right)),
                 REL_HWHEEL if value < 0 => Some(Self::MouseScroll(MouseScrollDir::Left)),
                 _ => None,
             },
+            EV_ABS => Some(Self::PointerActivityHint),
             _ => None,
         }
     }
@@ -339,32 +388,48 @@ enum KeyDisplay {
     Trail(Vec<TrailEntry>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActiveRipple {
+    x: f32,
+    y: f32,
+    kind: ClickFeedbackKind,
+    at: Instant,
+}
+
 pub(crate) struct InputStateTracker {
     held_mod_codes: HashSet<u16>,
     held_keys: HashSet<u16>,
-    held_mouse: HashSet<MouseButtonKind>,
+    held_mouse: Vec<MouseButtonKind>,
     key_display: KeyDisplay,
     last_key_activity: Option<Instant>,
-    last_mouse_button: Option<(MouseButtonKind, Instant)>,
-    last_mouse_click_count: u32,
-    last_scroll: Option<(MouseScrollDir, Instant)>,
-    last_activity: Option<Instant>,
     align: KeyOverlayPosition,
+    region_w: f32,
+    region_h: f32,
+    cursor_pos: Option<(f32, f32)>,
+    cursor_trail: Vec<(f32, f32, Instant)>,
+    ripples: Vec<ActiveRipple>,
+    touch_down: Option<(f32, f32, Instant)>,
 }
 
 impl InputStateTracker {
     pub(crate) fn new(align: KeyOverlayPosition) -> Self {
+        Self::new_with_bounds(align, 1920.0, 1080.0)
+    }
+
+    pub(crate) fn new_with_bounds(align: KeyOverlayPosition, region_w: f32, region_h: f32) -> Self {
         Self {
             held_mod_codes: HashSet::new(),
             held_keys: HashSet::new(),
-            held_mouse: HashSet::new(),
+            held_mouse: Vec::new(),
             key_display: KeyDisplay::None,
             last_key_activity: None,
-            last_mouse_button: None,
-            last_mouse_click_count: 0,
-            last_scroll: None,
-            last_activity: None,
             align,
+            region_w: region_w.max(64.0),
+            region_h: region_h.max(48.0),
+            cursor_pos: None,
+            cursor_trail: Vec::new(),
+            ripples: Vec::new(),
+            touch_down: None,
         }
     }
 
@@ -377,8 +442,31 @@ impl InputStateTracker {
         set.into_iter().collect()
     }
 
-    fn any_held(&self) -> bool {
-        !self.held_mod_codes.is_empty() || !self.held_keys.is_empty() || !self.held_mouse.is_empty()
+    fn any_key_held(&self) -> bool {
+        !self.held_mod_codes.is_empty() || !self.held_keys.is_empty()
+    }
+
+    fn point_in_region(&self, x: f32, y: f32) -> bool {
+        const MARGIN: f32 = 36.0;
+        x >= -MARGIN && x <= self.region_w + MARGIN && y >= -MARGIN && y <= self.region_h + MARGIN
+    }
+
+    fn record_cursor_sample(&mut self, x: f32, y: f32, now: Instant) {
+        self.cursor_pos = Some((x, y));
+        if !self.point_in_region(x, y) {
+            return;
+        }
+        if let Some(&(lx, ly, _)) = self.cursor_trail.last() {
+            let d2 = (x - lx).powi(2) + (y - ly).powi(2);
+            if d2 < 6.25 {
+                return;
+            }
+        }
+        self.cursor_trail.push((x, y, now));
+        if self.cursor_trail.len() > MAX_CURSOR_TRAIL_POINTS {
+            let excess = self.cursor_trail.len() - MAX_CURSOR_TRAIL_POINTS;
+            self.cursor_trail.drain(0..excess);
+        }
     }
 
     pub(crate) fn handle(&mut self, sig: InputSignal, now: Instant) {
@@ -398,7 +486,6 @@ impl InputStateTracker {
                         at: now,
                     });
                     self.last_key_activity = Some(now);
-                    self.last_activity = Some(now);
                     return;
                 }
 
@@ -461,47 +548,88 @@ impl InputStateTracker {
                     }
                 }
                 self.last_key_activity = Some(now);
-                self.last_activity = Some(now);
             }
             InputSignal::KeyRelease(code) => {
                 if Modifier::from_keycode(code).is_some() {
                     if self.held_mod_codes.remove(&code) {
-                        self.last_activity = Some(now);
+                        self.last_key_activity = Some(now);
                     }
                 } else if self.held_keys.remove(&code) {
-                    self.last_activity = Some(now);
+                    self.last_key_activity = Some(now);
                 }
+            }
+            InputSignal::CursorMove { x, y } => {
+                self.record_cursor_sample(x, y, now);
+            }
+            InputSignal::CursorMoveRel { dx, dy } => {
+                let (cx, cy) = self
+                    .cursor_pos
+                    .unwrap_or((self.region_w * 0.5, self.region_h * 0.5));
+                let nx = (cx + dx).clamp(0.0, self.region_w);
+                let ny = (cy + dy).clamp(0.0, self.region_h);
+                self.record_cursor_sample(nx, ny, now);
             }
             InputSignal::MousePress(btn) => {
-                self.held_mouse.insert(btn);
-                let repeat_click = self.last_mouse_button.is_some_and(|(prev, t)| {
-                    prev == btn && now.saturating_duration_since(t) <= REPEAT_WINDOW
-                });
-                self.last_mouse_click_count = if repeat_click {
-                    self.last_mouse_click_count.saturating_add(1)
-                } else {
-                    1
-                };
-                self.last_mouse_button = Some((btn, now));
-                self.last_activity = Some(now);
-            }
-            InputSignal::MouseRelease(btn) => {
-                if self.held_mouse.remove(&btn) {
-                    self.last_activity = Some(now);
+                // Cancel any pending touchpad tap so physical clickpad presses do not double-fire ripples.
+                self.touch_down = None;
+                if !self.held_mouse.contains(&btn) {
+                    self.held_mouse.push(btn);
+                }
+                if let Some((x, y)) = self.cursor_pos
+                    && self.point_in_region(x, y)
+                {
+                    self.ripples.push(ActiveRipple {
+                        x,
+                        y,
+                        kind: btn.feedback_kind(),
+                        at: now,
+                    });
+                    if self.ripples.len() > MAX_ACTIVE_RIPPLES {
+                        self.ripples.remove(0);
+                    }
                 }
             }
-            InputSignal::MouseScroll(dir) => {
-                self.last_scroll = Some((dir, now));
-                self.last_activity = Some(now);
+            InputSignal::MouseRelease(btn) => {
+                self.held_mouse.retain(|&b| b != btn);
+            }
+            InputSignal::TouchDown => {
+                if let Some((x, y)) = self.cursor_pos {
+                    self.touch_down = Some((x, y, now));
+                }
+            }
+            InputSignal::TouchUp => {
+                if let Some((dx0, dy0, t0)) = self.touch_down.take()
+                    && now.saturating_duration_since(t0) <= TOUCH_TAP_MAX_DURATION
+                    && let Some((x, y)) = self.cursor_pos
+                    && ((x - dx0).powi(2) + (y - dy0).powi(2)) <= 64.0
+                    && self.point_in_region(x, y)
+                {
+                    self.ripples.push(ActiveRipple {
+                        x,
+                        y,
+                        kind: ClickFeedbackKind::Left,
+                        at: now,
+                    });
+                    if self.ripples.len() > MAX_ACTIVE_RIPPLES {
+                        self.ripples.remove(0);
+                    }
+                }
+            }
+            InputSignal::CursorLeave => {
+                self.cursor_pos = None;
+                self.touch_down = None;
+            }
+            InputSignal::MouseScroll(_) | InputSignal::PointerActivityHint => {
+                // Bottom HUD shows keyboard events only; pointer hints are handled by compositor cursor sync.
             }
         }
     }
 
-    fn opacity_at(&self, now: Instant) -> f32 {
-        if self.any_held() {
+    fn key_opacity_at(&self, now: Instant) -> f32 {
+        if self.any_key_held() {
             return 1.0;
         }
-        let Some(last) = self.last_activity else {
+        let Some(last) = self.last_key_activity else {
             return 0.0;
         };
         let elapsed = now.saturating_duration_since(last);
@@ -516,30 +644,19 @@ impl InputStateTracker {
     }
 
     pub(crate) fn build_frame(&mut self, now: Instant) -> InputOverlayFrame {
-        let opacity = self.opacity_at(now);
+        // Prune expired cursor trail points and click ripples.
+        self.cursor_trail
+            .retain(|&(_, _, at)| now.saturating_duration_since(at) < CURSOR_TRAIL_DURATION);
+        self.ripples
+            .retain(|r| now.saturating_duration_since(r.at) < CLICK_RIPPLE_DURATION);
+
+        let opacity = self.key_opacity_at(now);
+        let mut keycaps = Vec::new();
         if opacity <= 0.005 {
             self.key_display = KeyDisplay::None;
             self.last_key_activity = None;
-            self.last_mouse_button = None;
-            self.last_mouse_click_count = 0;
-            self.last_scroll = None;
-            return InputOverlayFrame {
-                keycaps: Vec::new(),
-                mouse: None,
-                opacity: 0.0,
-                align: self.align,
-            };
-        }
-
-        let active_mods = self.active_modifiers();
-        let show_keys = !active_mods.is_empty()
-            || !self.held_keys.is_empty()
-            || self
-                .last_key_activity
-                .is_some_and(|t| now.saturating_duration_since(t) < HOLD_DURATION + FADE_DURATION);
-
-        let mut keycaps = Vec::new();
-        if show_keys {
+        } else {
+            let active_mods = self.active_modifiers();
             match &self.key_display {
                 KeyDisplay::None => {}
                 KeyDisplay::Chord(chord) => {
@@ -574,49 +691,55 @@ impl InputStateTracker {
             }
         }
 
-        let scroll = self
-            .last_scroll
-            .and_then(|(dir, t)| (now.saturating_duration_since(t) < SCROLL_HOLD).then_some(dir));
-        let recent_btn = self.last_mouse_button.and_then(|(btn, t)| {
-            (now.saturating_duration_since(t) < HOLD_DURATION + FADE_DURATION).then_some(btn)
+        let trail_secs = CURSOR_TRAIL_DURATION.as_secs_f32();
+        let trail: Vec<CursorTrailPoint> = self
+            .cursor_trail
+            .iter()
+            .map(|&(x, y, at)| CursorTrailPoint {
+                x,
+                y,
+                age: (now.saturating_duration_since(at).as_secs_f32() / trail_secs).clamp(0.0, 1.0),
+            })
+            .collect();
+
+        let ripple_secs = CLICK_RIPPLE_DURATION.as_secs_f32();
+        let ripples: Vec<ClickRipple> = self
+            .ripples
+            .iter()
+            .map(|r| ClickRipple {
+                x: r.x,
+                y: r.y,
+                kind: r.kind,
+                progress: (now.saturating_duration_since(r.at).as_secs_f32() / ripple_secs)
+                    .clamp(0.0, 1.0),
+            })
+            .collect();
+
+        let cursor_hold = self.held_mouse.last().and_then(|btn| {
+            let (x, y) = self.cursor_pos?;
+            self.point_in_region(x, y).then_some(CursorHighlight {
+                x,
+                y,
+                kind: btn.feedback_kind(),
+            })
         });
-        let mouse_visible = !self.held_mouse.is_empty() || scroll.is_some() || recent_btn.is_some();
-        let mouse = if mouse_visible {
-            let mut m = MouseOverlayState {
-                left: self.held_mouse.contains(&MouseButtonKind::Left)
-                    || recent_btn == Some(MouseButtonKind::Left),
-                right: self.held_mouse.contains(&MouseButtonKind::Right)
-                    || recent_btn == Some(MouseButtonKind::Right),
-                middle: self.held_mouse.contains(&MouseButtonKind::Middle)
-                    || recent_btn == Some(MouseButtonKind::Middle),
-                side_back: self.held_mouse.contains(&MouseButtonKind::SideBack)
-                    || recent_btn == Some(MouseButtonKind::SideBack),
-                side_fwd: self.held_mouse.contains(&MouseButtonKind::SideFwd)
-                    || recent_btn == Some(MouseButtonKind::SideFwd),
-                scroll,
-                click_count: if recent_btn.is_some() {
-                    self.last_mouse_click_count
-                } else {
-                    0
-                },
-            };
-            if !m.has_any_highlight() {
-                m.left = false;
-            }
-            Some(m)
-        } else {
-            None
-        };
 
         InputOverlayFrame {
             keycaps,
-            mouse,
             opacity,
             align: self.align,
+            trail,
+            ripples,
+            cursor_hold,
         }
     }
 
     pub(crate) fn next_poll_timeout_ms(&self, now: Instant) -> i32 {
+        // Animate smoothly at ~60Hz while any pointer trail or click ripple is visible.
+        if !self.cursor_trail.is_empty() || !self.ripples.is_empty() {
+            return 16;
+        }
+
         let mut min_wait: Option<Duration> = None;
         let mut consider = |d: Duration| {
             min_wait = Some(match min_wait {
@@ -625,15 +748,8 @@ impl InputStateTracker {
             });
         };
 
-        if let Some((_, t)) = self.last_scroll {
-            let elapsed = now.saturating_duration_since(t);
-            if elapsed < SCROLL_HOLD {
-                consider(SCROLL_HOLD - elapsed);
-            }
-        }
-
-        if !self.any_held()
-            && let Some(last) = self.last_activity
+        if !self.any_key_held()
+            && let Some(last) = self.last_key_activity
         {
             let elapsed = now.saturating_duration_since(last);
             if elapsed < HOLD_DURATION {
@@ -668,50 +784,49 @@ pub struct InputOverlayOptions {
     pub debug: bool,
 }
 
-/// Computes monitor-local `(margin_left, margin_top, logical_w, logical_h)` placing the
-/// overlay strip strictly inside the recording selection rectangle.
-pub(crate) fn compute_overlay_box(
-    sel_local_x: i32,
-    sel_local_y: i32,
-    sel_w: i32,
-    sel_h: i32,
-    position: KeyOverlayPosition,
-) -> (i32, i32, i32, i32) {
-    let sel_w = sel_w.max(64);
-    let sel_h = sel_h.max(48);
-    let max_inner_w = (sel_w - 24).max(sel_w.min(160));
-    let logical_w = max_inner_w.clamp(160.min(sel_w), 620);
-    let logical_h = (INPUT_OVERLAY_LOGICAL_HEIGHT as i32).min(sel_h);
-    let inset_x = 12.min(((sel_w - logical_w) / 2).max(0));
-    let inset_y = 14.min((sel_h - logical_h).max(0));
-
-    let margin_left = match position {
-        KeyOverlayPosition::BottomLeft => sel_local_x + inset_x,
-        KeyOverlayPosition::BottomCenter => sel_local_x + (sel_w - logical_w) / 2,
-        KeyOverlayPosition::BottomRight => sel_local_x + sel_w - logical_w - inset_x,
-    }
-    .max(0);
-    let margin_top = (sel_local_y + sel_h - logical_h - inset_y)
-        .max(sel_local_y)
-        .max(0);
-    (margin_left, margin_top, logical_w, logical_h)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn tracker_builds_modifier_chords_repeat_counts_mouse_and_fade() {
-        let mut tracker = InputStateTracker::new(KeyOverlayPosition::BottomCenter);
+    fn tracker_shows_keyboard_only_in_bottom_bar_and_tracks_cursor_trail_and_ripples() {
+        let mut tracker =
+            InputStateTracker::new_with_bounds(KeyOverlayPosition::BottomCenter, 800.0, 600.0);
         let t0 = Instant::now();
 
-        // Ctrl + Shift + P chord
-        tracker.handle(InputSignal::KeyPress(29), t0);
-        tracker.handle(InputSignal::KeyPress(42), t0 + Duration::from_millis(10));
-        tracker.handle(InputSignal::KeyPress(25), t0 + Duration::from_millis(20));
+        // Mouse movement + clicks must NOT trigger keyboard bottom bar, only trail & ripples.
+        tracker.handle(InputSignal::CursorMove { x: 100.0, y: 120.0 }, t0);
+        tracker.handle(
+            InputSignal::CursorMove { x: 140.0, y: 150.0 },
+            t0 + Duration::from_millis(20),
+        );
+        tracker.handle(
+            InputSignal::MousePress(MouseButtonKind::Right),
+            t0 + Duration::from_millis(30),
+        );
+        let fm = tracker.build_frame(t0 + Duration::from_millis(40));
+        assert!(fm.keycaps.is_empty());
+        assert_eq!(fm.opacity, 0.0);
+        assert_eq!(fm.trail.len(), 2);
+        assert_eq!(fm.ripples.len(), 1);
+        assert_eq!(fm.ripples[0].kind, ClickFeedbackKind::Right);
+        assert!(fm.cursor_hold.is_some());
 
-        let f1 = tracker.build_frame(t0 + Duration::from_millis(25));
+        tracker.handle(
+            InputSignal::MouseRelease(MouseButtonKind::Right),
+            t0 + Duration::from_millis(60),
+        );
+        // After ripple & trail durations elapse, cursor effects expire cleanly.
+        let fm_gone = tracker.build_frame(t0 + Duration::from_millis(700));
+        assert!(fm_gone.is_empty());
+
+        // Ctrl + Shift + P keyboard chord
+        let t1 = t0 + Duration::from_secs(1);
+        tracker.handle(InputSignal::KeyPress(29), t1);
+        tracker.handle(InputSignal::KeyPress(42), t1 + Duration::from_millis(10));
+        tracker.handle(InputSignal::KeyPress(25), t1 + Duration::from_millis(20));
+
+        let f1 = tracker.build_frame(t1 + Duration::from_millis(25));
         assert_eq!(f1.opacity, 1.0);
         assert_eq!(
             f1.keycaps
@@ -725,15 +840,10 @@ mod tests {
             ]
         );
 
-        let t_rel = t0 + Duration::from_millis(100);
+        let t_rel = t1 + Duration::from_millis(100);
         tracker.handle(InputSignal::KeyRelease(25), t_rel);
         tracker.handle(InputSignal::KeyRelease(42), t_rel);
         tracker.handle(InputSignal::KeyRelease(29), t_rel);
-
-        let f_hold = tracker.build_frame(t_rel + Duration::from_millis(500));
-        assert_eq!(f_hold.opacity, 1.0);
-        assert_eq!(f_hold.keycaps.len(), 3);
-        assert!(f_hold.keycaps.iter().all(|k| !k.active));
 
         let f_mid_fade = tracker.build_frame(t_rel + HOLD_DURATION + Duration::from_millis(175));
         assert!(f_mid_fade.opacity > 0.35 && f_mid_fade.opacity < 0.65);
@@ -742,43 +852,59 @@ mod tests {
             tracker.build_frame(t_rel + HOLD_DURATION + FADE_DURATION + Duration::from_millis(50));
         assert_eq!(f_gone.opacity, 0.0);
         assert!(f_gone.keycaps.is_empty());
-
-        let t2 = t_rel + Duration::from_secs(3);
-        tracker.handle(InputSignal::KeyPress(14), t2);
-        tracker.handle(InputSignal::KeyRelease(14), t2 + Duration::from_millis(20));
-        tracker.handle(InputSignal::KeyPress(14), t2 + Duration::from_millis(80));
-        tracker.handle(InputSignal::KeyRelease(14), t2 + Duration::from_millis(100));
-        tracker.handle(
-            InputSignal::MousePress(MouseButtonKind::Left),
-            t2 + Duration::from_millis(120),
-        );
-        tracker.handle(
-            InputSignal::MouseScroll(MouseScrollDir::Up),
-            t2 + Duration::from_millis(140),
-        );
-
-        let f_mix = tracker.build_frame(t2 + Duration::from_millis(150));
-        assert_eq!(f_mix.keycaps.len(), 1);
-        assert_eq!(f_mix.keycaps[0].label, "⌫");
-        assert_eq!(f_mix.keycaps[0].count, 2);
-        let mouse = f_mix.mouse.expect("mouse active");
-        assert!(mouse.left);
-        assert_eq!(mouse.scroll, Some(MouseScrollDir::Up));
     }
 
     #[test]
-    fn compute_overlay_box_stays_inside_selection_for_all_alignments() {
-        let (lx, ty, w, h) =
-            compute_overlay_box(100, 200, 800, 500, KeyOverlayPosition::BottomCenter);
-        assert!(lx >= 100 && lx + w <= 900);
-        assert!(ty >= 200 && ty + h <= 700);
+    fn ev_abs_and_touchpad_tap_generate_click_ripples_without_double_firing() {
+        assert_eq!(
+            InputSignal::from_raw_evdev(EV_ABS, 0, 500),
+            Some(InputSignal::PointerActivityHint)
+        );
+        assert_eq!(
+            InputSignal::from_raw_evdev(EV_KEY, BTN_TOUCH, 1),
+            Some(InputSignal::TouchDown)
+        );
+        assert_eq!(
+            InputSignal::from_raw_evdev(EV_KEY, BTN_TOUCH, 0),
+            Some(InputSignal::TouchUp)
+        );
 
-        let (lx_l, _, w_l, _) =
-            compute_overlay_box(100, 200, 800, 500, KeyOverlayPosition::BottomLeft);
-        let (lx_r, _, w_r, _) =
-            compute_overlay_box(100, 200, 800, 500, KeyOverlayPosition::BottomRight);
-        assert!(lx_l < lx && lx < lx_r);
-        assert_eq!(w_l, w_r);
-        assert!(lx_r + w_r <= 900);
+        let mut tracker =
+            InputStateTracker::new_with_bounds(KeyOverlayPosition::BottomCenter, 800.0, 600.0);
+        let t0 = Instant::now();
+        tracker.handle(InputSignal::CursorMove { x: 200.0, y: 200.0 }, t0);
+
+        // Quick tap -> 1 left click ripple
+        tracker.handle(InputSignal::TouchDown, t0 + Duration::from_millis(10));
+        tracker.handle(InputSignal::TouchUp, t0 + Duration::from_millis(80));
+        let f_tap = tracker.build_frame(t0 + Duration::from_millis(90));
+        assert_eq!(f_tap.ripples.len(), 1);
+        assert_eq!(f_tap.ripples[0].kind, ClickFeedbackKind::Left);
+
+        // Finger slide (travel > 8px) -> no tap ripple
+        let t1 = t0 + Duration::from_secs(1);
+        tracker.handle(InputSignal::TouchDown, t1);
+        tracker.handle(
+            InputSignal::CursorMove { x: 250.0, y: 200.0 },
+            t1 + Duration::from_millis(40),
+        );
+        tracker.handle(InputSignal::TouchUp, t1 + Duration::from_millis(70));
+        let f_slide = tracker.build_frame(t1 + Duration::from_millis(80));
+        assert!(f_slide.ripples.is_empty());
+
+        // Physical clickpad press (TouchDown + MousePress + MouseRelease + TouchUp) -> 1 ripple only
+        let t2 = t1 + Duration::from_secs(1);
+        tracker.handle(InputSignal::TouchDown, t2);
+        tracker.handle(
+            InputSignal::MousePress(MouseButtonKind::Left),
+            t2 + Duration::from_millis(15),
+        );
+        tracker.handle(
+            InputSignal::MouseRelease(MouseButtonKind::Left),
+            t2 + Duration::from_millis(60),
+        );
+        tracker.handle(InputSignal::TouchUp, t2 + Duration::from_millis(80));
+        let f_clickpad = tracker.build_frame(t2 + Duration::from_millis(90));
+        assert_eq!(f_clickpad.ripples.len(), 1);
     }
 }

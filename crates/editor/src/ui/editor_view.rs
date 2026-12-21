@@ -1,6 +1,6 @@
 use crate::annotations::{
-    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolKind,
-    normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
+    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolGroupState,
+    ToolKind, normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
     tool_size_spec,
 };
 use crate::clipboard::{
@@ -19,6 +19,7 @@ use crate::renderer::{
     pixmap_to_rgba_image, render_annotation, render_annotation_selection, render_composed_image,
     rgba_to_render_image,
 };
+use crate::ui::annotation_bar::{bar_divider, color_swatch, size_dot_btn, sub_icon_toggle};
 use crate::ui::layout::{BEAUTIFY_INSPECTOR_WIDTH, DockLayout, dock_layout_with_inspector};
 use crate::ui::primitives::{
     PillTone, hairline_divider, inspector_section_label, segmented_pill, segmented_trough,
@@ -63,8 +64,7 @@ pub struct EditorView {
     // Tool & appearance state
     theme: StudioTheme,
     active_tool: Option<ToolKind>,
-    preferred_shape: ToolKind,
-    preferred_connector: ToolKind,
+    tool_groups: ToolGroupState,
     selected_annotation: Option<usize>,
     dragging_handle: Option<AnnotationHandle>,
     dragging_annotation: Option<Point<f32>>,
@@ -78,7 +78,6 @@ pub struct EditorView {
     current_color: [u8; 4],
     stroke_width: f32,
     is_filled: bool,
-    arrow_style: ArrowStyle,
     marker_straight_mode: bool,
 
     text_editor: Entity<TextEditor>,
@@ -154,15 +153,7 @@ impl EditorView {
         let configured_tool =
             ToolKind::from_config_value(&preferences.active_tool).map(normalize_ui_tool);
         let default_tool = configured_tool.unwrap_or(ToolKind::Rectangle);
-        let preferred_shape = match default_tool {
-            ToolKind::Ellipse | ToolKind::Spotlight => default_tool,
-            _ => ToolKind::Rectangle,
-        };
-        let preferred_connector = if default_tool == ToolKind::Line {
-            ToolKind::Line
-        } else {
-            ToolKind::Arrow
-        };
+        let tool_groups = ToolGroupState::from_default_tool(default_tool);
         let marker_straight_mode = preferences.marker_pen_straight_mode;
 
         let (initial_width, initial_color, _) = resolve_tool_defaults(default_tool, &tool_state);
@@ -193,8 +184,7 @@ impl EditorView {
 
             theme: StudioTheme::detect(),
             active_tool: configured_tool,
-            preferred_shape,
-            preferred_connector,
+            tool_groups,
             selected_annotation: None,
             dragging_handle: None,
             dragging_annotation: None,
@@ -208,7 +198,6 @@ impl EditorView {
             current_color: initial_color,
             stroke_width: initial_width,
             is_filled: false,
-            arrow_style: ArrowStyle::Standard,
             marker_straight_mode,
 
             text_editor,
@@ -334,36 +323,24 @@ impl EditorView {
     }
 
     pub fn toggle_shape_group(&mut self, window: &mut Window) {
-        let new_tool = if matches!(
-            self.active_tool,
-            Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
-        ) {
-            None
-        } else {
-            Some(self.preferred_shape)
-        };
+        let new_tool = self.tool_groups.toggle_shape(self.active_tool);
         self.set_active_tool(new_tool, window);
     }
 
     pub fn toggle_connector_group(&mut self, window: &mut Window) {
-        let new_tool = if matches!(self.active_tool, Some(ToolKind::Arrow | ToolKind::Line)) {
-            None
-        } else {
-            Some(self.preferred_connector)
-        };
+        let new_tool = self.tool_groups.toggle_connector(self.active_tool);
+        self.set_active_tool(new_tool, window);
+    }
+
+    pub fn toggle_pen_group(&mut self, window: &mut Window) {
+        let new_tool = self.tool_groups.toggle_pen(self.active_tool);
         self.set_active_tool(new_tool, window);
     }
 
     pub fn switch_tool_variant(&mut self, tool: ToolKind, window: &mut Window) {
         let tool = normalize_ui_tool(tool);
         self.save_active_tool_settings();
-        match tool {
-            ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
-                self.preferred_shape = tool
-            }
-            ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
-            _ => {}
-        }
+        self.tool_groups.record_tool(tool);
         self.active_tool = Some(tool);
         // Reload tool's calibrated width so switching variants never leaks sizes across tools.
         self.stroke_width = resolve_tool_defaults(tool, &self.tool_state).0;
@@ -413,13 +390,7 @@ impl EditorView {
         }
         if let Some(tool) = new_tool {
             self.combine_bar_open = false;
-            match tool {
-                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
-                    self.preferred_shape = tool
-                }
-                ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
-                _ => {}
-            }
+            self.tool_groups.record_tool(tool);
             self.apply_tool_settings(tool);
         }
         self.sync_window_size(window);
@@ -592,7 +563,10 @@ impl EditorView {
         let height = self.base_image.height();
         let mut pixmap = Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
         fast_copy_rgba_to_pixmap(&self.base_image, &mut pixmap);
-        for ann in &self.annotations {
+        for (idx, ann) in self.annotations.iter().enumerate() {
+            if self.editing_text_index == Some(idx) {
+                continue;
+            }
             render_annotation(&mut pixmap, &self.base_image, ann);
         }
         self.committed_pixmap = pixmap;
@@ -615,6 +589,7 @@ impl EditorView {
                 render_annotation(&mut pixmap, &self.base_image, cur);
             }
             if let Some(idx) = self.selected_annotation
+                && self.editing_text_index != Some(idx)
                 && let Some(ann) = self.annotations.get(idx)
             {
                 render_annotation_selection(&mut pixmap, ann, self.display_scale);
@@ -715,7 +690,7 @@ impl EditorView {
         }
         self.push_undo_snapshot();
         self.annotations[idx] = preview;
-        self.arrow_style = style;
+        self.tool_groups.arrow_style = style;
         self.update_committed();
         true
     }
@@ -807,8 +782,6 @@ impl EditorView {
         self.context_menu_pos = None;
         let composed = render_composed_image(&self.base_image, &self.annotations);
         let ocr_prefs = self.ocr_preferences.clone();
-        let notifications = self.notifications;
-        let timeout = self.notification_timeout;
         self.show_status("正在识别文字…", false, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -870,9 +843,6 @@ impl EditorView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(count) => view.show_status(format!("OCR 已识别 {count} 行文字"), false, cx),
                 Err(err) => {
-                    if notifications {
-                        notify::send("OCR 识别失败", err.to_string(), "ocr", timeout);
-                    }
                     view.show_status(format!("OCR 识别失败：{err}"), true, cx);
                 }
             });
@@ -959,7 +929,7 @@ impl EditorView {
                         text,
                         color,
                         font_size: font_sz * self.display_scale,
-                        style: TextStyle::Outlined,
+                        style: TextStyle::Plain,
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
@@ -972,7 +942,7 @@ impl EditorView {
                 text,
                 color,
                 font_size: font_sz * self.display_scale,
-                style: TextStyle::Outlined,
+                style: TextStyle::Plain,
             });
             self.update_committed();
         }
@@ -984,7 +954,9 @@ impl EditorView {
 
     pub fn cancel_text(&mut self, cx: &mut Context<Self>) {
         self.is_text_typing = false;
-        self.editing_text_index = None;
+        if self.editing_text_index.take().is_some() {
+            self.update_committed();
+        }
         self.text_editor.update(cx, |ed, _| ed.reset(""));
         self.cache_dirty = true;
         cx.notify();
@@ -1064,10 +1036,10 @@ impl EditorView {
         let final_image = self.final_export_image(force_beautify);
         match copy_to_clipboard(&final_image) {
             Ok(()) => {
-                if self.notifications {
-                    notify::copied(self.notification_timeout);
-                }
                 if self.preferences.exit_after_copy {
+                    if self.notifications {
+                        notify::copied(self.notification_timeout);
+                    }
                     window.remove_window();
                     cx.quit();
                 } else {
@@ -1092,10 +1064,10 @@ impl EditorView {
                     Some(png) => copy_png_bytes_to_clipboard(&png),
                     None => copy_to_clipboard(&final_image),
                 };
-                if self.notifications {
-                    notify::saved(saved_path.display(), self.notification_timeout);
-                }
                 if self.preferences.exit_after_save {
+                    if self.notifications {
+                        notify::saved(&saved_path, self.notification_timeout);
+                    }
                     window.remove_window();
                     cx.quit();
                 } else {
@@ -1103,7 +1075,7 @@ impl EditorView {
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("已保存");
-                    self.show_status(format!("已保存 {name}"), false, cx);
+                    self.show_status(format!("已存入画廊 {name}"), false, cx);
                 }
             }
             Err(err) => {
@@ -1166,6 +1138,7 @@ impl Render for EditorView {
             Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
         );
         let show_connector_switch = matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line));
+        let show_pen_switch = matches!(active_tool, Some(ToolKind::Freehand | ToolKind::Highlight));
         let size_spec = active_tool
             .filter(|&t| tool_shows_size_picker(t))
             .and_then(tool_size_spec);
@@ -1310,6 +1283,7 @@ impl Render for EditorView {
                                     this.text_origin = pos;
                                     this.current_color = color;
                                     this.stroke_width = logical_sz;
+                                    this.update_committed();
                                     this.text_editor.update(cx, |ed, _| {
                                         ed.reset(&text);
                                         ed.color = color;
@@ -1380,7 +1354,7 @@ impl Render for EditorView {
                                 this.stroke_width,
                                 this.is_filled,
                                 this.marker_straight_mode,
-                                this.arrow_style,
+                                this.tool_groups.arrow_style,
                                 SpotlightShape::RoundedRect,
                                 this.display_scale,
                             );
@@ -1678,6 +1652,11 @@ impl Render for EditorView {
                         cx.notify();
                         return;
                     }
+                    "3" => {
+                        this.toggle_pen_group(window);
+                        cx.notify();
+                        return;
+                    }
                     "5" => {
                         this.toggle_tool(ToolKind::Mosaic, window);
                         cx.notify();
@@ -1702,7 +1681,7 @@ impl Render for EditorView {
                     "o" | "O" => Some(ToolKind::Ellipse),
                     "a" | "A" => Some(ToolKind::Arrow),
                     "l" | "L" => Some(ToolKind::Line),
-                    "3" | "p" | "P" => Some(ToolKind::Freehand),
+                    "p" | "P" => Some(ToolKind::Freehand),
                     "4" | "h" | "H" => Some(ToolKind::Highlight),
                     "m" | "M" | "b" | "B" => Some(ToolKind::Mosaic),
                     "6" | "t" | "T" => Some(ToolKind::Text),
@@ -1764,7 +1743,7 @@ impl Render for EditorView {
                         .child(msg.clone()),
                 )
             })
-            // Live inline text input overlay
+            // Live inline text input overlay (WYSIWYG transparent frame over canvas)
             .when(self.is_text_typing, |parent| {
                 let x = image_x + (self.text_origin.x + card_x as f32) * eff;
                 let y = (self.text_origin.y + card_y as f32) * eff;
@@ -1777,17 +1756,20 @@ impl Render for EditorView {
                         .top(px(y - 3.0))
                         .px(px(4.0))
                         .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(t.float_surface())
+                        .rounded(px(4.0))
+                        .bg(rgba(0x00000000))
                         .border_1()
-                        .border_color(rgb(t.accent))
-                        .shadow(t.float_shadows())
+                        .border_color(theme::with_alpha(t.accent, 0.78))
                         .child(self.text_editor.clone()),
                 )
             })
             // Secondary Attribute Bar (tool attributes, selected-object actions, or beautify presets)
             .when(dock.secondary_visible && has_tool_attrs, |parent| {
-                let tool_badge = active_tool.map(tool_display_label).unwrap_or(("", ""));
+                let tool_badge = match active_tool {
+                    Some(ToolKind::Arrow) => (self.tool_groups.arrow_style.label(), "2"),
+                    Some(tool) => tool_display_label(tool),
+                    None => ("", ""),
+                };
                 parent.child(
                     div()
                         .block_mouse_except_scroll()
@@ -1832,7 +1814,7 @@ impl Render for EditorView {
                                         .child(tool_badge.1),
                                 ),
                         )
-                        .child(bar_divider(t))
+                        .child(bar_divider(t, 18.0))
                         // Merged shape variant toggle: Rectangle / Ellipse / Spotlight
                         .when(show_shape_switch, |p| {
                             p.child(
@@ -1871,7 +1853,7 @@ impl Render for EditorView {
                         })
                         // Merged connector variant toggle: Standard / Curved Arrow + Line
                         .when(show_connector_switch, |p| {
-                            let arrow_style = self.arrow_style;
+                            let arrow_style = self.tool_groups.arrow_style;
                             p.child(
                                 div()
                                     .flex()
@@ -1883,7 +1865,7 @@ impl Render for EditorView {
                                         active_tool == Some(ToolKind::Arrow)
                                             && arrow_style != ArrowStyle::Curved,
                                         cx.listener(|this, _, window, cx| {
-                                            this.arrow_style = ArrowStyle::Standard;
+                                            this.tool_groups.arrow_style = ArrowStyle::Standard;
                                             this.switch_tool_variant(ToolKind::Arrow, window);
                                             cx.notify();
                                         }),
@@ -1894,7 +1876,7 @@ impl Render for EditorView {
                                         active_tool == Some(ToolKind::Arrow)
                                             && arrow_style == ArrowStyle::Curved,
                                         cx.listener(|this, _, window, cx| {
-                                            this.arrow_style = ArrowStyle::Curved;
+                                            this.tool_groups.arrow_style = ArrowStyle::Curved;
                                             this.switch_tool_variant(ToolKind::Arrow, window);
                                             cx.notify();
                                         }),
@@ -1910,10 +1892,36 @@ impl Render for EditorView {
                                     )),
                             )
                         })
+                        .when(show_pen_switch, |p| {
+                            p.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-freehand.svg",
+                                        active_tool == Some(ToolKind::Freehand),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Freehand, window);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(sub_icon_toggle(
+                                        t,
+                                        "draw-highlight.svg",
+                                        active_tool == Some(ToolKind::Highlight),
+                                        cx.listener(|this, _, window, cx| {
+                                            this.switch_tool_variant(ToolKind::Highlight, window);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
                         .when(
-                            (show_shape_switch || show_connector_switch)
+                            (show_shape_switch || show_connector_switch || show_pen_switch)
                                 && (size_spec.is_some() || show_palette),
-                            |p| p.child(bar_divider(t)),
+                            |p| p.child(bar_divider(t, 18.0)),
                         )
                         // Text-only 3-step visual font size dots (S / M / L)
                         .when_some(size_spec, |p, spec| {
@@ -1922,86 +1930,48 @@ impl Render for EditorView {
                             p.child(div().flex().items_center().gap(px(4.0)).children(
                                 spec.presets.into_iter().zip(dot_sizes).enumerate().map(
                                     |(idx, (w_val, dot_px))| {
-                                        let active = nearest_idx == idx;
-                                        div()
-                                            .size(px(28.0))
-                                            .rounded(px(7.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                theme::with_alpha(t.accent, 0.14)
-                                            } else {
-                                                rgba(0x00000000).into()
-                                            })
-                                            .border_1()
-                                            .border_color(if active {
-                                                theme::with_alpha(t.accent, 0.45)
-                                            } else {
-                                                rgba(0x00000000).into()
-                                            })
-                                            .hover(move |s| s.bg(hover_fill))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.stroke_width = w_val;
-                                                    this.save_active_tool_settings();
-                                                    if this.is_text_typing {
-                                                        let zm = this.zoom;
-                                                        this.text_editor.update(cx, |ed, _| {
-                                                            ed.font_size = w_val * zm
-                                                        });
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(div().size(px(dot_px)).rounded_full().bg(
-                                                if active {
-                                                    rgb(t.accent)
-                                                } else {
-                                                    rgb(t.text_primary)
-                                                },
-                                            ))
-                                    },
-                                ),
-                            ))
-                        })
-                        .when(size_spec.is_some() && show_palette, |p| {
-                            p.child(bar_divider(t))
-                        })
-                        // Curated 6-color high-contrast swatches
-                        .when(show_palette, |p| {
-                            p.child(div().flex().items_center().gap(px(6.0)).children(
-                                PALETTE.iter().map(|&c| {
-                                    let is_active = c == cur_color;
-                                    let is_white = c[0] > 235 && c[1] > 235 && c[2] > 235;
-                                    div()
-                                        .size(px(22.0))
-                                        .rounded_full()
-                                        .bg(theme::rgba_u8(c))
-                                        .border(if is_active { px(2.5) } else { px(1.0) })
-                                        .border_color(if is_active {
-                                            rgb(t.text_primary).into()
-                                        } else if is_white {
-                                            t.hairline_strong()
-                                        } else {
-                                            t.hairline()
-                                        })
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
+                                        size_dot_btn(
+                                            t,
+                                            dot_px,
+                                            nearest_idx == idx,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.current_color = c;
+                                                this.stroke_width = w_val;
                                                 this.save_active_tool_settings();
                                                 if this.is_text_typing {
+                                                    let zm = this.zoom;
                                                     this.text_editor.update(cx, |ed, _| {
-                                                        ed.color = c;
+                                                        ed.font_size = w_val * zm
                                                     });
                                                 }
                                                 cx.notify();
                                             }),
                                         )
+                                    },
+                                ),
+                            ))
+                        })
+                        .when(size_spec.is_some() && show_palette, |p| {
+                            p.child(bar_divider(t, 18.0))
+                        })
+                        // Curated 6-color high-contrast swatches
+                        .when(show_palette, |p| {
+                            p.child(div().flex().items_center().gap(px(6.0)).children(
+                                PALETTE.iter().map(|&c| {
+                                    color_swatch(
+                                        t,
+                                        c,
+                                        c == cur_color,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.current_color = c;
+                                            this.save_active_tool_settings();
+                                            if this.is_text_typing {
+                                                this.text_editor.update(cx, |ed, _| {
+                                                    ed.color = c;
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
                                 }),
                             ))
                         }),
@@ -2072,7 +2042,7 @@ impl Render for EditorView {
                                         )
                                 }),
                             ))
-                            .child(bar_divider(t))
+                            .child(bar_divider(t, 18.0))
                         })
                         .when_some(selected_arrow, |row, cur_style| {
                             row.child(
@@ -2094,7 +2064,7 @@ impl Render for EditorView {
                                         }),
                                 ),
                             )
-                            .child(bar_divider(t))
+                            .child(bar_divider(t, 18.0))
                         })
                         .when(
                             selected_color.is_none() && selected_arrow.is_none(),
@@ -2105,7 +2075,7 @@ impl Render for EditorView {
                                         .text_color(rgb(t.text_secondary))
                                         .child("拖拽角点缩放 · 方向键微调"),
                                 )
-                                .child(bar_divider(t))
+                                .child(bar_divider(t, 18.0))
                             },
                         )
                         .child(
@@ -2170,7 +2140,7 @@ impl Render for EditorView {
                                 .text_color(rgb(t.text_primary))
                                 .child("拼图"),
                         )
-                        .child(bar_divider(t))
+                        .child(bar_divider(t, 18.0))
                         .children(
                             [
                                 (CombineSide::Right, "选图→右"),
@@ -2190,7 +2160,7 @@ impl Render for EditorView {
                                 )
                             }),
                         )
-                        .child(bar_divider(t))
+                        .child(bar_divider(t, 18.0))
                         .child(studio_chip(
                             t,
                             "剪贴板→右",
@@ -2736,15 +2706,8 @@ impl Render for EditorView {
                         // Group 1: Merged Shapes (Rect/Ellipse/Spotlight) & Connectors
                         .child(toolbar_button(
                             t,
-                            match self.preferred_shape {
-                                ToolKind::Ellipse => "draw-ellipse.svg",
-                                ToolKind::Spotlight => "spotlight.svg",
-                                _ => "draw-rectangle.svg",
-                            },
-                            matches!(
-                                active_tool,
-                                Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
-                            ),
+                            self.tool_groups.shape_icon(),
+                            ToolGroupState::is_shape_active(active_tool),
                             false,
                             ButtonTone::Default,
                             cx.listener(|this, _, window, cx| {
@@ -2754,16 +2717,8 @@ impl Render for EditorView {
                         ))
                         .child(toolbar_button(
                             t,
-                            if self.preferred_connector == ToolKind::Line {
-                                "draw-line.svg"
-                            } else {
-                                match self.arrow_style {
-                                    ArrowStyle::Standard => "draw-arrow.svg",
-                                    ArrowStyle::Curved => "arrow-curved.svg",
-                                    ArrowStyle::Double => "arrow-double.svg",
-                                }
-                            },
-                            matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line)),
+                            self.tool_groups.connector_icon(),
+                            ToolGroupState::is_connector_active(active_tool),
                             false,
                             ButtonTone::Default,
                             cx.listener(|this, _, window, cx| {
@@ -2771,32 +2726,18 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(bar_divider(t))
-                        // Group 2: Freehand & Highlight
+                        // Grouped Pen (Freehand/Highlighter), Mosaic, Text & Step Badge
                         .child(toolbar_button(
                             t,
-                            "draw-freehand.svg",
-                            active_tool == Some(ToolKind::Freehand),
+                            self.tool_groups.pen_icon(),
+                            ToolGroupState::is_pen_active(active_tool),
                             false,
                             ButtonTone::Default,
                             cx.listener(|this, _, window, cx| {
-                                this.toggle_tool(ToolKind::Freehand, window);
+                                this.toggle_pen_group(window);
                                 cx.notify();
                             }),
                         ))
-                        .child(toolbar_button(
-                            t,
-                            "draw-highlight.svg",
-                            active_tool == Some(ToolKind::Highlight),
-                            false,
-                            ButtonTone::Default,
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_tool(ToolKind::Highlight, window);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(bar_divider(t))
-                        // Group 3: Redact (Mosaic only)
                         .child(toolbar_button(
                             t,
                             "pixelart-trace.svg",
@@ -2808,8 +2749,6 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(bar_divider(t))
-                        // Group 4: Text & Step Badge
                         .child(toolbar_button(
                             t,
                             "draw-text.svg",
@@ -2832,8 +2771,8 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(bar_divider(t))
-                        // Group 5: History, Combine & Beautify (Rotate/Flip live in right-click menu & Ctrl+R/H)
+                        .child(bar_divider(t, 18.0))
+                        // History, Combine & Beautify (Zoom reset & Drag-out live in the top-right HUD capsule)
                         .child(toolbar_button(
                             t,
                             "edit-undo.svg",
@@ -2891,32 +2830,8 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(toolbar_button(
-                            t,
-                            "zoom-original.svg",
-                            false,
-                            false,
-                            ButtonTone::Default,
-                            cx.listener(|this, _, window, cx| {
-                                this.zoom = this.initial_zoom;
-                                this.pin_opacity = 1.0;
-                                this.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(bar_divider(t))
-                        // Group 6: Finish (Drag-out, Save & Primary Copy)
-                        .child(toolbar_button(
-                            t,
-                            "drag-file.svg",
-                            false,
-                            false,
-                            ButtonTone::Default,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.begin_drag_out(window, cx);
-                            }),
-                        ))
+                        .child(bar_divider(t, 18.0))
+                        // Finish: Save & Primary Copy CTA
                         .child(toolbar_button(
                             t,
                             "document-save.svg",
@@ -2927,16 +2842,43 @@ impl Render for EditorView {
                                 this.save_and_quit(window, cx);
                             }),
                         ))
-                        .child(toolbar_button(
-                            t,
-                            "edit-copy.svg",
-                            false,
-                            false,
-                            ButtonTone::Primary,
-                            cx.listener(|this, _, window, cx| {
-                                this.copy_and_quit(window, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .h(px(34.0))
+                                .px(px(11.0))
+                                .rounded(px(8.0))
+                                .bg(t.primary_pill_bg())
+                                .shadow(t.accent_cta_shadows())
+                                .hover({
+                                    let hover_bg = t.primary_pill_hover_bg();
+                                    move |s| s.bg(hover_bg)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.copy_and_quit(window, cx);
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("edit-copy.svg")
+                                        .size(px(15.0))
+                                        .text_color(rgb(0xffffff)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .whitespace_nowrap()
+                                        .child("复制"),
+                                ),
+                        ),
                 )
             })
             // Top-right Floating HUD Capsule (collapses to 28x28 unlock badge during click-through lock)
@@ -3365,11 +3307,6 @@ fn ctx_menu_item(
 enum ButtonTone {
     Default,
     Save,
-    Primary,
-}
-
-fn bar_divider(t: &StudioTheme) -> impl IntoElement {
-    div().w(px(1.0)).h(px(18.0)).mx(px(2.0)).bg(t.hairline())
 }
 
 fn studio_chip(
@@ -3414,40 +3351,6 @@ fn studio_chip_owned(
         .child(label)
 }
 
-fn sub_icon_toggle(
-    t: &StudioTheme,
-    icon: &'static str,
-    active: bool,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    div()
-        .size(px(28.0))
-        .rounded(px(7.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .bg(if active {
-            theme::with_alpha(t.accent, 0.14)
-        } else {
-            rgba(0x00000000).into()
-        })
-        .border_1()
-        .border_color(if active {
-            theme::with_alpha(t.accent, 0.45)
-        } else {
-            rgba(0x00000000).into()
-        })
-        .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(svg().path(icon).size(px(18.0)).text_color(if active {
-            rgb(t.accent)
-        } else {
-            rgb(t.text_primary)
-        }))
-}
-
 fn toolbar_button(
     t: &StudioTheme,
     icon_name: &'static str,
@@ -3462,12 +3365,10 @@ fn toolbar_button(
         rgb(t.accent).into()
     } else {
         match tone {
-            ButtonTone::Primary => rgb(0xffffff).into(),
             ButtonTone::Save => rgb(t.success).into(),
             ButtonTone::Default => rgb(t.text_primary).into(),
         }
     };
-    let primary_hover = t.primary_pill_hover_bg();
     let save_hover = theme::with_alpha(t.success, 0.22);
     let default_hover = t.ctl_hover();
 
@@ -3486,7 +3387,6 @@ fn toolbar_button(
             .border_color(theme::with_alpha(t.accent, 0.42))
     } else {
         match tone {
-            ButtonTone::Primary => base.bg(t.primary_pill_bg()).shadow(t.accent_cta_shadows()),
             ButtonTone::Save => base
                 .bg(theme::with_alpha(t.success, 0.13))
                 .border_1()
@@ -3499,7 +3399,6 @@ fn toolbar_button(
         .when(!is_disabled, |this| {
             this.cursor_pointer()
                 .hover(move |s| match tone {
-                    ButtonTone::Primary => s.bg(primary_hover),
                     ButtonTone::Save => s.bg(save_hover),
                     ButtonTone::Default => s.bg(default_hover),
                 })

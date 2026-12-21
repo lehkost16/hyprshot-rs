@@ -1,3 +1,4 @@
+pub mod annotation_bar;
 pub mod editor_view;
 pub mod hub_view;
 pub mod layout;

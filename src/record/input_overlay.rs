@@ -1,9 +1,10 @@
 //! Native Wayland click-through keystroke & mouse overlay for screen recording.
 //!
-//! Reads standard Linux `evdev` events (`/dev/input/event*`) when the current user
-//! has permission (`input` group) and renders crisp high-DPI keycaps and a vector
-//! mouse indicator onto a compact `zwlr_layer_shell_v1` surface inside the recording
-//! region so both `wl-screenrec` and the built-in `record-worker` capture it cleanly.
+//! Uses the standard Wayland `ext-image-copy-capture-v1` cursor session protocol
+//! (`ext_image_copy_capture_cursor_session_v1`) for compositor-agnostic, event-driven
+//! cursor coordinates across mice, touchpads, and tablets, paired with Linux `evdev`
+//! (`/dev/input/event*`) for global keystrokes and click ripples. Renders onto a
+//! click-through `zwlr_layer_shell_v1` surface inside the recording region.
 
 use anyhow::{Context, Result};
 use hyshot_editor::{InputOverlayFrame, render_input_overlay_frame};
@@ -16,15 +17,31 @@ use wayland_client::protocol::{
     wl_buffer::WlBuffer,
     wl_compositor::WlCompositor,
     wl_output::WlOutput,
+    wl_pointer::WlPointer,
     wl_region::WlRegion,
     wl_registry::WlRegistry,
+    wl_seat::{self, Capability, WlSeat},
     wl_shm::{self, WlShm},
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::ext::{
+    image_capture_source::v1::client::{
+        ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+    },
+    image_copy_capture::v1::client::{
+        ext_image_copy_capture_cursor_session_v1::{self, ExtImageCopyCaptureCursorSessionV1},
+        ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+    },
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
@@ -33,8 +50,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 pub use super::input_tracker::InputOverlayOptions;
 use super::input_tracker::{
-    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_KEY, InputSignal, InputStateTracker, KEY_A, KEY_ENTER,
-    KEY_SPACE, compute_overlay_box,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TOUCH, EV_KEY, InputSignal, InputStateTracker, KEY_A,
+    KEY_ENTER, KEY_SPACE,
 };
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -118,7 +135,8 @@ fn open_evdev_device(path: &std::path::Path) -> Option<OwnedFd> {
         || (test_bit(&key_bits, KEY_ENTER as usize) && test_bit(&key_bits, KEY_SPACE as usize));
     let has_mouse = test_bit(&key_bits, BTN_LEFT as usize)
         || test_bit(&key_bits, BTN_RIGHT as usize)
-        || test_bit(&key_bits, BTN_MIDDLE as usize);
+        || test_bit(&key_bits, BTN_MIDDLE as usize)
+        || test_bit(&key_bits, BTN_TOUCH as usize);
     if has_keyboard || has_mouse {
         Some(owned)
     } else {
@@ -163,6 +181,7 @@ struct OutputEntry {
     output: WlOutput,
     name: Option<String>,
     scale: i32,
+    logical_size: Option<(i32, i32)>,
 }
 
 struct WaylandState {
@@ -170,9 +189,20 @@ struct WaylandState {
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
     viewporter: Option<WpViewporter>,
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
     outputs: Vec<OutputEntry>,
     configured: bool,
     closed: bool,
+    cursor_on_output: bool,
+    cursor_left: bool,
+    /// Cursor positions received from `ext_image_copy_capture_cursor_session_v1`
+    /// since the last event-loop drain.
+    pending_cursor_positions: Vec<(i32, i32)>,
+    debug: bool,
 }
 
 impl Dispatch<WlRegistry, ()> for WaylandState {
@@ -203,6 +233,18 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_mgr = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.source_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.capture_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 "wl_output" => {
                     let idx = state.outputs.len();
                     let output =
@@ -211,10 +253,68 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         output,
                         name: None,
                         scale: 1,
+                        logical_size: None,
                     });
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+            && caps.contains(Capability::Pointer)
+            && state.pointer.is_none()
+        {
+            state.pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ExtImageCopyCaptureCursorSessionV1,
+        event: ext_image_copy_capture_cursor_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_cursor_session_v1::Event::Enter => {
+                state.cursor_on_output = true;
+                if state.debug {
+                    eprintln!("input-overlay: cursor-session enter");
+                }
+            }
+            ext_image_copy_capture_cursor_session_v1::Event::Leave => {
+                state.cursor_on_output = false;
+                state.cursor_left = true;
+                if state.debug {
+                    eprintln!("input-overlay: cursor-session leave");
+                }
+            }
+            ext_image_copy_capture_cursor_session_v1::Event::Position { x, y } => {
+                state.cursor_on_output = true;
+                state.cursor_left = false;
+                state.pending_cursor_positions.push((x, y));
+                if state.debug {
+                    eprintln!("input-overlay: cursor-session pos=({x},{y})");
+                }
+            }
+            ext_image_copy_capture_cursor_session_v1::Event::Hotspot { .. } => {}
+            _ => {}
         }
     }
 }
@@ -267,15 +367,43 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for WaylandState {
     }
 }
 
+impl Dispatch<ZxdgOutputV1, OutputKey> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        data: &OutputKey,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(entry) = state.outputs.get_mut(data.0) {
+            match event {
+                zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
+                    entry.logical_size = Some((width, height));
+                }
+                zxdg_output_v1::Event::Name { name } if entry.name.is_none() => {
+                    entry.name = Some(name);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 wayland_client::delegate_noop!(WaylandState: ignore WlCompositor);
 wayland_client::delegate_noop!(WaylandState: ignore WlShm);
 wayland_client::delegate_noop!(WaylandState: ignore WlShmPool);
 wayland_client::delegate_noop!(WaylandState: ignore WlSurface);
 wayland_client::delegate_noop!(WaylandState: ignore WlBuffer);
 wayland_client::delegate_noop!(WaylandState: ignore WlRegion);
+wayland_client::delegate_noop!(WaylandState: ignore WlPointer);
 wayland_client::delegate_noop!(WaylandState: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(WaylandState: ignore WpViewporter);
 wayland_client::delegate_noop!(WaylandState: ignore WpViewport);
+wayland_client::delegate_noop!(WaylandState: ignore ZxdgOutputManagerV1);
+wayland_client::delegate_noop!(WaylandState: ignore ExtOutputImageCaptureSourceManagerV1);
+wayland_client::delegate_noop!(WaylandState: ignore ExtImageCaptureSourceV1);
+wayland_client::delegate_noop!(WaylandState: ignore ExtImageCopyCaptureManagerV1);
 
 struct ShmSlot {
     buffer: WlBuffer,
@@ -309,13 +437,57 @@ fn create_shm_slot(
     })
 }
 
+/// Maps `ext_image_copy_capture_cursor_session_v1::position` coordinates into
+/// recording-selection local logical coordinates.
+///
+/// The Wayland spec defines `position` in transformed buffer pixels (`divisor = scale`),
+/// while some compositor versions currently emit output-local logical pixels (`divisor = 1.0`);
+/// if a coordinate ever exceeds the output's logical size, the mapper auto-upgrades to `scale`.
+struct CursorCoordMapper {
+    divisor: f32,
+    effective_scale: f32,
+    output_logical_size: Option<(i32, i32)>,
+    margin_left: f32,
+    margin_top: f32,
+}
+
+impl CursorCoordMapper {
+    fn new(
+        effective_scale: f32,
+        output_logical_size: Option<(i32, i32)>,
+        margin_left: i32,
+        margin_top: i32,
+        starts_logical: bool,
+    ) -> Self {
+        let scale = effective_scale.clamp(1.0, 4.0);
+        Self {
+            divisor: if starts_logical { 1.0 } else { scale },
+            effective_scale: scale,
+            output_logical_size,
+            margin_left: margin_left as f32,
+            margin_top: margin_top as f32,
+        }
+    }
+
+    fn map(&mut self, x: i32, y: i32) -> (f32, f32) {
+        if self.divisor <= 1.01
+            && self.effective_scale > 1.01
+            && let Some((ow, oh)) = self.output_logical_size
+            && (x > ow + 4 || y > oh + 4)
+        {
+            self.divisor = self.effective_scale;
+        }
+        (
+            (x as f32) / self.divisor - self.margin_left,
+            (y as f32) / self.divisor - self.margin_top,
+        )
+    }
+}
+
 pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     install_signal_handlers();
 
     let mut devices = scan_input_devices();
-    if devices.is_empty() {
-        anyhow::bail!("无法读取 /dev/input/event* 设备（请确认用户已在 input 组中）");
-    }
 
     let conn = Connection::connect_to_env().context("Failed to connect to Wayland")?;
     let mut event_queue = conn.new_event_queue();
@@ -327,11 +499,34 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
         shm: None,
         layer_shell: None,
         viewporter: None,
+        xdg_output_mgr: None,
+        seat: None,
+        pointer: None,
+        source_mgr: None,
+        capture_mgr: None,
         outputs: Vec::new(),
         configured: false,
         closed: false,
+        cursor_on_output: false,
+        cursor_left: false,
+        pending_cursor_positions: Vec::new(),
+        debug: options.debug,
     };
     event_queue.roundtrip(&mut state)?;
+    // Query `zxdg_output_v1` logical sizes in the same second roundtrip that delivers `wl_output::name`
+    // and `wl_seat::capabilities`.
+    let _xdg_outputs: Vec<ZxdgOutputV1> = state
+        .xdg_output_mgr
+        .as_ref()
+        .map(|mgr| {
+            state
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(idx, o)| mgr.get_xdg_output(&o.output, &qh, OutputKey(idx)))
+                .collect()
+        })
+        .unwrap_or_default();
     event_queue.roundtrip(&mut state)?;
 
     let compositor = state
@@ -344,21 +539,42 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
         .clone()
         .context("zwlr_layer_shell_v1 not available")?;
 
-    let (output_wl, output_scale_int) = state
+    let (output_wl, output_scale_int, output_logical_size) = state
         .outputs
         .iter()
         .find(|o| o.name.as_deref() == Some(options.monitor.as_str()))
         .or_else(|| state.outputs.first())
-        .map(|o| (o.output.clone(), o.scale.max(1)))
+        .map(|o| (o.output.clone(), o.scale.max(1), o.logical_size))
         .context("No Wayland outputs found")?;
 
-    let (margin_left, margin_top, logical_w, logical_h) = compute_overlay_box(
-        options.x - options.output_x,
-        options.y - options.output_y,
-        options.w,
-        options.h,
-        options.position,
-    );
+    // Standard Wayland `ext-image-copy-capture-v1` cursor session: compositor-agnostic,
+    // event-driven cursor coordinates across mice, touchpads, and tablets without IPC polling.
+    let (_cursor_source, _cursor_session) = match (
+        state.source_mgr.as_ref(),
+        state.capture_mgr.as_ref(),
+        state.pointer.as_ref(),
+    ) {
+        (Some(source_mgr), Some(capture_mgr), Some(pointer)) => {
+            let source = source_mgr.create_source(&output_wl, &qh, ());
+            let session = capture_mgr.create_pointer_cursor_session(&source, pointer, &qh, ());
+            (Some(source), Some(session))
+        }
+        _ => (None, None),
+    };
+    let has_wayland_cursor_session = _cursor_session.is_some();
+
+    if devices.is_empty() && !has_wayland_cursor_session {
+        anyhow::bail!(
+            "无法读取 /dev/input/event* 设备且合成器不支持 ext-image-copy-capture-v1 光标协议（请确认用户已在 input 组中）"
+        );
+    }
+
+    // Cover the entire recording selection so pointer trails & click ripples render at exact cursor positions
+    // while the keyboard-only capsule remains docked at the bottom.
+    let margin_left = (options.x - options.output_x).max(0);
+    let margin_top = (options.y - options.output_y).max(0);
+    let logical_w = options.w.max(64);
+    let logical_h = options.h.max(48);
 
     let surface = compositor.create_surface(&qh, ());
     let layer_surface = layer_shell.get_layer_surface(
@@ -408,12 +624,13 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
 
     if options.debug {
         eprintln!(
-            "input-overlay: monitor={} pos=({margin_left},{margin_top}) logical={}x{} phys={}x{} scale={render_scale} devices={}",
+            "input-overlay: monitor={} pos=({margin_left},{margin_top}) logical={}x{} phys={}x{} scale={render_scale} wayland_cursor={} devices={}",
             options.monitor,
             logical_w,
             logical_h,
             phys_w,
             phys_h,
+            has_wayland_cursor_session,
             devices.len()
         );
     }
@@ -431,15 +648,29 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     surface.commit();
     conn.flush().ok();
 
-    let mut tracker = InputStateTracker::new(options.position);
+    let mut tracker =
+        InputStateTracker::new_with_bounds(options.position, logical_w as f32, logical_h as f32);
+    let mut coord_mapper = CursorCoordMapper::new(
+        effective_scale as f32,
+        output_logical_size,
+        margin_left,
+        margin_top,
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+    );
     let mut last_rendered: Option<InputOverlayFrame> = Some(InputOverlayFrame {
-        keycaps: Vec::new(),
-        mouse: None,
-        opacity: 0.0,
         align: options.position,
+        ..Default::default()
     });
+    let mut last_commit = Instant::now() - Duration::from_secs(1);
     let mut last_rescan = Instant::now();
     let mut raw_buf = [LinuxInputEvent::default(); 64];
+
+    // Drain any initial cursor position delivered during the configure roundtrip.
+    let init_now = Instant::now();
+    for (px, py) in state.pending_cursor_positions.drain(..) {
+        let (lx, ly) = coord_mapper.map(px, py);
+        tracker.handle(InputSignal::CursorMove { x: lx, y: ly }, init_now);
+    }
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) && !state.closed {
         let now = Instant::now();
@@ -496,6 +727,21 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
 
         let ev_now = Instant::now();
         let mut need_rescan = false;
+        let mut urgent_redraw = false;
+        let mut pending_rel_dx = 0.0f32;
+        let mut pending_rel_dy = 0.0f32;
+        let mut pending_mouse_events: Vec<InputSignal> = Vec::new();
+
+        // Feed standard Wayland cursor-session positions first so clicks below align with the exact hotspot.
+        if state.cursor_left {
+            state.cursor_left = false;
+            tracker.handle(InputSignal::CursorLeave, ev_now);
+        }
+        for (px, py) in state.pending_cursor_positions.drain(..) {
+            let (lx, ly) = coord_mapper.map(px, py);
+            tracker.handle(InputSignal::CursorMove { x: lx, y: ly }, ev_now);
+        }
+
         for (idx, (_, fd)) in devices.iter().enumerate() {
             let revents = pfds[wl_offset + idx].revents;
             if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -525,10 +771,41 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                 let count = (n as usize) / std::mem::size_of::<LinuxInputEvent>();
                 for ev in &raw_buf[..count] {
                     if let Some(sig) = InputSignal::from_raw_evdev(ev.type_, ev.code, ev.value) {
-                        tracker.handle(sig, ev_now);
+                        match sig {
+                            InputSignal::CursorMoveRel { dx, dy } => {
+                                pending_rel_dx += dx;
+                                pending_rel_dy += dy;
+                            }
+                            InputSignal::PointerActivityHint => {}
+                            InputSignal::MousePress(_)
+                            | InputSignal::MouseRelease(_)
+                            | InputSignal::TouchDown
+                            | InputSignal::TouchUp => {
+                                urgent_redraw = true;
+                                pending_mouse_events.push(sig);
+                            }
+                            other => {
+                                urgent_redraw = true;
+                                tracker.handle(other, ev_now);
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        // Only use evdev relative deltas when the compositor lacks `ext-image-copy-capture-v1`.
+        if !has_wayland_cursor_session && (pending_rel_dx != 0.0 || pending_rel_dy != 0.0) {
+            tracker.handle(
+                InputSignal::CursorMoveRel {
+                    dx: pending_rel_dx,
+                    dy: pending_rel_dy,
+                },
+                ev_now,
+            );
+        }
+        for sig in pending_mouse_events {
+            tracker.handle(sig, ev_now);
         }
 
         // Periodically rescan for hot-plugged Bluetooth/USB keyboards or mice.
@@ -542,11 +819,19 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
 
         let frame = tracker.build_frame(ev_now);
         let unchanged = last_rendered.as_ref().is_some_and(|prev| {
-            prev.keycaps == frame.keycaps
-                && prev.mouse == frame.mouse
-                && (prev.opacity - frame.opacity).abs() < 0.015
+            (prev.is_empty() && frame.is_empty())
+                || (prev.keycaps == frame.keycaps
+                    && (prev.opacity - frame.opacity).abs() < 0.015
+                    && prev.trail.len() < 2
+                    && frame.trail.len() < 2
+                    && prev.ripples.is_empty()
+                    && frame.ripples.is_empty()
+                    && prev.cursor_hold == frame.cursor_hold)
         });
-        if !unchanged {
+        // Pace high-poll-rate (1000Hz) mouse redraws to ~60Hz while flushing clicks/keys immediately.
+        let frame_due = urgent_redraw
+            || ev_now.saturating_duration_since(last_commit) >= Duration::from_millis(16);
+        if !unchanged && frame_due {
             slot_idx = 1 - slot_idx;
             let bytes =
                 render_input_overlay_frame(&frame, phys_w as u32, phys_h as u32, render_scale);
@@ -560,9 +845,29 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                     break;
                 }
             }
+            last_commit = ev_now;
             last_rendered = Some(frame);
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_coord_mapper_handles_spec_buffer_pixels_and_auto_upgrades_logical_quirk() {
+        // Spec-compliant compositor at 1.25x sends transformed buffer pixels (1250 -> 1000 logical).
+        let mut spec = CursorCoordMapper::new(1.25, Some((2048, 1280)), 100, 50, false);
+        assert_eq!(spec.map(1250, 625), (900.0, 450.0));
+
+        // Compositor emitting logical coordinates maps 1:1, and auto-switches to 1.25x if upstream
+        // starts emitting buffer coordinates exceeding logical output bounds.
+        let mut quirky = CursorCoordMapper::new(1.25, Some((2048, 1280)), 100, 50, true);
+        assert_eq!(quirky.map(783, 936), (683.0, 886.0));
+        assert_eq!(quirky.map(2500, 1000), (1900.0, 750.0));
+        assert_eq!(quirky.map(1250, 625), (900.0, 450.0));
+    }
 }

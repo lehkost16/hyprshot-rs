@@ -97,6 +97,10 @@ pub struct ExternalToolConfig {
     pub command: String,
 }
 
+fn is_default_longshot_direction(value: &String) -> bool {
+    value == "auto"
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LongshotConfig {
@@ -105,6 +109,8 @@ pub struct LongshotConfig {
     pub max_skip: usize,
     pub target_overlap: f32,
     pub after_save: String,
+    #[serde(skip_serializing_if = "is_default_longshot_direction")]
+    pub direction: String,
 }
 
 fn is_default_keys_position(value: &String) -> bool {
@@ -159,6 +165,10 @@ pub fn normalize_longshot_after_save(value: &str) -> String {
     hyshot_editor::normalize_longshot_after_save_key(value).to_string()
 }
 
+pub fn normalize_longshot_direction(value: &str) -> String {
+    hyshot_editor::normalize_longshot_direction_key(value).to_string()
+}
+
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
@@ -181,6 +191,7 @@ impl Default for LongshotConfig {
             max_skip: 6,
             target_overlap: 0.30,
             after_save: "save".to_string(),
+            direction: "auto".to_string(),
         }
     }
 }
@@ -412,6 +423,7 @@ impl Config {
         config.record.sanitize();
         config.ocr.sanitize();
         config.longshot.after_save = normalize_longshot_after_save(&config.longshot.after_save);
+        config.longshot.direction = normalize_longshot_direction(&config.longshot.direction);
         // Clamp longshot thresholds on load so invalid user edits never fail post-scroll.
         let ls_defaults = LongshotConfig::default();
         config.longshot.fps = config.longshot.fps.clamp(2, 60);

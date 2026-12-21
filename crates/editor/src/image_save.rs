@@ -192,8 +192,13 @@ fn local_calendar_now() -> (i32, u32, u32, u32, u32, u32, u32) {
     let secs = dur.as_secs() as libc::time_t;
     let millis = dur.subsec_millis();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
-    if res.is_null() {
+    #[cfg(unix)]
+    let ok = !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null();
+    #[cfg(windows)]
+    let ok = unsafe { localtime_s(&mut tm, &secs) } == 0;
+    #[cfg(not(any(unix, windows)))]
+    let ok = false;
+    if !ok {
         return (1970, 1, 1, 0, 0, 0, millis);
     }
     (
@@ -205,6 +210,11 @@ fn local_calendar_now() -> (i32, u32, u32, u32, u32, u32, u32) {
         tm.tm_sec.clamp(0, 59) as u32,
         millis,
     )
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn localtime_s(tm: *mut libc::tm, time: *const libc::time_t) -> libc::c_int;
 }
 
 #[cfg(test)]

@@ -168,12 +168,27 @@ pub fn run_smart_capture(mode: CaptureMode, debug: bool, config: &Config) -> Res
             spawn_pin_at_rect(&path, &image, rect, debug)
         }
         CaptureOutcome::Record(rect) => {
+            // Let the compositor finish unmapping `hyshot-capture` before recording Frame 1.
+            #[cfg(target_os = "linux")]
+            std::thread::sleep(std::time::Duration::from_millis(380));
             let geom_arg = format!("{},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
             spawn_detached_self(&["record", "--geometry", &geom_arg], None, debug)
         }
         CaptureOutcome::Longshot(rect) => {
+            #[cfg(target_os = "linux")]
+            std::thread::sleep(std::time::Duration::from_millis(380));
             let geom_arg = format!("{},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
-            spawn_detached_self(&["longshot", "--geometry", &geom_arg], None, debug)
+            spawn_detached_self(
+                &[
+                    "longshot",
+                    "--geometry",
+                    &geom_arg,
+                    "--direction",
+                    &config.longshot.direction,
+                ],
+                None,
+                debug,
+            )
         }
         CaptureOutcome::External { name, image, rect } => {
             let tool = config
@@ -240,6 +255,7 @@ fn to_capture_prefs(config: &Config) -> CaptureRuntimePrefs {
         record_after_save: config.record.after_save.clone(),
         longshot_fps: config.longshot.fps,
         longshot_after_save: config.longshot.after_save.clone(),
+        longshot_direction: config.longshot.direction.clone(),
     }
 }
 
@@ -264,6 +280,7 @@ fn apply_and_persist_capture_prefs(
     cfg.record.sanitize();
     cfg.longshot.fps = hyshot_editor::effective_longshot_fps(updated.longshot_fps);
     cfg.longshot.after_save = config::normalize_longshot_after_save(&updated.longshot_after_save);
+    cfg.longshot.direction = config::normalize_longshot_direction(&updated.longshot_direction);
     if let Err(err) = cfg.save() {
         eprintln!("Warning: failed to persist inline capture preferences: {err:#}");
     }

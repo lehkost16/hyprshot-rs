@@ -328,8 +328,6 @@ impl Render for OcrResultView {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(t.bg_canvas))
-            .border_1()
-            .border_color(t.hairline_strong())
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -359,8 +357,6 @@ impl Render for OcrResultView {
                     .w_full()
                     .px(px(20.0))
                     .bg(rgb(t.bg_sidebar))
-                    .border_b_1()
-                    .border_color(t.hairline())
                     .flex()
                     .items_center()
                     .justify_between()

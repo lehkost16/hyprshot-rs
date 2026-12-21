@@ -76,6 +76,7 @@ pub struct HubConfig {
     pub external: BTreeMap<String, HubExternalTool>,
     pub longshot_fps: u32,
     pub longshot_after_save: String,
+    pub longshot_direction: String,
     pub record_hide_cursor: bool,
     pub record_fps: u32,
     pub record_quality: String,

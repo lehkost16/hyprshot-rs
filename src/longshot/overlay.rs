@@ -17,67 +17,21 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-const PADDING: i32 = 5;
-const BORDER_THICK: i32 = 5;
+const OUTER_GAP: i32 = 3;
+const BORDER_THICK: i32 = 3;
+const PADDING: i32 = OUTER_GAP + BORDER_THICK;
 
-/// Border colour for the selection overlay, per capture kind.
-///
-/// Unified with Studio semantics: Rose for recording, Cyan-Teal for longshot,
-/// keeping channels balanced (`1..=254`) so the ring stays legible over both
-/// light and dark surfaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BorderColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-/// Screen recording border: soft rose matching Studio & floating pill.
-pub const BORDER_RECORD: BorderColor = BorderColor {
-    r: 228,
-    g: 86,
-    b: 73,
-};
-
-/// Long screenshot border: cyan-teal so both capture modes stay clearly distinct.
-pub const BORDER_LONGSHOT: BorderColor = BorderColor {
-    r: 16,
-    g: 136,
-    b: 188,
-};
-
-impl BorderColor {
-    /// Resolves a CLI kind string into its deterministic default border colour.
-    pub fn for_kind(kind: &str) -> Self {
-        match kind {
-            "longshot" => BORDER_LONGSHOT,
-            _ => BORDER_RECORD,
-        }
-    }
-
-    /// Resolves the active border colour from the detected desktop theme.
-    pub fn for_kind_desktop(kind: &str) -> Self {
-        let fallback = Self::for_kind(kind);
-        let theme = hyshot_editor::ui::theme::StudioTheme::detect();
-        if !theme.is_dark && theme.accent == hyshot_editor::ui::theme::ACCENT_BLUE {
-            return fallback;
-        }
-        let hex = match kind {
-            "longshot" => theme.teal,
-            _ => theme.danger,
-        };
-        Self {
-            r: (((hex >> 16) & 0xFF) as u8).clamp(1, 254),
-            g: (((hex >> 8) & 0xFF) as u8).clamp(1, 254),
-            b: ((hex & 0xFF) as u8).clamp(1, 254),
-        }
-    }
-}
+pub use hyshot_editor::BorderColor;
+#[cfg(test)]
+use hyshot_editor::{BORDER_LONGSHOT, BORDER_RECORD};
 
 pub struct OverlayOptions {
     pub x: i32,
@@ -125,16 +79,14 @@ struct State {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    viewporter: Option<WpViewporter>,
     outputs: Vec<OutputEntry>,
-    surface: Option<SurfaceEntry>,
     configured: bool,
     configured_w: Option<u32>,
     configured_h: Option<u32>,
 }
 
-struct SurfaceEntry {
-    surface: WlSurface,
-    _layer_surface: ZwlrLayerSurfaceV1,
+struct ShmSlot {
     buffer: WlBuffer,
     _shm_file: std::fs::File,
     mmap: memmap2::MmapMut,
@@ -164,6 +116,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wp_viewporter" => {
+                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wl_output" => {
                     let idx = state.outputs.len();
@@ -264,6 +219,8 @@ wayland_client::delegate_noop!(State: ignore WlSurface);
 wayland_client::delegate_noop!(State: ignore WlBuffer);
 wayland_client::delegate_noop!(State: ignore WlRegion);
 wayland_client::delegate_noop!(State: ignore ZwlrLayerShellV1);
+wayland_client::delegate_noop!(State: ignore WpViewporter);
+wayland_client::delegate_noop!(State: ignore WpViewport);
 
 /// Geometry of the border ring, extracted so damage accounting and drawing
 /// always agree. No drawing behaviour depends on this being separate.
@@ -310,11 +267,14 @@ fn draw_selection_border(mmap: &mut [u8], target: BorderTarget, color: BorderCol
     }
 
     let radius = band as f32;
-    let corner_boost_len = (16.0 * target.scale).round() as i32;
-    let inner_x0 = (target.rect.x as f64 * target.scale).floor() as i32;
-    let inner_y0 = (target.rect.y as f64 * target.scale).floor() as i32;
-    let inner_x1 = ((target.rect.x + target.rect.w) as f64 * target.scale).ceil() as i32;
-    let inner_y1 = ((target.rect.y + target.rect.h) as f64 * target.scale).ceil() as i32;
+    let corner_boost_len = (14.0 * target.scale).round() as i32;
+    let gap_px = ((OUTER_GAP as f64) * target.scale).floor().max(1.0) as i32;
+    // Keep a transparent safety moat outside the capture rect so fractional compositor scaling
+    // or subpixel antialiasing can never bleed a single pixel of the border into captured frames.
+    let inner_x0 = (target.rect.x as f64 * target.scale).floor() as i32 - gap_px;
+    let inner_y0 = (target.rect.y as f64 * target.scale).floor() as i32 - gap_px;
+    let inner_x1 = ((target.rect.x + target.rect.w) as f64 * target.scale).ceil() as i32 + gap_px;
+    let inner_y1 = ((target.rect.y + target.rect.h) as f64 * target.scale).ceil() as i32 + gap_px;
 
     let write_pixel = |mmap: &mut [u8], x: i32, y: i32| {
         // Never paint inside the captured region even when the selection touches monitor edges.
@@ -402,6 +362,32 @@ fn draw_selection_border(mmap: &mut [u8], target: BorderTarget, color: BorderCol
     }
 }
 
+fn create_shm_slot(
+    shm: &WlShm,
+    qh: &QueueHandle<State>,
+    width: i32,
+    height: i32,
+) -> Result<ShmSlot> {
+    let stride = width * 4;
+    let size = (stride * height) as usize;
+    let shm_file = crate::screen_capture::create_shm_file(size)
+        .context("Failed to create memfd shm for overlay")?;
+    let mmap = unsafe { memmap2::MmapMut::map_mut(&shm_file).context("Failed to map shm")? };
+    let pool = shm.create_pool(
+        unsafe { BorrowedFd::borrow_raw(shm_file.as_raw_fd()) },
+        size as i32,
+        qh,
+        (),
+    );
+    let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    Ok(ShmSlot {
+        buffer,
+        _shm_file: shm_file,
+        mmap,
+    })
+}
+
 pub fn run_overlay(options: OverlayOptions) -> Result<()> {
     let conn = Connection::connect_to_env().context("Failed to connect to Wayland")?;
     let mut event_queue = conn.new_event_queue();
@@ -413,8 +399,8 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
         compositor: None,
         shm: None,
         layer_shell: None,
+        viewporter: None,
         outputs: Vec::new(),
-        surface: None,
         configured: false,
         configured_w: None,
         configured_h: None,
@@ -488,148 +474,82 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
         .roundtrip(&mut state)
         .context("Failed to configure overlay surface")?;
 
-    // The compositor configures the layer surface at logical pixel dimensions (e.g. 2048x1280).
-    // The buffer MUST match these logical dimensions exactly — if we provide a larger buffer
-    // (e.g. 2560x1600 physical) with buffer_scale=1, the compositor sees a 2560x1600 logical
-    // surface on a 2048x1280 configured surface and ignores the content.
-    //
-    // Correct approach: use logical dimensions as buffer size, draw at logical coords.
-    // The compositor handles upscaling to physical pixels internally (fractional scale).
-    let w_buf = state
+    let logical_w = state
         .configured_w
         .filter(|&w| w > 0)
         .map(|w| w as i32)
         .or_else(|| mode_width.map(|mw| if scale_int > 0 { mw / scale_int } else { mw }))
         .unwrap_or(1920);
-    let h_buf = state
+    let logical_h = state
         .configured_h
         .filter(|&h| h > 0)
         .map(|h| h as i32)
         .or_else(|| mode_height.map(|mh| if scale_int > 0 { mh / scale_int } else { mh }))
         .unwrap_or(1080);
 
+    // Use `wp_viewporter` 1:1 physical-pixel SHM buffers when available so fractional scales
+    // (1.25x / 1.5x) never trigger bilinear upscaling bleed into the capture region.
+    let effective_scale = if options.scale.is_finite() && options.scale >= 1.0 {
+        options.scale
+    } else {
+        scale_int as f64
+    };
+    let (_viewport, w_buf, h_buf, draw_scale) = if let Some(vp) = &state.viewporter {
+        let viewport = vp.get_viewport(&surface, &qh, ());
+        viewport.set_destination(logical_w, logical_h);
+        let pw = ((logical_w as f64) * effective_scale).round().max(1.0) as i32;
+        let ph = ((logical_h as f64) * effective_scale).round().max(1.0) as i32;
+        (Some(viewport), pw, ph, effective_scale)
+    } else {
+        (None, logical_w, logical_h, 1.0)
+    };
+
     if options.debug {
         let _ = std::fs::write(
             crate::utils::runtime_state_path("overlay-debug.log"),
             format!(
-                "buf={w_buf}x{h_buf} mode={:?}x{:?} scale_int={scale_int} logical_scale={} rx={} ry={} w={} h={}\n",
-                mode_width, mode_height, options.scale, rect.x, rect.y, rect.w, rect.h
+                "logical={logical_w}x{logical_h} buf={w_buf}x{h_buf} draw_scale={draw_scale} mode={:?}x{:?} rx={} ry={} w={} h={}\n",
+                mode_width, mode_height, rect.x, rect.y, rect.w, rect.h
             ),
         );
     }
 
-    let stride = w_buf * 4;
-    let size = (stride * h_buf) as usize;
+    let slot = create_shm_slot(&shm, &qh, w_buf, h_buf)?;
+    let mut slots = [slot, create_shm_slot(&shm, &qh, w_buf, h_buf)?];
+    let mut slot_idx = 0usize;
 
-    // Create memfd-backed SHM buffer so SIGTERM termination never leaks /tmp files.
-    let shm_file = crate::screen_capture::create_shm_file(size)
-        .context("Failed to create memfd shm for overlay")?;
-    let mmap = unsafe { memmap2::MmapMut::map_mut(&shm_file).context("Failed to map shm")? };
+    let target = BorderTarget {
+        surface_w: w_buf,
+        surface_h: h_buf,
+        rect,
+        scale: draw_scale,
+    };
 
-    let pool = shm.create_pool(
-        unsafe { BorrowedFd::borrow_raw(shm_file.as_raw_fd()) },
-        size as i32,
-        &qh,
-        (),
-    );
-    let buffer = pool.create_buffer(0, w_buf, h_buf, stride, wl_shm::Format::Argb8888, &qh, ());
-    pool.destroy();
-
-    // buffer_scale stays at 1 (default) — buffer is in logical pixels
-    // compositor upscales to physical internally
-
-    state.surface = Some(SurfaceEntry {
-        surface,
-        _layer_surface: layer_surface,
-        buffer,
-        _shm_file: shm_file,
-        mmap,
-    });
-
-    let surface_entry = state.surface.as_mut().unwrap();
-    // Draw the border once at full opacity to populate the buffer cleanly
-    // before the first commit — avoids race between compositor read and our write
-    draw_selection_border(
-        &mut surface_entry.mmap,
-        BorderTarget {
-            surface_w: w_buf,
-            surface_h: h_buf,
-            rect,
-            scale: 1.0,
-        },
-        options.color,
-        255,
-    );
-    surface_entry
-        .surface
-        .attach(Some(&surface_entry.buffer), 0, 0);
-    surface_entry.surface.damage_buffer(0, 0, w_buf, h_buf);
-    surface_entry.surface.commit();
+    // Draw once onto a crisp steady frame; static border never causes 10Hz flicker or encoder churn.
+    draw_selection_border(&mut slots[slot_idx].mmap, target, options.color, 232);
+    surface.attach(Some(&slots[slot_idx].buffer), 0, 0);
+    surface.damage_buffer(0, 0, w_buf, h_buf);
+    surface.commit();
     conn.flush().ok();
 
-    // Animation loop: update alpha in border pixels only (no full clear = no race condition)
-    let start_time = std::time::Instant::now();
+    let _keep_alive = (&layer_surface, &mut slots, &mut slot_idx);
     loop {
-        let elapsed = start_time.elapsed().as_secs_f32();
-        // Calm pulse between ~145 and 255 so the active frame always reads clearly.
-        let alpha = (((elapsed * 2.0 * std::f32::consts::PI * 1.4).sin() + 1.0) * 0.5 * 110.0
-            + 145.0) as u8;
-
-        let surface_entry = state.surface.as_mut().unwrap();
-        let target = BorderTarget {
-            surface_w: w_buf,
-            surface_h: h_buf,
-            rect,
-            scale: 1.0,
-        };
-        draw_selection_border(&mut surface_entry.mmap, target, options.color, alpha);
-
-        // Damage only the border ring. The selection interior is transparent,
-        // so declaring full-surface damage made the compositor re-blend an
-        // entire fullscreen layer every frame — that is what made pointer
-        // motion stutter while picking a region.
-        if let Some(geo) = border_geometry(&target) {
-            let span_x = geo.right - geo.left;
-            let span_y = geo.bottom - geo.top;
-            let band = geo.thick.min(span_x).min(span_y);
-            if band > 0 {
-                surface_entry
-                    .surface
-                    .damage_buffer(geo.left, geo.top, span_x, band);
-                surface_entry
-                    .surface
-                    .damage_buffer(geo.left, geo.bottom - band, span_x, band);
-                surface_entry
-                    .surface
-                    .damage_buffer(geo.left, geo.top, band, span_y);
-                surface_entry
-                    .surface
-                    .damage_buffer(geo.right - band, geo.top, band, span_y);
-            }
-        }
-        surface_entry.surface.commit();
-        if conn.flush().is_err() {
-            break;
-        }
-
-        // Non-blocking socket read so compositor Closed / disconnect events exit cleanly.
         if let Some(guard) = conn.prepare_read() {
             let mut pfd = libc::pollfd {
                 fd: guard.connection_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
             if ready > 0 && guard.read().is_err() {
                 break;
             }
+        } else {
+            thread::sleep(Duration::from_millis(100));
         }
         if event_queue.dispatch_pending(&mut state).is_err() || !state.configured {
             break;
         }
-
-        // ~10 FPS is plenty for a breathing outline.
-        thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
@@ -780,9 +700,35 @@ mod tests {
                 assert_eq!(alpha, 0, "border bled into capture rect at ({x},{y})");
             }
         }
-        // Outside right/bottom edges still render the border ring.
-        let right_edge_alpha = buf[((150 * t.surface_w + 402) * 4 + 3) as usize];
+        // Outside right/bottom edges beyond the 3px safety gap render the border ring cleanly.
+        let right_edge_alpha = buf[((150 * t.surface_w + 404) * 4 + 3) as usize];
         assert!(right_edge_alpha > 0, "outer right border should be drawn");
+        let moat_alpha = buf[((150 * t.surface_w + 401) * 4 + 3) as usize];
+        assert_eq!(moat_alpha, 0, "3px safety moat must stay transparent");
+    }
+
+    #[test]
+    fn fractional_scale_border_keeps_transparent_moat_outside_capture_rect() {
+        let t = BorderTarget {
+            surface_w: 2560,
+            surface_h: 1600,
+            rect: Rect {
+                x: 200,
+                y: 120,
+                w: 400,
+                h: 300,
+            },
+            scale: 1.25,
+        };
+        let mut buf = vec![0u8; (t.surface_w * t.surface_h * 4) as usize];
+        draw_selection_border(&mut buf, t, BORDER_LONGSHOT, 232);
+        // Physical capture rect: x=[250, 750), y=[150, 525). Ensure a 3px physical moat stays clear.
+        for x in 248..752 {
+            assert_eq!(buf[((148 * t.surface_w + x) * 4 + 3) as usize], 0);
+            assert_eq!(buf[((526 * t.surface_w + x) * 4 + 3) as usize], 0);
+        }
+        // Outside ring still draws crisp non-zero pixels.
+        assert!(buf[((300 * t.surface_w + 755) * 4 + 3) as usize] > 0);
     }
 
     #[test]

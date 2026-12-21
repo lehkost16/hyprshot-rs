@@ -230,8 +230,9 @@ fn run_layer_countdown(seconds: u32) -> Result<bool> {
     }
     pool.destroy();
     surface.destroy();
+    // Wait past compositor `layersOut` animation (~350ms) so the fading badge never enters the capture.
     let _ = queue.roundtrip(&mut state);
-    std::thread::sleep(Duration::from_millis(24));
+    std::thread::sleep(Duration::from_millis(380));
     Ok(!cancelled)
 }
 

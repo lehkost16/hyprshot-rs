@@ -13,6 +13,9 @@ pub mod overlay;
 #[cfg(target_os = "macos")]
 #[path = "../macos/overlay.rs"]
 pub mod overlay;
+#[cfg(target_os = "windows")]
+#[path = "../windows/overlay.rs"]
+pub mod overlay;
 pub mod stitcher;
 pub mod worker;
 
@@ -129,11 +132,21 @@ pub fn handle_longshot(
                     eprintln!("Longshot saved, but clipboard copy failed: {error:#}");
                 }
 
-                // Send success notification
-                if !silent {
+                // Only notify when remaining silent in background; opening editor/viewer is immediate feedback.
+                if !silent && !needs_edit && !after_save.eq_ignore_ascii_case("open") {
+                    let out_path = Path::new(&state.output_path);
+                    let file_name = out_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(state.output_path.as_str());
+                    let body = if after_save.eq_ignore_ascii_case("copy") {
+                        format!("{file_name} · 已复制到剪贴板")
+                    } else {
+                        file_name.to_string()
+                    };
                     crate::save::spawn_notification_with_actions(
-                        "长截图已生成".to_string(),
-                        format!("图片已保存至: {}", state.output_path),
+                        "长截图已存入画廊".to_string(),
+                        body,
                         state.output_path.clone(),
                         notif_timeout,
                         std::path::PathBuf::from(&state.output_path),
@@ -163,7 +176,7 @@ pub fn handle_longshot(
 
                 if !silent {
                     let _ = Notification::new()
-                        .summary("Longshot 拼接失败")
+                        .summary("长截图拼接失败")
                         .body(&err.to_string())
                         .timeout(notif_timeout as i32)
                         .appname("Hyshot")
@@ -222,12 +235,15 @@ pub fn handle_longshot(
             );
         }
 
+        let direction =
+            stitcher::LongshotDirection::from_str_lossy(&effective_config.longshot.direction);
         let live_cmd = build_longshot_worker_command(
             &output_path,
             &status_file,
             &geometry,
             &monitor_info,
             max_fps,
+            direction,
             debug,
         )?;
         let capture = crate::capture_session::StartedCapture::start(
@@ -265,16 +281,7 @@ pub fn handle_longshot(
             let _ = capture_session::write_state(&state_file, &state);
         }
 
-        // Send starting notification
-        if !silent {
-            let _ = Notification::new()
-                .summary("长截图进行中")
-                .body("向下匀速滚动，再次触发快捷键或点击控制条完成")
-                .timeout(notif_timeout as i32)
-                .appname("Hyshot")
-                .show();
-        }
-
+        let _ = direction;
         Ok(())
     }
 }
@@ -285,6 +292,7 @@ fn build_longshot_worker_command(
     geometry: &crate::geometry::Geometry,
     monitor: &crate::compositor::MonitorInfo,
     fps: u32,
+    direction: stitcher::LongshotDirection,
     debug: bool,
 ) -> Result<Command> {
     let exe = std::env::current_exe().context("Cannot resolve hyshot executable")?;
@@ -313,14 +321,16 @@ fn build_longshot_worker_command(
         .arg("--oh")
         .arg(monitor.height.to_string())
         .arg("--fps")
-        .arg(fps.to_string());
+        .arg(fps.to_string())
+        .arg("--direction")
+        .arg(direction.as_str());
     if debug {
         cmd.arg("--debug");
     }
     Ok(cmd)
 }
 
-pub fn abort_longshot(silent: bool, notif_timeout: u32) -> Result<()> {
+pub fn abort_longshot() -> Result<()> {
     let state_file = state_file_path()?;
     let _lock = SessionLock::acquire(&state_file)?;
     if !state_file.exists() {
@@ -337,14 +347,6 @@ pub fn abort_longshot(silent: bool, notif_timeout: u32) -> Result<()> {
     }
     let _ = fs::remove_file(&state_file);
     let _ = capture_session::clear_journal(&state_file);
-    if !silent {
-        let _ = Notification::new()
-            .summary("已取消长截图")
-            .body("临时录制文件已清理")
-            .timeout(notif_timeout as i32)
-            .appname("Hyshot")
-            .show();
-    }
     Ok(())
 }
 

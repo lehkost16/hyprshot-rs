@@ -1,9 +1,12 @@
-//! High-DPI `tiny-skia` + `cosmic-text` renderer for the recording keystroke & mouse
-//! capsule overlay (`hyshot input-overlay`). Outputs premultiplied Wayland `ARGB8888`
-//! (`[B, G, R, A]` on little-endian) bytes ready to copy straight into an SHM buffer.
+//! High-DPI `tiny-skia` + `cosmic-text` renderer for the recording input overlay
+//! (`hyshot input-overlay`): smooth pointer motion trail + click ripple feedback
+//! anywhere in the recording region, plus a keyboard-only keycap capsule at the bottom.
+//! Outputs premultiplied Wayland `ARGB8888` (`[B, G, R, A]` on little-endian) bytes.
 
 use crate::renderer::{build_rounded_rect_path, measure_text_size, render_text_at};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 pub const INPUT_OVERLAY_LOGICAL_HEIGHT: u32 = 72;
 
@@ -49,50 +52,72 @@ pub enum MouseScrollDir {
     Right,
 }
 
-impl MouseScrollDir {
-    pub fn arrow(self) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickFeedbackKind {
+    Left,
+    Right,
+    Middle,
+}
+
+impl ClickFeedbackKind {
+    fn accent_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Up => "↑",
-            Self::Down => "↓",
-            Self::Left => "←",
-            Self::Right => "→",
+            Self::Left => (45, 110, 198),   // Calm Cerulean Ink
+            Self::Right => (138, 86, 172),  // Muted Plum Violet
+            Self::Middle => (22, 138, 123), // Jade Teal
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MouseOverlayState {
-    pub left: bool,
-    pub right: bool,
-    pub middle: bool,
-    pub side_back: bool,
-    pub side_fwd: bool,
-    pub scroll: Option<MouseScrollDir>,
-    pub click_count: u32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorTrailPoint {
+    /// Recording-region local logical coordinates.
+    pub x: f32,
+    pub y: f32,
+    /// Normalized age `0.0` (newest cursor head) .. `1.0` (faded tail).
+    pub age: f32,
 }
 
-impl MouseOverlayState {
-    pub fn has_any_highlight(&self) -> bool {
-        self.left
-            || self.right
-            || self.middle
-            || self.side_back
-            || self.side_fwd
-            || self.scroll.is_some()
-    }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClickRipple {
+    pub x: f32,
+    pub y: f32,
+    pub kind: ClickFeedbackKind,
+    /// Normalized animation progress `0.0` (impact) .. `1.0` (dissipated).
+    pub progress: f32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorHighlight {
+    pub x: f32,
+    pub y: f32,
+    pub kind: ClickFeedbackKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct InputOverlayFrame {
     pub keycaps: Vec<KeycapItem>,
-    pub mouse: Option<MouseOverlayState>,
+    /// Independent opacity for the bottom keyboard-only capsule (`0.0..=1.0`).
     pub opacity: f32,
     pub align: KeyOverlayPosition,
+    /// Ordered oldest -> newest pointer samples in recording-local logical pixels.
+    pub trail: Vec<CursorTrailPoint>,
+    /// Expanding click ripple rings in recording-local logical pixels.
+    pub ripples: Vec<ClickRipple>,
+    /// Subtle held-button halo around the live cursor while dragging/pressing.
+    pub cursor_hold: Option<CursorHighlight>,
 }
 
 impl InputOverlayFrame {
+    pub fn has_visible_keys(&self) -> bool {
+        !self.keycaps.is_empty() && self.opacity > 0.005
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.opacity <= 0.005 || (self.keycaps.is_empty() && self.mouse.is_none())
+        !self.has_visible_keys()
+            && self.trail.len() < 2
+            && self.ripples.is_empty()
+            && self.cursor_hold.is_none()
     }
 }
 
@@ -104,7 +129,8 @@ struct MeasuredKeycap<'a> {
     cap_w: f32,
 }
 
-/// Renders the current input overlay state into premultiplied Wayland `ARGB8888` bytes.
+/// Renders pointer motion trail, click ripples, and the bottom keyboard-only keycap capsule
+/// into premultiplied Wayland `ARGB8888` (`[B, G, R, A]` on LE) bytes.
 pub fn render_input_overlay_frame(
     frame: &InputOverlayFrame,
     phys_w: u32,
@@ -122,8 +148,288 @@ pub fn render_input_overlay_frame(
     };
 
     let s = scale.clamp(1.0, 4.0);
+
+    // Layer 1: Smooth tapered mouse motion trail.
+    if frame.trail.len() >= 2 {
+        draw_cursor_trail(&mut pixmap, &frame.trail, s);
+    }
+
+    // Layer 2: Held mouse button press halo.
+    if let Some(hold) = frame.cursor_hold {
+        draw_cursor_hold(&mut pixmap, hold, s);
+    }
+
+    // Layer 3: Expanding click ripple feedback rings.
+    for ripple in &frame.ripples {
+        draw_click_ripple(&mut pixmap, *ripple, s);
+    }
+
+    // Layer 4: Keyboard-only keycap capsule docked near the bottom of the recording area.
+    if frame.has_visible_keys() {
+        draw_keyboard_capsule(&mut pixmap, frame, phys_w, phys_h, s);
+    }
+
+    pixmap_to_wayland_argb8888(&pixmap)
+}
+
+/// Subdivides raw pointer samples using quadratic midpoint smoothing so fast sweeps
+/// render as a continuous calligraphic ribbon without polygonal joints.
+fn build_smooth_trail_samples(trail: &[CursorTrailPoint]) -> Vec<CursorTrailPoint> {
+    let count = trail.len();
+    if count <= 2 {
+        return trail.to_vec();
+    }
+    const SUBSTEPS: usize = 3;
+    let mut out = Vec::with_capacity(count * SUBSTEPS);
+    out.push(trail[0]);
+    for i in 1..count - 1 {
+        let p_prev = trail[i - 1];
+        let p_curr = trail[i];
+        let p_next = trail[i + 1];
+        let m0 = CursorTrailPoint {
+            x: (p_prev.x + p_curr.x) * 0.5,
+            y: (p_prev.y + p_curr.y) * 0.5,
+            age: (p_prev.age + p_curr.age) * 0.5,
+        };
+        let m1 = CursorTrailPoint {
+            x: (p_curr.x + p_next.x) * 0.5,
+            y: (p_curr.y + p_next.y) * 0.5,
+            age: (p_curr.age + p_next.age) * 0.5,
+        };
+        for step in 1..=SUBSTEPS {
+            let t = step as f32 / SUBSTEPS as f32;
+            let inv = 1.0 - t;
+            out.push(CursorTrailPoint {
+                x: inv * inv * m0.x + 2.0 * inv * t * p_curr.x + t * t * m1.x,
+                y: inv * inv * m0.y + 2.0 * inv * t * p_curr.y + t * t * m1.y,
+                age: inv * inv * m0.age + 2.0 * inv * t * p_curr.age + t * t * m1.age,
+            });
+        }
+    }
+    out.push(trail[count - 1]);
+    out
+}
+
+fn draw_cursor_trail(pixmap: &mut Pixmap, trail: &[CursorTrailPoint], scale: f32) {
+    let samples = build_smooth_trail_samples(trail);
+    let count = samples.len();
+    if count < 2 {
+        return;
+    }
+
+    let (r, g, b) = ClickFeedbackKind::Left.accent_rgb();
+    let mut feather_paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    let mut body_paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    let mut stroke = Stroke {
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+
+    // Draw a single restrained feather + sleek cerulean ink ribbon (no harsh neon glow).
+    for i in 0..count - 1 {
+        let p0 = samples[i];
+        let p1 = samples[i + 1];
+        let seg_age = ((p0.age + p1.age) * 0.5).clamp(0.0, 1.0);
+        let freshness = (1.0 - seg_age).powf(1.85);
+        if freshness <= 0.03 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.x * scale, p0.y * scale);
+        pb.line_to(p1.x * scale, p1.y * scale);
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+
+        // Delicate ambient ink edge for crisp legibility over pure white UIs.
+        stroke.width = (1.6 + 3.4 * freshness) * scale;
+        let feather_a = (freshness * 34.0).round().clamp(1.0, 255.0) as u8;
+        feather_paint.set_color(Color::from_rgba8(24, 28, 36, feather_a));
+        pixmap.stroke_path(&path, &feather_paint, &stroke, Transform::identity(), None);
+
+        // Tapered translucent cerulean silk stroke.
+        stroke.width = (0.9 + 2.9 * freshness) * scale;
+        let body_a = (freshness * 142.0).round().clamp(1.0, 255.0) as u8;
+        body_paint.set_color(Color::from_rgba8(r, g, b, body_a));
+        pixmap.stroke_path(&path, &body_paint, &stroke, Transform::identity(), None);
+    }
+
+    // Subtle porcelain specular tip dot anchoring the head of the trail cleanly.
+    if let Some(head) = samples.last() {
+        let head_fresh = (1.0 - head.age.clamp(0.0, 1.0)).powf(1.5);
+        if head_fresh > 0.1 {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(head.x * scale, head.y * scale, 1.9 * scale);
+            if let Some(dot) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(
+                    248,
+                    250,
+                    252,
+                    (head_fresh * 170.0).round().clamp(0.0, 255.0) as u8,
+                ));
+                paint.anti_alias = true;
+                pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+fn draw_cursor_hold(pixmap: &mut Pixmap, hold: CursorHighlight, scale: f32) {
+    let cx = hold.x * scale;
+    let cy = hold.y * scale;
+    let (r, g, b) = hold.kind.accent_rgb();
+    let radius = 10.5 * scale;
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, radius);
+    if let Some(circle) = pb.finish() {
+        let mut fill = Paint::default();
+        fill.set_color(Color::from_rgba8(r, g, b, 28));
+        fill.anti_alias = true;
+        pixmap.fill_path(
+            &circle,
+            &fill,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+
+        let mut rim = Paint::default();
+        rim.set_color(Color::from_rgba8(r, g, b, 175));
+        rim.anti_alias = true;
+        let stroke = Stroke {
+            width: (1.4 * scale).max(1.1),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&circle, &rim, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_click_ripple(pixmap: &mut Pixmap, ripple: ClickRipple, scale: f32) {
+    let t = ripple.progress.clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return;
+    }
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let fade = (1.0 - t).powf(1.4);
+    let cx = ripple.x * scale;
+    let cy = ripple.y * scale;
+    let (r, g, b) = ripple.kind.accent_rgb();
+
+    // Subtle soft impact wash confined to the immediate press point.
+    if t < 0.45 {
+        let pulse_fade = 1.0 - (t / 0.45);
+        let fill_r = (4.5 + 7.5 * ease) * scale;
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, fill_r);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                r,
+                g,
+                b,
+                (pulse_fade * 58.0).round().clamp(0.0, 255.0) as u8,
+            ));
+            paint.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // Primary crisp expanding ring with a whisper-fine dark backing for bright UIs.
+    let outer_r = (7.5 + 19.5 * ease) * scale;
+    let outer_w = ((2.2 - 1.2 * t).max(0.9)) * scale;
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, outer_r);
+    if let Some(ring) = pb.finish() {
+        let mut contrast = Paint::default();
+        contrast.set_color(Color::from_rgba8(
+            24,
+            28,
+            36,
+            (fade * 40.0).round().clamp(0.0, 255.0) as u8,
+        ));
+        contrast.anti_alias = true;
+        let contrast_stroke = Stroke {
+            width: outer_w + 1.0 * scale,
+            ..Default::default()
+        };
+        pixmap.stroke_path(
+            &ring,
+            &contrast,
+            &contrast_stroke,
+            Transform::identity(),
+            None,
+        );
+
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            r,
+            g,
+            b,
+            (fade * 218.0).round().clamp(0.0, 255.0) as u8,
+        ));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: outer_w,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
+    }
+
+    // Delicate inner harmonic echo ring.
+    if t > 0.14 {
+        let echo_t = ((t - 0.14) / 0.86).clamp(0.0, 1.0);
+        let echo_ease = 1.0 - (1.0 - echo_t).powi(3);
+        let echo_fade = (1.0 - echo_t).powf(1.6);
+        let echo_r = (5.0 + 14.0 * echo_ease) * scale;
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, echo_r);
+        if let Some(ring) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                248,
+                250,
+                252,
+                (echo_fade * 110.0).round().clamp(0.0, 255.0) as u8,
+            ));
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: (1.0 * scale).max(0.85),
+                ..Default::default()
+            };
+            pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+fn draw_keyboard_capsule(
+    target: &mut Pixmap,
+    frame: &InputOverlayFrame,
+    phys_w: u32,
+    phys_h: u32,
+    s: f32,
+) {
+    let opacity = frame.opacity.clamp(0.0, 1.0);
     let log_w = phys_w as f32 / s;
-    let log_h = phys_h as f32 / s;
+    let strip_h = ((INPUT_OVERLAY_LOGICAL_HEIGHT as f32) * s)
+        .round()
+        .clamp(1.0, phys_h as f32) as u32;
+    let Some(mut strip) = Pixmap::new(phys_w, strip_h) else {
+        return;
+    };
 
     let key_font_px = 13.5 * s;
     let badge_font_px = 11.0 * s;
@@ -135,32 +441,6 @@ pub fn render_input_overlay_frame(
     let pill_h = 50.0 * s;
     let seq_gap = 7.0 * s;
     let plus_gap = 15.0 * s;
-    let sep_gap = 18.0 * s;
-
-    let mouse_tag: Option<String> = frame.mouse.as_ref().and_then(|m| {
-        if let Some(dir) = m.scroll {
-            Some(dir.arrow().to_string())
-        } else if m.side_back {
-            Some("M4".to_string())
-        } else if m.side_fwd {
-            Some("M5".to_string())
-        } else if m.click_count > 1 {
-            Some(format!("×{}", m.click_count))
-        } else {
-            None
-        }
-    });
-    let mouse_body_w = 22.0 * s;
-    let mouse_body_h = 32.0 * s;
-    let mouse_tag_w = mouse_tag
-        .as_deref()
-        .map(|txt| measure_text_size(txt, badge_font_px).0 + 5.0 * s)
-        .unwrap_or(0.0);
-    let mouse_section_w = if frame.mouse.is_some() {
-        mouse_body_w + mouse_tag_w
-    } else {
-        0.0
-    };
 
     let mut measured: Vec<MeasuredKeycap<'_>> = frame
         .keycaps
@@ -185,8 +465,7 @@ pub fn render_input_overlay_frame(
         })
         .collect();
 
-    // Trim oldest keycaps from the left so the floating capsule always fits inside narrow captures.
-    let max_pill_w = ((log_w - 8.0) * s).max(80.0 * s);
+    let max_pill_w = ((log_w - 24.0).clamp(80.0, 620.0) * s).min(phys_w as f32 - 8.0 * s);
     let measure_total_w = |caps: &[MeasuredKeycap<'_>]| -> f32 {
         let mut w = pad_x * 2.0;
         for (idx, cap) in caps.iter().enumerate() {
@@ -199,25 +478,22 @@ pub fn render_input_overlay_frame(
                 };
             }
         }
-        if !caps.is_empty() && mouse_section_w > 0.0 {
-            w += sep_gap;
-        }
-        w + mouse_section_w
+        w
     };
     while measured.len() > 1 && measure_total_w(&measured) > max_pill_w {
         measured.remove(0);
     }
 
     let pill_w = measure_total_w(&measured).min(phys_w as f32 - 4.0 * s);
+    let inset_x = 16.0 * s;
     let pill_x = match frame.align {
-        KeyOverlayPosition::BottomLeft => 4.0 * s,
+        KeyOverlayPosition::BottomLeft => inset_x.min((phys_w as f32 - pill_w).max(2.0 * s)),
         KeyOverlayPosition::BottomCenter => ((phys_w as f32 - pill_w) * 0.5).max(2.0 * s),
-        KeyOverlayPosition::BottomRight => (phys_w as f32 - pill_w - 4.0 * s).max(2.0 * s),
+        KeyOverlayPosition::BottomRight => (phys_w as f32 - pill_w - inset_x).max(2.0 * s),
     };
-    let pill_y = ((log_h * s - pill_h) * 0.5 - 2.0 * s).max(2.0 * s);
+    let pill_y = ((strip_h as f32 - pill_h) * 0.5 - 2.0 * s).max(2.0 * s);
     let pill_r = 13.0 * s;
 
-    // Soft grounded shadow under the capsule so it stays legible over bright white UI.
     for (dy, expand, alpha) in [(4.0 * s, 2.5 * s, 44u8), (2.0 * s, 1.0 * s, 56u8)] {
         if let Some(shadow_path) = build_rounded_rect_path(
             pill_x - expand,
@@ -229,7 +505,7 @@ pub fn render_input_overlay_frame(
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(8, 10, 16, alpha));
             paint.anti_alias = true;
-            pixmap.fill_path(
+            strip.fill_path(
                 &shadow_path,
                 &paint,
                 FillRule::Winding,
@@ -239,12 +515,11 @@ pub fn render_input_overlay_frame(
         }
     }
 
-    // Obsidian translucent glass capsule + crisp subtle rim.
     if let Some(pill_path) = build_rounded_rect_path(pill_x, pill_y, pill_w, pill_h, pill_r) {
         let mut bg = Paint::default();
         bg.set_color(Color::from_rgba8(20, 22, 29, 226));
         bg.anti_alias = true;
-        pixmap.fill_path(
+        strip.fill_path(
             &pill_path,
             &bg,
             FillRule::Winding,
@@ -259,7 +534,7 @@ pub fn render_input_overlay_frame(
             width: (1.0 * s).max(1.0),
             ..Default::default()
         };
-        pixmap.stroke_path(&pill_path, &rim, &stroke, Transform::identity(), None);
+        strip.stroke_path(&pill_path, &rim, &stroke, Transform::identity(), None);
     }
 
     let mut cursor_x = pill_x + pad_x;
@@ -268,7 +543,7 @@ pub fn render_input_overlay_frame(
 
     for (idx, cap) in measured.iter().enumerate() {
         draw_keycap(
-            &mut pixmap,
+            &mut strip,
             cursor_x,
             cap_y,
             cap.cap_w,
@@ -288,7 +563,7 @@ pub fn render_input_overlay_frame(
         if idx + 1 < measured.len() {
             if cap.item.join_plus_after {
                 render_text_at(
-                    &mut pixmap,
+                    &mut strip,
                     "+",
                     cursor_x + plus_gap * 0.5,
                     cap_y + key_h * 0.5,
@@ -303,53 +578,20 @@ pub fn render_input_overlay_frame(
         }
     }
 
-    if let Some(mouse) = &frame.mouse {
-        if !measured.is_empty() {
-            let sep_x = cursor_x + sep_gap * 0.5;
-            let sep_h = 24.0 * s;
-            let sep_y = pill_y + (pill_h - sep_h) * 0.5;
-            if let Some(sep_path) =
-                build_rounded_rect_path(sep_x - 0.5 * s, sep_y, (1.0 * s).max(1.0), sep_h, 0.5 * s)
-            {
-                let mut sep_paint = Paint::default();
-                sep_paint.set_color(Color::from_rgba8(255, 255, 255, 42));
-                pixmap.fill_path(
-                    &sep_path,
-                    &sep_paint,
-                    FillRule::Winding,
-                    Transform::identity(),
-                    None,
-                );
-            }
-            cursor_x += sep_gap;
-        }
-
-        let mouse_y = pill_y + (pill_h - mouse_body_h) * 0.5;
-        draw_mouse_glyph(
-            &mut pixmap,
-            cursor_x,
-            mouse_y,
-            mouse_body_w,
-            mouse_body_h,
-            s,
-            mouse,
-        );
-        cursor_x += mouse_body_w;
-
-        if let Some(tag) = mouse_tag.as_deref() {
-            render_text_at(
-                &mut pixmap,
-                tag,
-                cursor_x + mouse_tag_w * 0.5 + 1.0 * s,
-                pill_y + pill_h * 0.5,
-                badge_font_px,
-                [125, 211, 252, 245],
-                true,
-            );
-        }
-    }
-
-    pixmap_to_wayland_argb8888(&pixmap, frame.opacity.clamp(0.0, 1.0))
+    let bottom_inset = (14.0 * s).round() as u32;
+    let dst_y = phys_h.saturating_sub(strip_h + bottom_inset) as i32;
+    let paint = tiny_skia::PixmapPaint {
+        opacity,
+        ..Default::default()
+    };
+    target.draw_pixmap(
+        0,
+        dst_y,
+        strip.as_ref(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,7 +611,6 @@ fn draw_keycap(
     label_font_px: f32,
     badge_font_px: f32,
 ) {
-    // 2px lower bevel gives physical keycap depth.
     let bevel = 2.0 * scale;
     if let Some(base_path) = build_rounded_rect_path(x, y + bevel, w, h, r) {
         let mut paint = Paint::default();
@@ -449,148 +690,19 @@ fn draw_keycap(
     }
 }
 
-fn draw_mouse_glyph(
-    pixmap: &mut Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    scale: f32,
-    mouse: &MouseOverlayState,
-) {
-    let r = w * 0.46;
-    let mid_x = x + w * 0.5;
-    let split_y = y + h * 0.44;
-    let k = r * 0.552_284_8;
-
-    // Base capsule body
-    if let Some(body) = build_rounded_rect_path(x, y, w, h, r) {
-        let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(40, 45, 58, 255));
-        fill.anti_alias = true;
-        pixmap.fill_path(&body, &fill, FillRule::Winding, Transform::identity(), None);
-    }
-
-    // Left button highlight quadrant
-    if mouse.left {
-        let mut pb = PathBuilder::new();
-        pb.move_to(mid_x, y);
-        pb.line_to(mid_x, split_y);
-        pb.line_to(x, split_y);
-        pb.line_to(x, y + r);
-        pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-        pb.close();
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(14, 165, 233, 255));
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    // Right button highlight quadrant
-    if mouse.right {
-        let mut pb = PathBuilder::new();
-        pb.move_to(mid_x, y);
-        pb.line_to(x + w - r, y);
-        pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-        pb.line_to(x + w, split_y);
-        pb.line_to(mid_x, split_y);
-        pb.close();
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(168, 85, 247, 255));
-            paint.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    // Divider lines & outer crisp outline
-    let stroke = Stroke {
-        width: (1.25 * scale).max(1.0),
-        ..Default::default()
-    };
-    let mut line_paint = Paint::default();
-    line_paint.set_color(Color::from_rgba8(226, 232, 240, 175));
-    line_paint.anti_alias = true;
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(x, split_y);
-    pb.line_to(x + w, split_y);
-    pb.move_to(mid_x, y);
-    pb.line_to(mid_x, split_y);
-    if let Some(dividers) = pb.finish() {
-        pixmap.stroke_path(&dividers, &line_paint, &stroke, Transform::identity(), None);
-    }
-
-    if let Some(body) = build_rounded_rect_path(x, y, w, h, r) {
-        pixmap.stroke_path(&body, &line_paint, &stroke, Transform::identity(), None);
-    }
-
-    // Scroll wheel capsule
-    let wheel_w = 4.6 * scale;
-    let wheel_h = 8.4 * scale;
-    let wheel_x = mid_x - wheel_w * 0.5;
-    let wheel_y = y + 4.4 * scale;
-    if let Some(wheel) = build_rounded_rect_path(wheel_x, wheel_y, wheel_w, wheel_h, wheel_w * 0.5)
-    {
-        let mut paint = Paint::default();
-        paint.set_color(if mouse.middle || mouse.scroll.is_some() {
-            Color::from_rgba8(52, 211, 153, 255)
-        } else {
-            Color::from_rgba8(148, 163, 184, 220)
-        });
-        paint.anti_alias = true;
-        pixmap.fill_path(
-            &wheel,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-    }
-}
-
-fn pixmap_to_wayland_argb8888(pixmap: &Pixmap, opacity: f32) -> Vec<u8> {
+fn pixmap_to_wayland_argb8888(pixmap: &Pixmap) -> Vec<u8> {
     let src = pixmap.data();
     let mut out = vec![0u8; src.len()];
-    if opacity >= 0.999 {
-        for (dst_px, src_px) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src.as_chunks::<4>().0.iter())
-        {
-            dst_px[0] = src_px[2]; // B
-            dst_px[1] = src_px[1]; // G
-            dst_px[2] = src_px[0]; // R
-            dst_px[3] = src_px[3]; // A
-        }
-    } else {
-        let scale_u = (opacity * 255.0).round().clamp(0.0, 255.0) as u32;
-        for (dst_px, src_px) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(src.as_chunks::<4>().0.iter())
-        {
-            dst_px[0] = ((src_px[2] as u32 * scale_u) / 255) as u8;
-            dst_px[1] = ((src_px[1] as u32 * scale_u) / 255) as u8;
-            dst_px[2] = ((src_px[0] as u32 * scale_u) / 255) as u8;
-            dst_px[3] = ((src_px[3] as u32 * scale_u) / 255) as u8;
-        }
+    for (dst_px, src_px) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        dst_px[0] = src_px[2]; // B
+        dst_px[1] = src_px[1]; // G
+        dst_px[2] = src_px[0]; // R
+        dst_px[3] = src_px[3]; // A
     }
     out
 }
@@ -600,14 +712,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_transparent_when_idle_and_visible_pixels_for_keys_and_mouse() {
-        let empty = InputOverlayFrame {
-            keycaps: Vec::new(),
-            mouse: None,
-            opacity: 1.0,
-            align: KeyOverlayPosition::BottomCenter,
-        };
-        let empty_buf = render_input_overlay_frame(&empty, 300, 90, 1.25);
+    fn renders_transparent_when_idle_and_visible_pixels_for_keys_trail_and_ripples() {
+        let empty = InputOverlayFrame::default();
+        let empty_buf = render_input_overlay_frame(&empty, 400, 300, 1.25);
         assert!(empty_buf.iter().all(|&b| b == 0));
 
         let active = InputOverlayFrame {
@@ -619,36 +726,62 @@ mod tests {
                     join_plus_after: true,
                 },
                 KeycapItem {
-                    label: "Shift".into(),
-                    active: true,
-                    count: 1,
-                    join_plus_after: true,
-                },
-                KeycapItem {
                     label: "P".into(),
                     active: false,
                     count: 2,
                     join_plus_after: false,
                 },
             ],
-            mouse: Some(MouseOverlayState {
-                left: true,
-                scroll: Some(MouseScrollDir::Up),
-                click_count: 2,
-                ..Default::default()
-            }),
             opacity: 0.75,
             align: KeyOverlayPosition::BottomCenter,
+            trail: vec![
+                CursorTrailPoint {
+                    x: 40.0,
+                    y: 40.0,
+                    age: 0.8,
+                },
+                CursorTrailPoint {
+                    x: 90.0,
+                    y: 65.0,
+                    age: 0.3,
+                },
+                CursorTrailPoint {
+                    x: 140.0,
+                    y: 80.0,
+                    age: 0.0,
+                },
+            ],
+            ripples: vec![ClickRipple {
+                x: 140.0,
+                y: 80.0,
+                kind: ClickFeedbackKind::Left,
+                progress: 0.25,
+            }],
+            cursor_hold: Some(CursorHighlight {
+                x: 140.0,
+                y: 80.0,
+                kind: ClickFeedbackKind::Left,
+            }),
         };
-        let buf = render_input_overlay_frame(&active, 520, 90, 1.25);
-        assert_eq!(buf.len(), 520 * 90 * 4);
-        let max_alpha = buf
+        let buf = render_input_overlay_frame(&active, 520, 320, 1.25);
+        assert_eq!(buf.len(), 520 * 320 * 4);
+        // Upper region (mouse trail & click ripple) has visible pixels
+        let upper_max_alpha = buf[..520 * 160 * 4]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|p| p[3])
             .max()
             .unwrap_or(0);
-        assert!(max_alpha > 120 && max_alpha <= 200);
+        assert!(upper_max_alpha > 120);
+        // Lower region (keyboard capsule modulated by 0.75 opacity) has visible pixels
+        let lower_max_alpha = buf[520 * 200 * 4..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3])
+            .max()
+            .unwrap_or(0);
+        assert!(lower_max_alpha > 120 && lower_max_alpha <= 200);
     }
 }

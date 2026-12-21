@@ -1,19 +1,20 @@
 use crate::annotations::{
-    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolKind,
-    normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
+    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolGroupState,
+    ToolKind, normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
     tool_size_spec,
 };
 use crate::assets::EditorAssets;
 use crate::config::{
     CaptureRuntimePrefs, EditorPreferences, EditorToolState, ToolSettings,
-    normalize_longshot_after_save_key, normalize_record_after_save_key,
-    normalize_record_format_key,
+    normalize_longshot_after_save_key, normalize_longshot_direction_key,
+    normalize_record_after_save_key, normalize_record_format_key,
 };
 use crate::renderer::{
     BeautifyPreset, beautify_image, fast_copy_rgba_to_pixmap, pixmap_to_render_image,
     pixmap_to_rgba_image, prewarm_fonts, render_annotation, render_annotation_selection,
     render_composed_image, rgba_to_render_image,
 };
+use crate::ui::annotation_bar::{bar_divider, color_swatch, size_dot_btn, sub_icon_toggle};
 use crate::ui::layout::secondary_toolbar_width_for_tool;
 use crate::ui::text_input::{TextEditor, TextEditorEvent};
 use crate::ui::theme::{self, StudioTheme};
@@ -601,8 +602,7 @@ struct CaptureOverlayView {
     redo_stack: Vec<Vec<Annotation>>,
     current_drawing: Option<Annotation>,
     active_tool: Option<ToolKind>,
-    preferred_shape: ToolKind,
-    preferred_connector: ToolKind,
+    tool_groups: ToolGroupState,
     selected_annotation: Option<usize>,
     dragging_handle: Option<AnnotationHandle>,
     dragging_annotation: Option<Point<f32>>,
@@ -613,7 +613,6 @@ struct CaptureOverlayView {
     current_color: [u8; 4],
     stroke_width: f32,
     is_filled: bool,
-    arrow_style: ArrowStyle,
     marker_straight_mode: bool,
     auto_deactivate_tool_after_draw: bool,
 
@@ -657,15 +656,7 @@ impl CaptureOverlayView {
         let default_tool = ToolKind::from_config_value(&editor_preferences.active_tool)
             .map(normalize_ui_tool)
             .unwrap_or(ToolKind::Rectangle);
-        let preferred_shape = match default_tool {
-            ToolKind::Ellipse | ToolKind::Spotlight => default_tool,
-            _ => ToolKind::Rectangle,
-        };
-        let preferred_connector = if default_tool == ToolKind::Line {
-            ToolKind::Line
-        } else {
-            ToolKind::Arrow
-        };
+        let tool_groups = ToolGroupState::from_default_tool(default_tool);
         let (initial_width, initial_color, _) = resolve_tool_defaults(default_tool, &tool_state);
         let marker_straight_mode = editor_preferences.marker_pen_straight_mode;
         let auto_deactivate_tool_after_draw = editor_preferences.auto_deactivate_tool_after_draw;
@@ -713,8 +704,7 @@ impl CaptureOverlayView {
             redo_stack: Vec::new(),
             current_drawing: None,
             active_tool: None,
-            preferred_shape,
-            preferred_connector,
+            tool_groups,
             selected_annotation: None,
             dragging_handle: None,
             dragging_annotation: None,
@@ -725,7 +715,6 @@ impl CaptureOverlayView {
             current_color: initial_color,
             stroke_width: initial_width,
             is_filled: false,
-            arrow_style: ArrowStyle::Standard,
             marker_straight_mode,
             auto_deactivate_tool_after_draw,
 
@@ -868,13 +857,7 @@ impl CaptureOverlayView {
             if matches!(tool, ToolKind::Text | ToolKind::Badge) {
                 prewarm_fonts();
             }
-            match tool {
-                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
-                    self.preferred_shape = tool
-                }
-                ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
-                _ => {}
-            }
+            self.tool_groups.record_tool(tool);
             let (width, color, _) = resolve_tool_defaults(tool, &self.tool_state);
             self.stroke_width = width;
             self.current_color = color;
@@ -892,36 +875,24 @@ impl CaptureOverlayView {
     }
 
     fn toggle_shape_group(&mut self, cx: &mut Context<Self>) {
-        let next = if matches!(
-            self.active_tool,
-            Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
-        ) {
-            None
-        } else {
-            Some(self.preferred_shape)
-        };
+        let next = self.tool_groups.toggle_shape(self.active_tool);
         self.set_active_tool(next, cx);
     }
 
     fn toggle_connector_group(&mut self, cx: &mut Context<Self>) {
-        let next = if matches!(self.active_tool, Some(ToolKind::Arrow | ToolKind::Line)) {
-            None
-        } else {
-            Some(self.preferred_connector)
-        };
+        let next = self.tool_groups.toggle_connector(self.active_tool);
+        self.set_active_tool(next, cx);
+    }
+
+    fn toggle_pen_group(&mut self, cx: &mut Context<Self>) {
+        let next = self.tool_groups.toggle_pen(self.active_tool);
         self.set_active_tool(next, cx);
     }
 
     fn switch_tool_variant(&mut self, tool: ToolKind) {
         let tool = normalize_ui_tool(tool);
         self.save_active_tool_settings();
-        match tool {
-            ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight => {
-                self.preferred_shape = tool
-            }
-            ToolKind::Arrow | ToolKind::Line => self.preferred_connector = tool,
-            _ => {}
-        }
+        self.tool_groups.record_tool(tool);
         self.active_tool = Some(tool);
         // Reload tool's calibrated width so switching variants (e.g. Spotlight -> Rectangle) never leaks sizes.
         self.stroke_width = resolve_tool_defaults(tool, &self.tool_state).0;
@@ -1027,7 +998,7 @@ impl CaptureOverlayView {
         }
         self.push_undo_snapshot();
         self.annotations[idx] = preview;
-        self.arrow_style = style;
+        self.tool_groups.arrow_style = style;
         self.committed_dirty = true;
         self.preview_dirty = true;
         true
@@ -1076,7 +1047,7 @@ impl CaptureOverlayView {
                         text,
                         color,
                         font_size: logical_font * sy,
-                        style: TextStyle::Outlined,
+                        style: TextStyle::Plain,
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
@@ -1090,7 +1061,7 @@ impl CaptureOverlayView {
                 text,
                 color,
                 font_size: logical_font * sy,
-                style: TextStyle::Outlined,
+                style: TextStyle::Plain,
             });
             self.committed_dirty = true;
             self.preview_dirty = true;
@@ -1102,7 +1073,10 @@ impl CaptureOverlayView {
 
     fn cancel_text(&mut self, cx: &mut Context<Self>) {
         self.is_text_typing = false;
-        self.editing_text_index = None;
+        if self.editing_text_index.take().is_some() {
+            self.committed_dirty = true;
+            self.preview_dirty = true;
+        }
         self.text_editor.update(cx, |ed, _| ed.reset(""));
         cx.notify();
     }
@@ -1176,7 +1150,10 @@ impl CaptureOverlayView {
             && let Some(mut pixmap) = Pixmap::new(rect.2, rect.3)
         {
             fast_copy_rgba_to_pixmap(base, &mut pixmap);
-            for ann in &self.annotations {
+            for (idx, ann) in self.annotations.iter().enumerate() {
+                if self.editing_text_index == Some(idx) {
+                    continue;
+                }
                 let shifted = ann.translated(dx, dy);
                 render_annotation(&mut pixmap, base, &shifted);
             }
@@ -1193,6 +1170,7 @@ impl CaptureOverlayView {
                 render_annotation(&mut pixmap, base, &shifted);
             }
             if let Some(idx) = self.selected_annotation
+                && self.editing_text_index != Some(idx)
                 && let Some(ann) = self.annotations.get(idx)
             {
                 let (sx, _) = self.scale_xy();
@@ -1574,9 +1552,9 @@ impl CaptureOverlayView {
         let primary_w = match stage {
             InlineStage::Record => {
                 let audio_w = if self.prefs.is_gif() { 0.0 } else { 34.0 };
-                424.0 + audio_w + back_extra
+                486.0 + audio_w + back_extra
             }
-            InlineStage::Longshot => 236.0 + back_extra,
+            InlineStage::Longshot => 436.0 + back_extra,
             InlineStage::Default => match &self.mode {
                 CaptureMode::Full => 674.0 + extra_actions as f32 * 38.0,
                 CaptureMode::Ocr | CaptureMode::ScanQr | CaptureMode::External(_) => 196.0,
@@ -1786,10 +1764,10 @@ impl CaptureOverlayView {
                         this.finish(None, window, cx);
                     }),
                 ))
-                .child(icon_action_btn(
+                .child(cta_action_btn(
                     t,
                     "capture-record.svg",
-                    0xffffff,
+                    "开始录屏",
                     ActionIconTone::Rose,
                     cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
@@ -1801,6 +1779,7 @@ impl CaptureOverlayView {
 
         if stage == InlineStage::Longshot {
             let ls_after = normalize_longshot_after_save_key(&self.prefs.longshot_after_save);
+            let ls_dir = normalize_longshot_direction_key(&self.prefs.longshot_direction);
             return container
                 .when(can_return_full, |bar| {
                     bar.child(overlay_icon_pill(
@@ -1816,6 +1795,28 @@ impl CaptureOverlayView {
                     ))
                     .child(bar_sep(t))
                 })
+                .children(
+                    [
+                        ("auto", "自动"),
+                        ("vertical", "纵向"),
+                        ("horizontal", "横向"),
+                    ]
+                    .into_iter()
+                    .map(|(val, label)| {
+                        overlay_opt_pill(
+                            t,
+                            label,
+                            ls_dir == val,
+                            t.teal,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.prefs.longshot_direction = val.to_string();
+                                cx.notify();
+                            }),
+                        )
+                    }),
+                )
+                .child(bar_sep(t))
                 .children(
                     [
                         ("save", "document-save.svg"),
@@ -1849,10 +1850,10 @@ impl CaptureOverlayView {
                         this.finish(None, window, cx);
                     }),
                 ))
-                .child(icon_action_btn(
+                .child(cta_action_btn(
                     t,
                     "capture-longshot.svg",
-                    0xffffff,
+                    "开始长图",
                     ActionIconTone::Teal,
                     cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
@@ -1946,32 +1947,14 @@ impl CaptureOverlayView {
                     .take(2)
                     .cloned()
                     .collect();
-                let shape_icon = match self.preferred_shape {
-                    ToolKind::Ellipse => "draw-ellipse.svg",
-                    ToolKind::Spotlight => "spotlight.svg",
-                    _ => "draw-rectangle.svg",
-                };
-                let connector_icon = if self.preferred_connector == ToolKind::Line {
-                    "draw-line.svg"
-                } else {
-                    match self.arrow_style {
-                        ArrowStyle::Standard => "draw-arrow.svg",
-                        ArrowStyle::Curved => "arrow-curved.svg",
-                        ArrowStyle::Double => "arrow-double.svg",
-                    }
-                };
-                let shape_active = matches!(
-                    active_tool,
-                    Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
-                );
-                let connector_active =
-                    matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line));
-                let mid_tools: [(ToolKind, &'static str); 3] = [
-                    (ToolKind::Freehand, "draw-freehand.svg"),
-                    (ToolKind::Highlight, "draw-highlight.svg"),
+                let shape_icon = self.tool_groups.shape_icon();
+                let connector_icon = self.tool_groups.connector_icon();
+                let shape_active = ToolGroupState::is_shape_active(active_tool);
+                let connector_active = ToolGroupState::is_connector_active(active_tool);
+                let pen_icon = self.tool_groups.pen_icon();
+                let pen_active = ToolGroupState::is_pen_active(active_tool);
+                let trailing_tools: [(ToolKind, &'static str); 3] = [
                     (ToolKind::Mosaic, "pixelart-trace.svg"),
-                ];
-                let trailing_tools: [(ToolKind, &'static str); 2] = [
                     (ToolKind::Text, "draw-text.svg"),
                     (ToolKind::Badge, "draw-number.svg"),
                 ];
@@ -2010,19 +1993,17 @@ impl CaptureOverlayView {
                             cx.notify();
                         }),
                     ))
-                    .children(mid_tools.into_iter().map(|(tool, icon)| {
-                        tool_icon_btn(
-                            t,
-                            icon,
-                            active_tool == Some(tool),
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_tool(tool, cx);
-                                cx.notify();
-                            }),
-                        )
-                    }))
+                    .child(tool_icon_btn(
+                        t,
+                        pen_icon,
+                        pen_active,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_pen_group(cx);
+                            cx.notify();
+                        }),
+                    ))
                     .children(trailing_tools.into_iter().map(|(tool, icon)| {
                         tool_icon_btn(
                             t,
@@ -2205,10 +2186,10 @@ impl CaptureOverlayView {
                             );
                         }),
                     ))
-                    .child(icon_action_btn(
+                    .child(cta_action_btn(
                         t,
                         "dialog-ok.svg",
-                        0xffffff,
+                        "复制",
                         ActionIconTone::Primary,
                         cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
@@ -2233,17 +2214,21 @@ impl CaptureOverlayView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = &self.theme;
-        let hover_fill = t.ctl_hover();
         let active_tool = self.active_tool;
         let cur_color = self.current_color;
         let stroke_width = self.stroke_width;
-        let tool_badge = active_tool.map(tool_display_label).unwrap_or(("", ""));
+        let tool_badge = match active_tool {
+            Some(ToolKind::Arrow) => (self.tool_groups.arrow_style.label(), "2"),
+            Some(tool) => tool_display_label(tool),
+            None => ("", ""),
+        };
 
         let show_shape_switch = matches!(
             active_tool,
             Some(ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Spotlight)
         );
         let show_connector_switch = matches!(active_tool, Some(ToolKind::Arrow | ToolKind::Line));
+        let show_pen_switch = matches!(active_tool, Some(ToolKind::Freehand | ToolKind::Highlight));
         let size_spec = active_tool
             .filter(|&t| tool_shows_size_picker(t))
             .and_then(tool_size_spec);
@@ -2344,7 +2329,7 @@ impl CaptureOverlayView {
             })
             // Merged connector selector: Standard / Curved Arrow + Line
             .when(show_connector_switch, |p| {
-                let arrow_style = self.arrow_style;
+                let arrow_style = self.tool_groups.arrow_style;
                 p.child(
                     div()
                         .flex()
@@ -2357,7 +2342,7 @@ impl CaptureOverlayView {
                                 && arrow_style != ArrowStyle::Curved,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.arrow_style = ArrowStyle::Standard;
+                                this.tool_groups.arrow_style = ArrowStyle::Standard;
                                 this.switch_tool_variant(ToolKind::Arrow);
                                 cx.notify();
                             }),
@@ -2369,7 +2354,7 @@ impl CaptureOverlayView {
                                 && arrow_style == ArrowStyle::Curved,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.arrow_style = ArrowStyle::Curved;
+                                this.tool_groups.arrow_style = ArrowStyle::Curved;
                                 this.switch_tool_variant(ToolKind::Arrow);
                                 cx.notify();
                             }),
@@ -2386,8 +2371,36 @@ impl CaptureOverlayView {
                         )),
                 )
             })
+            .when(show_pen_switch, |p| {
+                p.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(sub_icon_toggle(
+                            t,
+                            "draw-freehand.svg",
+                            active_tool == Some(ToolKind::Freehand),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.switch_tool_variant(ToolKind::Freehand);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(sub_icon_toggle(
+                            t,
+                            "draw-highlight.svg",
+                            active_tool == Some(ToolKind::Highlight),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.switch_tool_variant(ToolKind::Highlight);
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .when(
-                (show_shape_switch || show_connector_switch)
+                (show_shape_switch || show_connector_switch || show_pen_switch)
                     && (size_spec.is_some() || show_palette),
                 |p| p.child(bar_sep(t)),
             )
@@ -2398,44 +2411,20 @@ impl CaptureOverlayView {
                 p.child(div().flex().items_center().gap(px(4.0)).children(
                     spec.presets.into_iter().zip(dot_sizes).enumerate().map(
                         |(idx, (w_val, dot_px))| {
-                            let active = nearest_idx == idx;
-                            div()
-                                .size(px(28.0))
-                                .rounded(px(7.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(if active {
-                                    theme::with_alpha(t.accent, 0.14)
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .border_1()
-                                .border_color(if active {
-                                    theme::with_alpha(t.accent, 0.45)
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .hover(move |s| s.bg(hover_fill))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.stroke_width = w_val;
-                                        this.save_active_tool_settings();
-                                        if this.is_text_typing {
-                                            this.text_editor
-                                                .update(cx, |ed, _| ed.font_size = w_val);
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(div().size(px(dot_px)).rounded_full().bg(if active {
-                                    rgb(t.accent)
-                                } else {
-                                    rgb(t.text_primary)
-                                }))
+                            size_dot_btn(
+                                t,
+                                dot_px,
+                                nearest_idx == idx,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.stroke_width = w_val;
+                                    this.save_active_tool_settings();
+                                    if this.is_text_typing {
+                                        this.text_editor.update(cx, |ed, _| ed.font_size = w_val);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
                         },
                     ),
                 ))
@@ -2449,33 +2438,20 @@ impl CaptureOverlayView {
                         .items_center()
                         .gap(px(6.0))
                         .children(PALETTE.iter().map(|&c| {
-                            let is_active = c == cur_color;
-                            let is_white = c[0] > 235 && c[1] > 235 && c[2] > 235;
-                            div()
-                                .size(px(22.0))
-                                .rounded_full()
-                                .bg(theme::rgba_u8(c))
-                                .border(if is_active { px(2.5) } else { px(1.0) })
-                                .border_color(if is_active {
-                                    rgb(t.text_primary).into()
-                                } else if is_white {
-                                    t.hairline_strong()
-                                } else {
-                                    t.hairline()
-                                })
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.current_color = c;
-                                        this.save_active_tool_settings();
-                                        if this.is_text_typing {
-                                            this.text_editor.update(cx, |ed, _| ed.color = c);
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
+                            color_swatch(
+                                t,
+                                c,
+                                c == cur_color,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.current_color = c;
+                                    this.save_active_tool_settings();
+                                    if this.is_text_typing {
+                                        this.text_editor.update(cx, |ed, _| ed.color = c);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
                         })),
                 )
             })
@@ -2800,12 +2776,12 @@ impl Render for CaptureOverlayView {
         let accent = self.mode_accent();
 
         let guidance = match stage {
-            InlineStage::Record => "框选录屏",
-            InlineStage::Longshot => "框选长图",
+            InlineStage::Record => "框选录屏 · Enter 开始",
+            InlineStage::Longshot => "框选长图 · 支持纵/横向",
             InlineStage::Default => match &self.mode {
-                CaptureMode::Full => "框选 · 吸附",
-                CaptureMode::Record => "框选录屏",
-                CaptureMode::Longshot => "框选长图",
+                CaptureMode::Full => "框选 · 吸附窗口",
+                CaptureMode::Record => "框选录屏 · Enter 开始",
+                CaptureMode::Longshot => "框选长图 · 支持纵/横向",
                 CaptureMode::ColorPicker => "取色 · Tab 切格式",
                 CaptureMode::Ocr => "框选识字",
                 CaptureMode::ScanQr => "框选扫码",
@@ -2952,6 +2928,8 @@ impl Render for CaptureOverlayView {
                                             this.text_origin_px = pos;
                                             this.current_color = color;
                                             this.stroke_width = logical_sz;
+                                            this.committed_dirty = true;
+                                            this.preview_dirty = true;
                                             this.text_editor.update(cx, |ed, _| {
                                                 ed.reset(&text);
                                                 ed.color = color;
@@ -3018,7 +2996,7 @@ impl Render for CaptureOverlayView {
                                         this.stroke_width,
                                         this.is_filled,
                                         this.marker_straight_mode,
-                                        this.arrow_style,
+                                        this.tool_groups.arrow_style,
                                         SpotlightShape::RoundedRect,
                                         sx,
                                     );
@@ -3451,7 +3429,7 @@ impl Render for CaptureOverlayView {
                         cx.notify();
                     }
                     "3" if this.selection.is_some() && this.mode == CaptureMode::Full => {
-                        this.toggle_tool(ToolKind::Freehand, cx);
+                        this.toggle_pen_group(cx);
                         cx.notify();
                     }
                     "4" if this.selection.is_some() && this.mode == CaptureMode::Full => {
@@ -3541,6 +3519,11 @@ impl Render for CaptureOverlayView {
                             this.enter_inline_stage(InlineStage::Longshot, cx);
                             cx.notify();
                         }
+                    }
+                    "c" | "C" if this.mode == CaptureMode::Full && this.selection.is_none() => {
+                        this.clear_selection_and_annotations(window, cx);
+                        this.mode = CaptureMode::ColorPicker;
+                        cx.notify();
                     }
                     "g" | "G" if this.mode == CaptureMode::Full && this.selection.is_none() => {
                         this.finish(Some(CaptureOutcome::OpenGallery), window, cx);
@@ -3774,7 +3757,7 @@ impl Render for CaptureOverlayView {
                 active_rect.is_none() && self.mode != CaptureMode::ColorPicker,
                 |root| root.child(div().absolute().inset_0().bg(rgba(0x080a1068))),
             )
-            // Inline live text editor directly on the frozen screen
+            // Inline live text editor directly on the frozen screen (WYSIWYG transparent overlay)
             .when(is_text_typing, |root| {
                 let logical_pos = self.bg_px_to_logical(self.text_origin_px);
                 // Offset by border (1px) + padding (4px / 2px) so text stays pixel-locked on Enter.
@@ -3786,11 +3769,10 @@ impl Render for CaptureOverlayView {
                         .top(px(logical_pos.y - 3.0))
                         .px(px(4.0))
                         .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(t.float_surface())
+                        .rounded(px(4.0))
+                        .bg(rgba(0x00000000))
                         .border_1()
-                        .border_color(rgb(t.accent))
-                        .shadow(t.float_shadows())
+                        .border_color(theme::with_alpha(t.accent, 0.78))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(self.text_editor.clone()),
                 )
@@ -3826,87 +3808,117 @@ impl Render for CaptureOverlayView {
                                         .size(px(19.0))
                                         .text_color(rgb(accent)),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_primary))
-                                        .child(guidance),
-                                )
+                                .when(!is_full, |bar| {
+                                    bar.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text_primary))
+                                            .child(guidance),
+                                    )
+                                })
                                 .when(is_full, |bar| {
-                                    bar.child(bar_sep(t))
-                                        .child(top_hud_btn(
-                                            t,
-                                            "R",
-                                            "capture-record.svg",
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let next =
-                                                    if this.inline_stage == InlineStage::Record {
-                                                        InlineStage::Default
-                                                    } else {
-                                                        InlineStage::Record
-                                                    };
-                                                this.enter_inline_stage(next, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(top_hud_btn(
-                                            t,
-                                            "L",
-                                            "capture-longshot.svg",
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let next =
-                                                    if this.inline_stage == InlineStage::Longshot {
-                                                        InlineStage::Default
-                                                    } else {
-                                                        InlineStage::Longshot
-                                                    };
-                                                this.enter_inline_stage(next, cx);
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(bar_sep(t))
-                                        .child(top_hud_btn(
-                                            t,
-                                            "P",
-                                            "sticky.svg",
-                                            cx.listener(|this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.finish(
-                                                    Some(CaptureOutcome::PinClipboard),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                        .child(top_hud_btn(
-                                            t,
-                                            "G",
-                                            "history.svg",
-                                            cx.listener(|this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.finish(
-                                                    Some(CaptureOutcome::OpenGallery),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
-                                        .child(top_hud_btn(
-                                            t,
-                                            ",",
-                                            "settings.svg",
-                                            cx.listener(|this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.finish(
-                                                    Some(CaptureOutcome::OpenSettings),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ))
+                                    bar.child(top_hud_mode_btn(
+                                        t,
+                                        "截图",
+                                        None,
+                                        "capture-area.svg",
+                                        stage == InlineStage::Default,
+                                        t.accent,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.enter_inline_stage(InlineStage::Default, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(top_hud_mode_btn(
+                                        t,
+                                        "录屏",
+                                        Some("R"),
+                                        "capture-record.svg",
+                                        stage == InlineStage::Record,
+                                        t.danger,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let next = if this.inline_stage == InlineStage::Record {
+                                                InlineStage::Default
+                                            } else {
+                                                InlineStage::Record
+                                            };
+                                            this.enter_inline_stage(next, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(top_hud_mode_btn(
+                                        t,
+                                        "长图",
+                                        Some("L"),
+                                        "capture-longshot.svg",
+                                        stage == InlineStage::Longshot,
+                                        t.teal,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let next = if this.inline_stage == InlineStage::Longshot
+                                            {
+                                                InlineStage::Default
+                                            } else {
+                                                InlineStage::Longshot
+                                            };
+                                            this.enter_inline_stage(next, cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(bar_sep(t))
+                                    .child(top_hud_btn(
+                                        t,
+                                        "C",
+                                        "color-picker.svg",
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_selection_and_annotations(window, cx);
+                                            this.mode = CaptureMode::ColorPicker;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(top_hud_btn(
+                                        t,
+                                        "P",
+                                        "sticky.svg",
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.finish(
+                                                Some(CaptureOutcome::PinClipboard),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(top_hud_btn(
+                                        t,
+                                        "G",
+                                        "history.svg",
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.finish(
+                                                Some(CaptureOutcome::OpenGallery),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(top_hud_btn(
+                                        t,
+                                        ",",
+                                        "settings.svg",
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.finish(
+                                                Some(CaptureOutcome::OpenSettings),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
                                 }),
                         ),
                 )
@@ -3937,7 +3949,7 @@ enum ActionIconTone {
 }
 
 fn bar_sep(t: &StudioTheme) -> impl IntoElement {
-    div().w(px(1.0)).h(px(20.0)).mx(px(2.0)).bg(t.hairline())
+    bar_divider(t, 20.0)
 }
 
 fn overlay_icon_pill(
@@ -4095,38 +4107,120 @@ fn icon_action_btn(
         .child(svg().path(icon).size(px(22.0)).text_color(rgb(icon_color)))
 }
 
-fn sub_icon_toggle(
+fn cta_action_btn(
     t: &StudioTheme,
     icon: &'static str,
-    active: bool,
+    label: &'static str,
+    tone: ActionIconTone,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    div()
-        .size(px(28.0))
-        .rounded(px(7.0))
+    let base = div()
+        .h(px(34.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
+        .gap(px(5.0))
+        .cursor_pointer();
+    let styled = match tone {
+        ActionIconTone::Primary => {
+            let hover_bg = t.primary_pill_hover_bg();
+            base.bg(t.primary_pill_bg())
+                .shadow(t.accent_cta_shadows())
+                .hover(move |s| s.bg(hover_bg))
+        }
+        ActionIconTone::Rose => {
+            let bg = rgb(t.danger);
+            let hover_bg = theme::with_alpha(t.danger, 0.88);
+            base.bg(bg).hover(move |s| s.bg(hover_bg))
+        }
+        ActionIconTone::Teal => {
+            let bg = rgb(t.teal);
+            let hover_bg = theme::with_alpha(t.teal, 0.88);
+            base.bg(bg).hover(move |s| s.bg(hover_bg))
+        }
+        ActionIconTone::Neutral => {
+            let hover_bg = t.ctl_hover();
+            base.bg(t.ctl_fill()).hover(move |s| s.bg(hover_bg))
+        }
+    };
+    styled
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(svg().path(icon).size(px(16.0)).text_color(rgb(0xffffff)))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff))
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
+fn top_hud_mode_btn(
+    t: &StudioTheme,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    icon: &'static str,
+    active: bool,
+    accent: u32,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = t.ctl_hover();
+    let active_bg = theme::with_alpha(accent, if t.is_dark { 0.22 } else { 0.12 });
+    let active_border = theme::with_alpha(accent, 0.45);
+    div()
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
         .bg(if active {
-            theme::with_alpha(t.accent, 0.14)
+            active_bg
         } else {
             rgba(0x00000000).into()
         })
         .border_1()
         .border_color(if active {
-            theme::with_alpha(t.accent, 0.45)
+            active_border
         } else {
             rgba(0x00000000).into()
         })
-        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
         .on_mouse_down(MouseButton::Left, handler)
-        .child(svg().path(icon).size(px(18.0)).text_color(if active {
-            rgb(t.accent)
+        .child(svg().path(icon).size(px(15.0)).text_color(rgb(if active {
+            accent
         } else {
-            rgb(t.text_primary)
-        }))
+            t.text_primary
+        })))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(rgb(if active { accent } else { t.text_primary }))
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .when_some(shortcut, |d, sc| {
+            d.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(t.ctl_fill())
+                    .text_size(px(10.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if active { accent } else { t.text_secondary }))
+                    .child(sc),
+            )
+        })
 }
 
 fn top_hud_btn(

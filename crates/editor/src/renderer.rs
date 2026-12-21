@@ -189,7 +189,7 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
                 font_files,
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             let primary = Some("Helvetica Neue");
             let common = leak_family_list(
@@ -204,6 +204,41 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
                 primary,
                 common,
                 han,
+                font_files: Vec::new(),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let primary = Some("Segoe UI");
+            let common = leak_family_list(
+                vec![
+                    "Segoe UI".into(),
+                    "Microsoft YaHei UI".into(),
+                    "Microsoft YaHei".into(),
+                ],
+                PlatformFallback.common_fallback(),
+            );
+            let han = leak_family_list(
+                vec![
+                    "Microsoft YaHei UI".into(),
+                    "Microsoft YaHei".into(),
+                    "SimHei".into(),
+                ],
+                PlatformFallback.script_fallback(Script::Han, locale),
+            );
+            SystemFontconfig {
+                primary,
+                common,
+                han,
+                font_files: Vec::new(),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            SystemFontconfig {
+                primary: None,
+                common: PlatformFallback.common_fallback(),
+                han: PlatformFallback.script_fallback(Script::Han, locale),
                 font_files: Vec::new(),
             }
         }
@@ -806,12 +841,6 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
                     pb.move_to(start.x, start.y);
                     pb.quad_to(ctrl.x, ctrl.y, end.x, end.y);
                     push_head(&mut pb, *end, end.x - ctrl.x, end.y - ctrl.y);
-                }
-                ArrowStyle::Double => {
-                    pb.move_to(start.x, start.y);
-                    pb.line_to(end.x, end.y);
-                    push_head(&mut pb, *end, end.x - start.x, end.y - start.y);
-                    push_head(&mut pb, *start, start.x - end.x, start.y - end.y);
                 }
                 ArrowStyle::Standard => {
                     pb.move_to(start.x, start.y);

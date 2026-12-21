@@ -12,9 +12,10 @@ use objc2_core_foundation::{
     kCFRunLoopCommonModes,
 };
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventGetFlags, CGEventGetIntegerValueField, CGEventMask,
-    CGEventTapCreate, CGEventTapEnable, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGPreflightListenEventAccess, CGRequestListenEventAccess,
+    CGEvent, CGEventField, CGEventFlags, CGEventGetFlags, CGEventGetIntegerValueField,
+    CGEventGetLocation, CGEventMask, CGEventTapCreate, CGEventTapEnable, CGEventTapLocation,
+    CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGPreflightListenEventAccess, CGRequestListenEventAccess,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -24,7 +25,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::record::input_tracker::InputOverlayOptions;
 use crate::record::input_tracker::{
-    InputSignal, InputStateTracker, MouseButtonKind, compute_overlay_box, mac_vk_to_evdev,
+    InputSignal, InputStateTracker, MouseButtonKind, mac_vk_to_evdev,
 };
 
 pub fn is_evdev_readable() -> bool {
@@ -33,6 +34,7 @@ pub fn is_evdev_readable() -> bool {
 
 static STOP_OVERLAY: AtomicBool = AtomicBool::new(false);
 static TRACKER: OnceLock<Mutex<InputStateTracker>> = OnceLock::new();
+static REGION_ORIGIN: OnceLock<(f32, f32)> = OnceLock::new();
 static TAP_FLAGS: Mutex<CGEventFlags> = Mutex::new(CGEventFlags::empty());
 
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
@@ -87,17 +89,41 @@ unsafe extern "C-unwind" fn event_tap_cb(
                 *prev = next;
             }
         }
-        CGEventType::LeftMouseDown => {
-            signals[0] = Some(InputSignal::MousePress(MouseButtonKind::Left));
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => {
+            let loc = CGEventGetLocation(Some(ev));
+            let (ox, oy) = REGION_ORIGIN.get().copied().unwrap_or((0.0, 0.0));
+            signals[0] = Some(InputSignal::CursorMove {
+                x: loc.x as f32 - ox,
+                y: loc.y as f32 - oy,
+            });
             n = 1;
+        }
+        CGEventType::LeftMouseDown => {
+            let loc = CGEventGetLocation(Some(ev));
+            let (ox, oy) = REGION_ORIGIN.get().copied().unwrap_or((0.0, 0.0));
+            signals[0] = Some(InputSignal::CursorMove {
+                x: loc.x as f32 - ox,
+                y: loc.y as f32 - oy,
+            });
+            signals[1] = Some(InputSignal::MousePress(MouseButtonKind::Left));
+            n = 2;
         }
         CGEventType::LeftMouseUp => {
             signals[0] = Some(InputSignal::MouseRelease(MouseButtonKind::Left));
             n = 1;
         }
         CGEventType::RightMouseDown => {
-            signals[0] = Some(InputSignal::MousePress(MouseButtonKind::Right));
-            n = 1;
+            let loc = CGEventGetLocation(Some(ev));
+            let (ox, oy) = REGION_ORIGIN.get().copied().unwrap_or((0.0, 0.0));
+            signals[0] = Some(InputSignal::CursorMove {
+                x: loc.x as f32 - ox,
+                y: loc.y as f32 - oy,
+            });
+            signals[1] = Some(InputSignal::MousePress(MouseButtonKind::Right));
+            n = 2;
         }
         CGEventType::RightMouseUp => {
             signals[0] = Some(InputSignal::MouseRelease(MouseButtonKind::Right));
@@ -112,12 +138,19 @@ unsafe extern "C-unwind" fn event_tap_cb(
                 4 => MouseButtonKind::SideFwd,
                 _ => MouseButtonKind::Middle,
             };
-            signals[0] = Some(if ev_type == CGEventType::OtherMouseDown {
-                InputSignal::MousePress(btn)
+            if ev_type == CGEventType::OtherMouseDown {
+                let loc = CGEventGetLocation(Some(ev));
+                let (ox, oy) = REGION_ORIGIN.get().copied().unwrap_or((0.0, 0.0));
+                signals[0] = Some(InputSignal::CursorMove {
+                    x: loc.x as f32 - ox,
+                    y: loc.y as f32 - oy,
+                });
+                signals[1] = Some(InputSignal::MousePress(btn));
+                n = 2;
             } else {
-                InputSignal::MouseRelease(btn)
-            });
-            n = 1;
+                signals[0] = Some(InputSignal::MouseRelease(btn));
+                n = 1;
+            }
         }
         CGEventType::ScrollWheel => {
             let dy =
@@ -169,7 +202,14 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     }
 
     STOP_OVERLAY.store(false, Ordering::Relaxed);
-    let _ = TRACKER.set(Mutex::new(InputStateTracker::new(options.position)));
+    let logical_w = options.w.max(64);
+    let logical_h = options.h.max(48);
+    let _ = REGION_ORIGIN.set((options.x as f32, options.y as f32));
+    let _ = TRACKER.set(Mutex::new(InputStateTracker::new_with_bounds(
+        options.position,
+        logical_w as f32,
+        logical_h as f32,
+    )));
     unsafe {
         libc::signal(
             libc::SIGINT,
@@ -181,8 +221,8 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
         );
     }
 
-    let (margin_left, margin_top, logical_w, logical_h) =
-        compute_overlay_box(options.x, options.y, options.w, options.h, options.position);
+    let margin_left = options.x;
+    let margin_top = options.y;
     let scale = options.scale.max(1.0) as f32;
     let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
     let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
@@ -194,6 +234,10 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
         let mask: CGEventMask = (1 << CGEventType::KeyDown.0)
             | (1 << CGEventType::KeyUp.0)
             | (1 << CGEventType::FlagsChanged.0)
+            | (1 << CGEventType::MouseMoved.0)
+            | (1 << CGEventType::LeftMouseDragged.0)
+            | (1 << CGEventType::RightMouseDragged.0)
+            | (1 << CGEventType::OtherMouseDragged.0)
             | (1 << CGEventType::LeftMouseDown.0)
             | (1 << CGEventType::LeftMouseUp.0)
             | (1 << CGEventType::RightMouseDown.0)
@@ -272,8 +316,12 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                                 let _ = view.update(cx, |this, cx| {
                                     let unchanged = this.last_frame.as_ref().is_some_and(|prev| {
                                         prev.keycaps == frame.keycaps
-                                            && prev.mouse == frame.mouse
                                             && (prev.opacity - frame.opacity).abs() < 0.015
+                                            && prev.trail.is_empty()
+                                            && frame.trail.is_empty()
+                                            && prev.ripples.is_empty()
+                                            && frame.ripples.is_empty()
+                                            && prev.cursor_hold == frame.cursor_hold
                                     });
                                     if !unchanged {
                                         if frame.is_empty() {

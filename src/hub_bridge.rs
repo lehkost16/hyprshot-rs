@@ -145,7 +145,8 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
                 | HubAction::AbortSession(_)
         )
     {
-        sleep(Duration::from_millis(200));
+        // Clear compositor `windowsOut` animations cleanly before grabbing frames.
+        sleep(Duration::from_millis(380));
     }
 
     let exe = std::env::current_exe().context("Cannot locate hyshot executable")?;
@@ -247,7 +248,36 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
             },
         ];
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let (capture_proto, capture_ok) = crate::screen_capture::probe_capture_protocol();
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        return vec![
+            HealthCheckItem {
+                name: capture_proto.to_string(),
+                ok: capture_ok,
+            },
+            HealthCheckItem {
+                name: "Windows Clipboard".to_string(),
+                ok: hyshot_editor::clipboard::is_available(),
+            },
+            HealthCheckItem {
+                name: "FFmpeg (MP4 录屏)".to_string(),
+                ok: ffmpeg_ok,
+            },
+            HealthCheckItem {
+                name: "OCR (built-in)".to_string(),
+                ok: hyshot_editor::ocr::is_available_for(&config.ocr),
+            },
+        ];
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let wayland_ok = std::env::var_os("WAYLAND_DISPLAY").is_some();
         let (capture_proto, capture_ok) = crate::screen_capture::probe_capture_protocol();
@@ -303,6 +333,7 @@ pub(crate) fn to_hub_config(config: &Config) -> HubConfig {
         external,
         longshot_fps: config.longshot.fps,
         longshot_after_save: config.longshot.after_save.clone(),
+        longshot_direction: config.longshot.direction.clone(),
         record_hide_cursor: config.record.hide_cursor,
         record_fps: config.record.fps,
         record_quality: config.record.quality.clone(),
@@ -344,6 +375,7 @@ pub(crate) fn apply_hub_config(config: &mut Config, hub: &HubConfig) {
         .collect();
     config.longshot.fps = hub.longshot_fps;
     config.longshot.after_save = config::normalize_longshot_after_save(&hub.longshot_after_save);
+    config.longshot.direction = config::normalize_longshot_direction(&hub.longshot_direction);
     config.record.hide_cursor = hub.record_hide_cursor;
     config.record.fps = hub.record_fps;
     config.record.quality = hub.record_quality.clone();

@@ -1,20 +1,20 @@
 # Hyshot Architecture
 
-Hyshot is a cross-platform native desktop application (Linux Wayland and macOS 14+) organized as a Rust workspace. The root binary owns command dispatch, display/compositor queries, configuration persistence, process/session supervision, system tray / menu bar integration, in-process recording, and scrolling-screenshot stitching. The shared `hyshot-core` and `hyshot-editor` crates provide immutable pixel documents and GPU-accelerated GPUI interfaces for Smart Capture, inline annotation, floating Pin windows, the recording Control Pill, and the Studio Hub.
+Hyshot is a cross-platform native desktop application (Linux Wayland, macOS 14+, and Windows) organized as a Rust workspace. The root binary owns command dispatch, display/compositor queries, configuration persistence, process/session supervision, system tray / menu bar integration, in-process recording, and vertical/horizontal scrolling-screenshot stitching. The shared `hyshot-core`, `hyshot-kernels`, and `hyshot-editor` crates provide immutable pixel documents, pure image/scroll kernels, and GPU-accelerated GPUI interfaces for Smart Capture, inline annotation, floating Pin windows, the recording Control Pill, and the Studio Hub.
 
 ## Cross-Platform Backend Matrix
 
 Platform-specific backends are selected at compile time (`#[cfg(target_os = ...)]`) behind matching module interfaces while keeping annotation, OCR, QR, `GifSink` (`gifski`), `LiveStitcher`, and managed media vaults shared:
 
-| Capability | Linux (Wayland) | macOS 14+ (Aqua / Metal) |
-| :--- | :--- | :--- |
-| Capture & Displays | `ext-image-copy-capture` / `grim-rs` + Hyprland/xdg_output | `ScreenCaptureKit` (`SCScreenshotManager`) + `CGGetActiveDisplayList` / `CGWindowListCopyWindowInfo` |
-| Recording (`VideoSink`) | In-process `LibavSink` (`h264_vaapi` → `libx264` + PulseAudio AAC) & `GifSink` | In-process `AvAssetWriterSink` (VideoToolbox H.264 + AAC via `SCStream`) & `GifSink` |
-| Longshot Frame Stream | Wayland SHM capture → `LiveStitcher` | `SCStream` RGBA capture → `LiveStitcher` |
-| Input Overlay | `/dev/input/event*` (`evdev`) + `layer-shell` | `CGEventTapCreate` + click-through floating GPUI window |
-| Clipboard & File Drag | `wl-clipboard-rs` + `wl_data_device` | `NSPasteboard` + `NSDraggingSession` |
-| Tray, Hotkeys & Autostart | `zbus` SNI tray, compositor bindings, XDG desktop autostart | `tray-icon` menu bar (`LSUIElement`), `global-hotkey`, `SMAppService` |
-| Managed Data Vault | `~/.local/share/hyshot/media/` | `~/Library/Application Support/hyshot/media/` |
+| Capability | Linux (Wayland) | macOS 14+ (Aqua / Metal) | Windows (Win32) |
+| :--- | :--- | :--- | :--- |
+| Capture & Displays | `ext-image-copy-capture` / `grim-rs` + `zxdg_output` / Hyprland | `ScreenCaptureKit` (`SCScreenshotManager`) + CoreGraphics | Win32 GDI BitBlt + monitor enumeration |
+| Recording (`VideoSink`) | In-process `record-worker` (`LibavSink` VA-API → `libx264` + AAC) & `GifSink` | In-process `AvAssetWriterSink` (`SCStream` H.264 + AAC) & `GifSink` | In-process `record-worker` (`ffmpeg` pipe / `GifSink`) |
+| Longshot Frame Stream | Wayland SHM capture → `LiveStitcher` (`Auto`/`Vertical`/`Horizontal`) | `SCStream` RGBA capture → `LiveStitcher` | Win32 GDI RGBA capture → `LiveStitcher` |
+| Input Overlay | `ext-image-copy-capture-v1` cursor session + `evdev` + `layer-shell` | `CGEventTapCreate` + click-through floating GPUI window | `GetCursorPos` + `GetAsyncKeyState` + click-through GPUI window |
+| Clipboard & File Drag | `wl-clipboard-rs` + `wl_data_device` | `NSPasteboard` + `NSDraggingSession` | Win32 Clipboard / native editor integration |
+| Tray, Hotkeys & Autostart | `zbus` SNI tray, compositor bindings, XDG desktop autostart | `tray-icon` menu bar (`LSUIElement`), `global-hotkey`, `SMAppService` | `tray-icon`, `global-hotkey`, Run registry |
+| Managed Data Vault | `~/.local/share/hyshot/media/` | `~/Library/Application Support/hyshot/media/` | `%LOCALAPPDATA%\hyshot\media\` |
 
 ## Workspace Topology
 
@@ -79,8 +79,8 @@ flowchart LR
     OVERLAY -->|"Enter / Double-click"| COPY["save::save_image(None)\nBuilt-in clipboard + toast"]
     OVERLAY -->|"Ctrl+S / Save"| SAVE["save::save_image(Some(path))\nWrite file + built-in clipboard + action toast"]
     OVERLAY -->|"P / Pin"| PIN["hyshot pin <handoff.png>\n1:1 DPI EditorView (collapsed)"]
-    OVERLAY -->|"R / Record"| REC["record::handle_record\nwl-screenrec + Overlay + ControlPill"]
-    OVERLAY -->|"L / Longshot"| LS["longshot::handle_longshot\nwl-screenrec + Overlay + ControlPill -> Stitcher"]
+    OVERLAY -->|"R / Record"| REC["record::handle_record\nrecord-worker + Overlay + InputOverlay + ControlPill"]
+    OVERLAY -->|"L / Longshot"| LS["longshot::handle_longshot\nlongshot-worker + Overlay + ControlPill -> LiveStitcher"]
     OVERLAY -->|"OCR / External"| EXT["external::run\nTemp PNG -> sh -c -> built-in clipboard"]
     OVERLAY -->|"G / , (top HUD)"| HUB["HubView\nGallery / Settings"]
 ```
@@ -110,21 +110,23 @@ Hyshot uses three distinct GPUI surface configurations so compositor rules never
 - `src/hub_bridge.rs`: Bridges `Config`, recent media scanning, system tray controls, and dependency health checks into `HubView`.
 - `src/tray.rs`: Native Wayland system tray implementing `org.kde.StatusNotifierItem` and `com.canonical.dbusmenu` over `zbus`, plus XDG autostart desktop entry management.
 - `src/capture_session.rs` and `src/capture_session/process.rs`: Atomic lockfile (`SessionLock`), pidfd-backed process identity and liveness checks, isolated orphan journals (`record.orphans.json` and `longshot.orphans.json`), safe non-overlapping Control Pill placement (`compute_safe_pill_position`), and Hyprland window positioning.
-- `src/record/mod.rs`: Region recording with `wl-screenrec`, hidden intermediate files, GIF conversion via `ffmpeg`, and non-clobbering final publish.
-- `src/longshot/`: Scrolling screenshot orchestration (`mod.rs`), bounded `ffmpeg` frame decoding (`decoder.rs`), incremental column-SAD stitching with center-band sampling (`stitcher.rs`), bounded RGB canvas (`canvas.rs`), and native `zwlr_layer_shell_v1` selection border (`overlay.rs`).
+- `src/record/mod.rs`: Region recording with in-process `record-worker`, `ext-image-copy-capture-v1` + `evdev` click-through input overlay, hidden intermediate files, GIF encoding via `gifski`, and non-clobbering final publish.
+- `src/longshot/`: Scrolling screenshot orchestration (`mod.rs`), bounded `ffmpeg` frame decoding (`decoder.rs`), incremental column-SAD stitching with `Auto`/`Vertical`/`Horizontal` modes (`stitcher.rs`), bounded RGB canvas (`canvas.rs`), and `wp_viewporter` 1:1 double-buffered `zwlr_layer_shell_v1` selection border (`overlay.rs`, `OUTER_GAP = 3`).
 - `src/config.rs` and `src/editor_state.rs`: Atomic TOML persistence separating explicit preferences (`~/.config/hyshot/config.toml`) from remembered per-tool brush styles (`~/.config/hyshot/editor-state.toml`).
-- `src/save.rs` and `src/external.rs`: Built-in Wayland clipboard serving (`wl-clipboard-rs`), actionable D-Bus file notifications (`notify-rust` via `notify-wait`), `.desktop` MIME handler launching, and sandboxed temporary-PNG external command execution.
+- `src/save.rs` and `src/external.rs`: Built-in Wayland clipboard serving (`wl-clipboard-rs`), gallery-first actionable D-Bus notifications (`notify-rust` via `notify-wait`, actions: `查看画廊` / `删除`), `.desktop` MIME handler launching, and sandboxed temporary-PNG external command execution.
 
 ### Shared Crates (`crates/`)
 
 - `crates/core`: `ImageDocument` (immutable `Arc<RgbaImage>` with EXIF normalization and 256 MiB decode ceiling) and `LogicalRect`.
+- `crates/kernels`: Pure pixel/codec/scroll kernels including tiled RGB transpose (`scroll::transpose_rgb`) for horizontal longshot stitching.
 - `crates/editor`:
-  - `annotations.rs` & `renderer.rs`: Shared 11-tool annotation model, palette, and `tiny-skia` + `cosmic-text` rasterization (matching GPUI's system font & fallback chain).
-  - `capture_ui.rs`: Fullscreen frozen selection, window snapping, pixel loupe, live selection-local compositing cache, and Snipaste-style inline annotation toolbar.
-  - `ui/editor_view.rs` & `ui/layout.rs`: Standalone editor and floating Pin window with DPI-aware 1:1 scaling, scroll zoom, and collapsible toolbars.
-  - `hub.rs` & `ui/hub_view.rs`: Studio homepage, 3-column thumbnail gallery, and minimal icon-led settings views.
-  - `control_pill.rs`: Compact `228x44` recording/longshot timer pill with stop and cancel actions.
-  - `ui/theme.rs` & `assets/icons/`: Porcelain light color tokens, layered soft shadows, and 36 unified `24x24` hand-drawn SVG icons embedded via `rust-embed`.
+  - `annotations.rs` & `renderer.rs`: Grouped annotation model (Standard/Curved arrows, WYSIWYG plain text, unified Shape/Connector/Pen groups) and `tiny-skia` + `cosmic-text` rasterization.
+  - `capture_ui.rs`: Fullscreen frozen selection, window snapping, pixel loupe, live selection-local compositing cache, top mode HUD (`截图`/`录屏`/`长图`), and compact unified annotation toolbar.
+  - `ui/editor_view.rs` & `ui/layout.rs`: Standalone editor and floating Pin window with DPI-aware 1:1 scaling, scroll zoom, and collapsible toolbars (`PRIMARY_TOOLBAR_WIDTH = 538`).
+  - `hub.rs` & `ui/hub_view.rs`: 4-pillar Studio navigation (`开始 · 画廊 · 工坊 · 设置`) with unified `工坊` sub-tabs (`识字翻译 | 取色板 | 码签`).
+  - `input_overlay.rs`: High-DPI `tiny-skia` renderer for quadratic-smoothed cursor silk ribbon, optical click ripples, and keyboard-only bottom keycap capsule.
+  - `control_pill.rs`: Compact `224x40` recording / `264x40` longshot timer pill with live axis/px telemetry, stop, and cancel actions.
+  - `ui/theme.rs` & `assets/icons/`: Xuan-paper & porcelain light preset (automatically adapting to system GTK/Aqua/Win32 dark/light themes) and unified SVG icons embedded via `rust-embed`.
 
 ## Key Contracts & Invariants
 
@@ -142,7 +144,8 @@ Wayland compositors scale logical surface coordinates by `scale_factor` (for exa
 
 - Recording and Longshot maintain independent state files (`record.json`, `longshot.json`) and independent orphan journals (`record.orphans.json`, `longshot.orphans.json`) so one workflow never terminates the other.
 - Stale state files whose tracked processes have already exited are detected via `Session::is_any_process_alive()` and cleared before starting a fresh session.
-- `compute_safe_pill_position()` places the `228x44` Control Pill strictly outside the selected capture region plus its 16px overlay border margin, falling back to an adjacent monitor when a capture spans an entire output.
+- `compute_safe_pill_placement()` places the Control Pill strictly outside the selected capture region plus its outward overlay border moat, falling back to an adjacent monitor when a capture spans an entire output.
+- The Wayland selection border (`src/longshot/overlay.rs`) renders via `wp_viewporter` 1:1 physical-pixel double-buffered SHM with a `3px` logical transparent safety gap outside the capture rect; `StartedCapture::start` maps and settles the border before starting frame capture so compositor `layersIn`/`layersOut` animations never flash into screenshots or recordings.
 
 ### Explicit Memory Ceilings & Longshot Stitching
 

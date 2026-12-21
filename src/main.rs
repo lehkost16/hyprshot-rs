@@ -12,6 +12,9 @@ mod countdown;
 #[cfg(target_os = "macos")]
 #[path = "macos/countdown.rs"]
 mod countdown;
+#[cfg(target_os = "windows")]
+#[path = "windows/countdown.rs"]
+mod countdown;
 mod editor_state;
 mod external;
 mod geometry;
@@ -26,12 +29,20 @@ mod screen_capture;
 #[cfg(target_os = "macos")]
 #[path = "macos/screen_capture.rs"]
 mod screen_capture;
+#[cfg(target_os = "windows")]
+#[path = "windows/screen_capture.rs"]
+mod screen_capture;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(target_os = "macos")]
 #[path = "macos/tray.rs"]
 mod tray;
+#[cfg(target_os = "windows")]
+#[path = "windows/tray.rs"]
+mod tray;
 mod utils;
+#[cfg(target_os = "windows")]
+mod windows;
 mod workflow;
 
 pub use cli::{Args, Subcommands, default_filename};

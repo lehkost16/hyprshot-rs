@@ -9,46 +9,7 @@ use gpui::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BorderColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl BorderColor {
-    pub fn for_kind(kind: &str) -> Self {
-        match kind {
-            "longshot" => Self {
-                r: 16,
-                g: 136,
-                b: 188,
-            },
-            _ => Self {
-                r: 228,
-                g: 86,
-                b: 73,
-            },
-        }
-    }
-
-    pub fn for_kind_desktop(kind: &str) -> Self {
-        let fallback = Self::for_kind(kind);
-        let theme = hyshot_editor::ui::theme::StudioTheme::detect();
-        if !theme.is_dark && theme.accent == hyshot_editor::ui::theme::ACCENT_BLUE {
-            return fallback;
-        }
-        let hex = match kind {
-            "longshot" => theme.teal,
-            _ => theme.danger,
-        };
-        Self {
-            r: (((hex >> 16) & 0xFF) as u8).clamp(1, 254),
-            g: (((hex >> 8) & 0xFF) as u8).clamp(1, 254),
-            b: ((hex & 0xFF) as u8).clamp(1, 254),
-        }
-    }
-}
+pub use hyshot_editor::BorderColor;
 
 pub struct OverlayOptions {
     pub x: i32,
@@ -102,7 +63,7 @@ pub fn run_overlay(options: OverlayOptions) -> Result<()> {
         );
     }
 
-    let pad = 4i32;
+    let pad = 5i32;
     let bx = (options.x - pad) as f32;
     let by = (options.y - pad) as f32;
     let bw = (options.w + pad * 2).max(8) as f32;

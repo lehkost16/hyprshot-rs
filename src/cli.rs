@@ -58,6 +58,8 @@ pub enum Subcommands {
     Longshot {
         #[arg(long, allow_hyphen_values = true)]
         geometry: Option<String>,
+        #[arg(long)]
+        direction: Option<String>,
     },
     #[command(about = "Start or stop region screen recording")]
     Record {
@@ -195,6 +197,8 @@ pub enum Subcommands {
         oh: i32,
         #[arg(long, default_value_t = 24)]
         fps: u32,
+        #[arg(long, default_value = "auto")]
+        direction: String,
         #[arg(long)]
         debug: bool,
     },

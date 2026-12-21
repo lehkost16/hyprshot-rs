@@ -17,7 +17,11 @@ pub fn begin_file_drag(window: &Window, file_path: &Path, preview: Option<&RgbaI
     {
         return crate::macos::drag::begin_file_drag(window, file_path, preview);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows::drag::begin_file_drag(window, file_path, preview);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let uri = crate::clipboard::file_uri(file_path);
         let uri_list = format!("{uri}\r\n");

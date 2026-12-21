@@ -11,7 +11,19 @@ mod process;
 #[cfg(target_os = "macos")]
 #[path = "macos/process.rs"]
 mod process;
+#[cfg(target_os = "windows")]
+use crate::windows::process::ProcessIdentity;
+#[cfg(not(target_os = "windows"))]
 use process::ProcessIdentity;
+
+#[cfg(unix)]
+const SIG_INT: i32 = libc::SIGINT;
+#[cfg(unix)]
+const SIG_TERM: i32 = libc::SIGTERM;
+#[cfg(not(unix))]
+const SIG_INT: i32 = 2;
+#[cfg(not(unix))]
+const SIG_TERM: i32 = 15;
 
 use crate::compositor::MonitorInfo;
 use crate::geometry::Geometry;
@@ -49,18 +61,57 @@ impl StartedCapture {
         debug: bool,
     ) -> Result<Self> {
         let log_path = crate::utils::runtime_state_path(&format!("{}-recorder.log", kind.as_arg()));
+        let overlay_stderr = if debug {
+            Stdio::from(std::fs::File::create(crate::utils::runtime_state_path(
+                &format!("{}-overlay.log", kind.as_arg()),
+            ))?)
+        } else {
+            Stdio::null()
+        };
+        // Spawn and settle the border overlay BEFORE starting the recorder so compositor
+        // `layersIn` animations never sweep across the initial captured video/longshot frames.
+        let mut overlay_child = Command::new(std::env::current_exe()?)
+            .arg("overlay")
+            .arg("--x")
+            .arg(geometry.x.to_string())
+            .arg("--y")
+            .arg(geometry.y.to_string())
+            .arg("--w")
+            .arg(geometry.width.to_string())
+            .arg("--h")
+            .arg(geometry.height.to_string())
+            .arg("--scale")
+            .arg(monitor.scale.to_string())
+            .arg("--monitor")
+            .arg(&monitor.name)
+            .arg("--ox")
+            .arg(monitor.x.to_string())
+            .arg("--oy")
+            .arg(monitor.y.to_string())
+            .arg("--kind")
+            .arg(kind.as_arg())
+            .args(debug.then_some("--debug"))
+            .stdout(Stdio::null())
+            .stderr(overlay_stderr)
+            .spawn()
+            .context("Failed to start capture overlay")?;
+        #[cfg(target_os = "linux")]
+        std::thread::sleep(std::time::Duration::from_millis(320));
+        if overlay_child.try_wait()?.is_some() {
+            anyhow::bail!("Capture overlay exited during startup");
+        }
+
         let mut capture = Self {
             recorder: recorder
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(std::fs::File::create(&log_path)?))
                 .spawn()
                 .context("Failed to start screen recorder")?,
-            overlay: None,
+            overlay: Some(overlay_child),
             committed: false,
         };
         // Encoder setup errors (e.g. no VA-API entrypoint) exit within ~100ms; catch them
-        // before the overlay and pill appear instead of failing later as an empty file.
-        // WebM muxers may buffer >3s before the first write, so a short grace window is the signal.
+        // cleanly instead of failing later as an empty file.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
         loop {
             if capture.recorder.try_wait()?.is_some() {
@@ -84,40 +135,6 @@ impl StartedCapture {
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        let stderr = if debug {
-            Stdio::from(std::fs::File::create(crate::utils::runtime_state_path(
-                &format!("{}-overlay.log", kind.as_arg()),
-            ))?)
-        } else {
-            Stdio::null()
-        };
-        capture.overlay = Some(
-            Command::new(std::env::current_exe()?)
-                .arg("overlay")
-                .arg("--x")
-                .arg(geometry.x.to_string())
-                .arg("--y")
-                .arg(geometry.y.to_string())
-                .arg("--w")
-                .arg(geometry.width.to_string())
-                .arg("--h")
-                .arg(geometry.height.to_string())
-                .arg("--scale")
-                .arg(monitor.scale.to_string())
-                .arg("--monitor")
-                .arg(&monitor.name)
-                .arg("--ox")
-                .arg(monitor.x.to_string())
-                .arg("--oy")
-                .arg(monitor.y.to_string())
-                .arg("--kind")
-                .arg(kind.as_arg())
-                .args(debug.then_some("--debug"))
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .spawn()
-                .context("Failed to start capture overlay")?,
-        );
         Ok(capture)
     }
 
@@ -167,8 +184,8 @@ pub(crate) fn compute_safe_pill_placement(
     monitor: &MonitorInfo,
     all_monitors: &[MonitorInfo],
 ) -> PillPlacement {
-    // Match the unified floating Control Pill surface (`PILL_WIDTH` × `PILL_HEIGHT` + 4px vertical buffer).
-    const PILL_W: i32 = 236;
+    // Match the widest floating Control Pill surface (`LONGSHOT_PILL_WIDTH` × `PILL_HEIGHT` + 4px vertical buffer).
+    const PILL_W: i32 = 276;
     const PILL_H: i32 = 44;
     // Overlay draws PADDING(10) + BORDER_THICK(6) = 16px outside selection.
     const CLEARANCE: i32 = 24;
@@ -379,19 +396,19 @@ impl Session {
     /// Terminates surviving overlay/pill/input-overlay helper processes after a recorder crash.
     pub fn reap_helpers(&self) {
         if let Ok(Some(handle)) = self.overlay.open() {
-            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.signal(SIG_TERM);
             let _ = handle.wait(1000);
         }
         if let Some(pill) = &self.pill
             && let Ok(Some(handle)) = pill.open()
         {
-            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.signal(SIG_TERM);
             let _ = handle.wait(800);
         }
         if let Some(input_ov) = &self.input_overlay
             && let Ok(Some(handle)) = input_ov.open()
         {
-            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.signal(SIG_TERM);
             let _ = handle.wait(800);
         }
     }
@@ -426,20 +443,25 @@ impl Session {
             .and_then(|identity| identity.open().ok().flatten());
 
         if let Some(process) = &recorder
-            && let Err(error) = process.signal(libc::SIGINT)
+            && let Err(error) = process.signal(SIG_INT)
         {
             first_error.get_or_insert(error);
         }
+        // Let the capture loop exit before tearing down the border overlay so compositor
+        // `layersOut` animations never flash into the final captured frame.
+        if recorder.is_some() && overlay.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(90));
+        }
         if let Some(process) = &overlay
-            && let Err(error) = process.signal(libc::SIGTERM)
+            && let Err(error) = process.signal(SIG_TERM)
         {
             first_error.get_or_insert(error);
         }
         if let Some(process) = &pill {
-            let _ = process.signal(libc::SIGTERM);
+            let _ = process.signal(SIG_TERM);
         }
         if let Some(process) = &input_ov {
-            let _ = process.signal(libc::SIGTERM);
+            let _ = process.signal(SIG_TERM);
         }
         // Allow up to 15s for large muxed recordings or stitched PNGs to flush cleanly.
         if let Some(process) = recorder
@@ -512,7 +534,7 @@ pub fn reap_orphans(path: &Path, debug: bool) {
             if debug {
                 eprintln!("Reaping orphaned capture process {}", identity.pid());
             }
-            let _ = handle.signal(libc::SIGTERM);
+            let _ = handle.signal(SIG_TERM);
             let _ = handle.wait(1000);
         }
     }
@@ -660,6 +682,7 @@ mod tests {
         assert!(SessionLock::acquire(&path).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_session_roundtrip_does_not_signal_on_finalize_retry() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -684,6 +707,7 @@ mod tests {
         assert_eq!(loaded.phase, Phase::Failed);
     }
 
+    #[cfg(unix)]
     #[test]
     fn orphan_journals_are_isolated_per_capture_kind_and_liveness_detects_dead_sessions() {
         let directory = tempfile::tempdir().unwrap();
@@ -723,6 +747,7 @@ mod tests {
         assert!(!dead_session.is_any_process_alive());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn abandoned_start_reaps_child() {
         let child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -735,6 +760,7 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn failed_state_commit_reaps_children() {
         let child = Command::new("sleep").arg("30").spawn().unwrap();
@@ -757,6 +783,7 @@ mod tests {
 
     /// The journal must survive a state file being deleted while the session is
     /// live: that is the only case it exists for.
+    #[cfg(unix)]
     #[test]
     fn journal_survives_missing_state_file() {
         let directory = tempfile::tempdir().unwrap();
@@ -789,6 +816,7 @@ mod tests {
 
     /// Reaping kills whatever is still journaled and leaves nothing behind, so
     /// the next capture starts from a clean slate.
+    #[cfg(unix)]
     #[test]
     fn reaping_terminates_journaled_processes() {
         let directory = tempfile::tempdir().unwrap();
@@ -822,6 +850,7 @@ mod tests {
     /// can or cannot be opened. A `?` on the overlay lookup used to return
     /// before the recorder was ever asked to stop, leaving it writing to disk
     /// forever with nothing tracking it.
+    #[cfg(unix)]
     #[test]
     fn stop_always_stops_the_recorder() {
         let mut recorder = Command::new("sleep").arg("30").spawn().unwrap();
@@ -901,6 +930,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn reap_helpers_terminates_surviving_overlay_and_pill_when_recorder_is_dead() {
         let mut overlay = Command::new("sleep").arg("30").spawn().unwrap();

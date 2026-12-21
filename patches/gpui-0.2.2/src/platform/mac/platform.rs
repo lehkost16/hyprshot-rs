@@ -517,7 +517,23 @@ impl Platform for MacPlatform {
         unsafe extern "C" fn quit(_: *mut c_void) {
             unsafe {
                 let app = NSApplication::sharedApplication(nil);
-                let _: () = msg_send![app, terminate: nil];
+                // Stop the run loop instead of `terminate:` so `Application::run` returns to Rust (matching Linux/Windows).
+                let _: () = msg_send![app, stop: nil];
+                let event: id = msg_send![
+                    class!(NSEvent),
+                    otherEventWithType: 15 as NSUInteger // NSEventTypeApplicationDefined
+                    location: cocoa::foundation::NSPoint::new(0.0, 0.0)
+                    modifierFlags: 0 as NSUInteger
+                    timestamp: 0.0f64
+                    windowNumber: 0 as NSInteger
+                    context: nil
+                    subtype: 0i16
+                    data1: 0 as NSInteger
+                    data2: 0 as NSInteger
+                ];
+                if !event.is_null() {
+                    let _: () = msg_send![app, postEvent: event atStart: YES];
+                }
             }
         }
     }

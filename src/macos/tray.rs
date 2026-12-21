@@ -8,7 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate};
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSRunLoop};
+use objc2_foundation::{NSObject, NSObjectProtocol};
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -142,8 +142,6 @@ pub fn run_tray(debug: bool) -> Result<()> {
         let proto: &ProtocolObject<dyn NSApplicationDelegate> =
             ProtocolObject::from_ref(&*delegate);
         app.setDelegate(Some(proto));
-        // Complete the AppKit launch handshake so LaunchServices routes reopen events to the tray.
-        app.finishLaunching();
         Some(delegate)
     } else {
         None
@@ -189,42 +187,54 @@ pub fn run_tray(debug: bool) -> Result<()> {
         .as_ref()
         .and_then(|m| register_hotkey(m, &config.hotkeys.ocr));
 
-    let run_loop = NSRunLoop::mainRunLoop();
-    loop {
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == item_capture.id() {
-                spawn_action("capture");
-            } else if ev.id == item_record.id() {
-                spawn_action("record");
-            } else if ev.id == item_longshot.id() {
-                spawn_action("longshot");
-            } else if ev.id == item_ocr.id() {
-                spawn_action("ocr");
-            } else if ev.id == item_studio.id() {
-                spawn_action("studio");
-            } else if ev.id == item_settings.id() {
-                spawn_action("settings");
-            } else if ev.id == item_quit.id() {
-                return Ok(());
+    let id_capture = item_capture.id().clone();
+    let id_record = item_record.id().clone();
+    let id_longshot = item_longshot.id().clone();
+    let id_ocr = item_ocr.id().clone();
+    let id_studio = item_studio.id().clone();
+    let id_settings = item_settings.id().clone();
+    let id_quit = item_quit.id().clone();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev| {
+        if ev.id == id_capture {
+            spawn_action("capture");
+        } else if ev.id == id_record {
+            spawn_action("record");
+        } else if ev.id == id_longshot {
+            spawn_action("longshot");
+        } else if ev.id == id_ocr {
+            spawn_action("ocr");
+        } else if ev.id == id_studio {
+            spawn_action("studio");
+        } else if ev.id == id_settings {
+            spawn_action("settings");
+        } else if ev.id == id_quit {
+            if let Some(mtm) = MainThreadMarker::new() {
+                NSApplication::sharedApplication(mtm).terminate(None);
+            } else {
+                std::process::exit(0);
             }
         }
+    })));
 
-        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state != HotKeyState::Pressed {
-                continue;
-            }
-            if Some(ev.id) == hk_capture {
-                spawn_action("capture");
-            } else if Some(ev.id) == hk_record {
-                spawn_action("record");
-            } else if Some(ev.id) == hk_longshot {
-                spawn_action("longshot");
-            } else if Some(ev.id) == hk_ocr {
-                spawn_action("ocr");
-            }
+    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+        if ev.state != HotKeyState::Pressed {
+            return;
         }
+        if Some(ev.id) == hk_capture {
+            spawn_action("capture");
+        } else if Some(ev.id) == hk_record {
+            spawn_action("record");
+        } else if Some(ev.id) == hk_longshot {
+            spawn_action("longshot");
+        } else if Some(ev.id) == hk_ocr {
+            spawn_action("ocr");
+        }
+    }));
 
-        let until = NSDate::dateWithTimeIntervalSinceNow(0.05);
-        let _ = unsafe { run_loop.runMode_beforeDate(NSDefaultRunLoopMode, &until) };
+    // Run the full AppKit event loop so status-item clicks, menus, hotkeys, and reopen events dispatch natively.
+    let _hotkey_mgr = hotkey_mgr;
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).run();
     }
+    Ok(())
 }

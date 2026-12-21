@@ -103,7 +103,9 @@ pub fn run_countdown(seconds: u32) -> Result<bool> {
                         }
                     })
                     .detach();
-                    CountdownView { remaining: rem }
+                    CountdownView {
+                        remaining: rem_for_view,
+                    }
                 })
             },
         );

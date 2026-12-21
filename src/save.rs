@@ -3,6 +3,7 @@ use notify_rust::Notification;
 use std::fs::{create_dir_all, write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// Saves encoded image bytes to `dest` (if provided), copies PNG bytes to the Wayland

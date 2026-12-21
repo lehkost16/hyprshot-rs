@@ -127,7 +127,7 @@ pub(crate) fn run_record_worker(opts: RecordWorkerOptions) -> Result<()> {
             }
             StreamEvent::Audio(sample) => {
                 if let Some(sink) = mp4_sink.as_mut() {
-                    sink.push_audio_sample(&sample);
+                    sink.push_audio_sample(&sample.0);
                 }
                 Ok(())
             }

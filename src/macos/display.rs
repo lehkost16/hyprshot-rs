@@ -1,12 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use hyshot_editor::WindowCandidate;
 use objc2_app_kit::NSWorkspace;
-use objc2_core_foundation::{
-    CFArray, CFDictionary, CFIndex, CFNumber, CFNumberType, CFString, Type as _,
-};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGRect};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelWidth,
-    CGEventCreate, CGEventGetLocation, CGGetActiveDisplayList, CGRect,
+    CGEventCreate, CGEventGetLocation, CGGetActiveDisplayList,
     CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
     kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
@@ -121,14 +119,14 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
                 .entry(mon.name.clone())
                 .or_default()
                 .push(WindowCandidate {
-                    x: x - mon.x,
-                    y: y - mon.y,
-                    width: w,
-                    height: h,
+                    x: (x - mon.x) as f32,
+                    y: (y - mon.y) as f32,
+                    w: w as f32,
+                    h: h as f32,
+                    title: String::new(),
                 });
         }
     }
-    let _ = CFArray::<CFDictionary>::type_id();
     result
 }
 

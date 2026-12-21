@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 //! macOS click-through keystroke & mouse overlay backed by `CGEventTapCreate` + GPUI.
 
 use anyhow::{Result, bail};
@@ -313,7 +315,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                                 .and_then(|t| t.lock().ok())
                                 .map(|mut t| t.build_frame(Instant::now()));
                             if let Some(frame) = frame {
-                                let _ = view.update(cx, |this, cx| {
+                                let _ = view.update(cx, |this: &mut InputOverlayView, cx| {
                                     let unchanged = this.last_frame.as_ref().is_some_and(|prev| {
                                         prev.keycaps == frame.keycaps
                                             && (prev.opacity - frame.opacity).abs() < 0.015

@@ -26,9 +26,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::compositor::MonitorInfo;
 use crate::geometry::Geometry;
 use crate::macos::geometry::{bgra_strided_to_rgba, compute_display_source_rect, parse_display_id};
+
+// ScreenCaptureKit delivers retained CMSampleBuffers on its serial capture queue.
+pub(crate) struct SendSampleBuffer(pub(crate) Retained<CMSampleBuffer>);
+unsafe impl Send for SendSampleBuffer {}
 
 pub(crate) enum StreamEvent {
     Video {
@@ -38,7 +41,7 @@ pub(crate) enum StreamEvent {
         pts: Duration,
         cm_pts: CMTime,
     },
-    Audio(Retained<CMSampleBuffer>),
+    Audio(SendSampleBuffer),
 }
 
 struct OutputState {
@@ -75,11 +78,13 @@ define_class!(
             }
 
             if output_type == SCStreamOutputType::Screen {
-                let Some(img_buf) = CMSampleBufferGetImageBuffer(sample_buffer) else {
+                let Some(img_buf) = (unsafe { CMSampleBufferGetImageBuffer(sample_buffer) }) else {
                     return;
                 };
                 let pb = unsafe { &*((&*img_buf) as *const _ as *const CVPixelBuffer) };
-                if CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) != 0 {
+                if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) }
+                    != 0
+                {
                     return;
                 }
                 let w = CVPixelBufferGetWidth(pb);
@@ -92,10 +97,11 @@ define_class!(
                 } else {
                     Vec::new()
                 };
-                let _ = CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly);
+                let _ =
+                    unsafe { CVPixelBufferUnlockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) };
 
                 if !rgba.is_empty() {
-                    let cm_pts = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+                    let cm_pts = unsafe { CMSampleBufferGetPresentationTimeStamp(sample_buffer) };
                     let _ = state.tx.try_send(StreamEvent::Video {
                         rgba,
                         width: w as u32,
@@ -108,7 +114,7 @@ define_class!(
                 let retained =
                     unsafe { Retained::retain(sample_buffer as *const _ as *mut CMSampleBuffer) };
                 if let Some(sb) = retained {
-                    let _ = state.tx.try_send(StreamEvent::Audio(sb));
+                    let _ = state.tx.try_send(StreamEvent::Audio(SendSampleBuffer(sb)));
                 }
             }
         }

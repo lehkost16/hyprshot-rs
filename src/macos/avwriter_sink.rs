@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
-use objc2::AnyObject;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVFileTypeMPEG4,
     AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAverageBitRateKey, AVVideoCodecKey,
@@ -200,8 +200,10 @@ impl crate::record::sink::VideoSink for AvAssetWriterSink {
             None => 0,
         };
         self.last_pts_ms = Some(pts_ms);
-        let origin = self.session_origin.unwrap_or_else(|| CMTimeMake(0, 1000));
-        let cm_pts = CMTimeAdd(origin, CMTimeMake(pts_ms, 1000));
+        let origin = self
+            .session_origin
+            .unwrap_or_else(|| unsafe { CMTimeMake(0, 1000) });
+        let cm_pts = unsafe { CMTimeAdd(origin, CMTimeMake(pts_ms, 1000)) };
         self.push_video_cm(bytes, width, height, cm_pts)
     }
 
@@ -253,7 +255,7 @@ fn rgba_to_bgra_pixel_buffer(
         objc2_core_foundation::CFRetained::from_raw(std::ptr::NonNull::new_unchecked(pb_raw))
     };
 
-    let lock_rc = CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags(0));
+    let lock_rc = unsafe { CVPixelBufferLockBaseAddress(&pb, CVPixelBufferLockFlags(0)) };
     anyhow::ensure!(
         lock_rc == 0,
         "CVPixelBufferLockBaseAddress failed ({lock_rc})"
@@ -283,7 +285,7 @@ fn rgba_to_bgra_pixel_buffer(
             }
         }
     }
-    let _ = CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0));
+    let _ = unsafe { CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0)) };
     Ok(pb)
 }
 

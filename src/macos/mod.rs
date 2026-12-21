@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 #[cfg(target_os = "macos")]
 pub(crate) mod autostart;
 #[cfg(target_os = "macos")]

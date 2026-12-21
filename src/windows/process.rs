@@ -83,6 +83,7 @@ impl ProcessIdentity {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn for_test(pid: u32) -> Self {
         Self {
             pid,

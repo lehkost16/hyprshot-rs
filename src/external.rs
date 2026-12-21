@@ -196,6 +196,7 @@ fn clean_ocr_text(input: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn options() -> ExternalOptions {
         ExternalOptions {
             debug: false,

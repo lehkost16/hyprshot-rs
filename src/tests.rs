@@ -177,9 +177,15 @@ fn test_expand_path_tilde() {
 
 #[test]
 fn test_expand_path_env_vars() {
-    let home = env::var("HOME").expect("HOME is set");
-    let result = crate::config::expand_path("$HOME/screenshots").unwrap();
-    assert_eq!(result, PathBuf::from(home).join("screenshots"));
+    #[cfg(windows)]
+    let (var, expected) = (
+        "USERPROFILE",
+        env::var("USERPROFILE").expect("USERPROFILE is set"),
+    );
+    #[cfg(not(windows))]
+    let (var, expected) = ("HOME", env::var("HOME").expect("HOME is set"));
+    let result = crate::config::expand_path(&format!("${var}/screenshots")).unwrap();
+    assert_eq!(result, PathBuf::from(expected).join("screenshots"));
 }
 
 #[test]

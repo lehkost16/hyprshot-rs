@@ -230,7 +230,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                             };
                             last_frame = Some(frame);
                             let keep = this
-                                .update(cx, |view, cx| {
+                                .update(cx, |view: &mut InputOverlayView, cx| {
                                     view.current = next_img;
                                     cx.notify();
                                 })

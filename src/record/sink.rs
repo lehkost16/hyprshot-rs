@@ -131,6 +131,7 @@ fn rgba_bytes_to_pixels(bytes: &[u8]) -> Vec<RGBA8> {
 }
 
 /// Converts a packed raw capture frame (`rgba`, `rgb0`, `bgra`, `bgr0`) into packed RGBA8.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn raw_frame_to_rgba(
     bytes: &[u8],
     width: u32,

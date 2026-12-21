@@ -397,6 +397,7 @@ pub(crate) fn shell_quote(value: &str) -> String {
 
 /// Recovers fractional output scale from physical mode and `zxdg_output_v1` logical size,
 /// snapped to the Wayland 1/120th fractional-scale grid.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn infer_fractional_scale(
     mode_w: Option<i32>,
     mode_h: Option<i32>,

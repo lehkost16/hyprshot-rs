@@ -43,8 +43,9 @@ pub(crate) fn trigger_stop() {
 
 pub(crate) fn spawn_shutdown_guard() -> ShutdownGuard {
     STOP_REQUESTED.store(false, Ordering::Relaxed);
-    let event = crate::windows::process::create_current_stop_event();
+    let event_raw = crate::windows::process::create_current_stop_event().map(|h| h as usize);
     std::thread::spawn(move || {
+        let event = event_raw.map(|p| p as windows_sys::Win32::Foundation::HANDLE);
         while !STOP_REQUESTED.load(Ordering::Relaxed) {
             if crate::windows::process::is_stop_event_signaled(event) {
                 STOP_REQUESTED.store(true, Ordering::Relaxed);

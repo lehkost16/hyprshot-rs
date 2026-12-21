@@ -229,7 +229,7 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
     {
         let (capture_proto, capture_ok) = crate::screen_capture::probe_capture_protocol();
         let input_ok = crate::record::input_overlay::is_evdev_readable();
-        return vec![
+        vec![
             HealthCheckItem {
                 name: format!("{capture_proto} 屏幕录制权限"),
                 ok: capture_ok,
@@ -246,7 +246,7 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
                 name: "OCR (built-in)".to_string(),
                 ok: hyshot_editor::ocr::is_available_for(&config.ocr),
             },
-        ];
+        ]
     }
     #[cfg(target_os = "windows")]
     {
@@ -258,7 +258,7 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        return vec![
+        vec![
             HealthCheckItem {
                 name: capture_proto.to_string(),
                 ok: capture_ok,
@@ -275,7 +275,7 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
                 name: "OCR (built-in)".to_string(),
                 ok: hyshot_editor::ocr::is_available_for(&config.ocr),
             },
-        ];
+        ]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

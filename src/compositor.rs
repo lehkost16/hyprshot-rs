@@ -1,6 +1,8 @@
 //! Compositor metadata and thin backend adapter for capabilities not covered by
 //! standard Wayland protocols (focused output query, foreign window geometry, in-place Pin).
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use anyhow::{Context, Result};
 use hyshot_editor::WindowCandidate;
 use serde_json::Value;
@@ -208,11 +210,11 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
 pub(crate) fn active_window_info() -> (String, String) {
     #[cfg(target_os = "macos")]
     {
-        return crate::macos::display::active_window_info();
+        crate::macos::display::active_window_info()
     }
     #[cfg(target_os = "windows")]
     {
-        return crate::windows::display::active_window_info();
+        crate::windows::display::active_window_info()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

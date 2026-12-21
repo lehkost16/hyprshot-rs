@@ -95,7 +95,9 @@ fn copy_image_to_clipboard(image_bytes: &[u8]) -> Result<()> {
 }
 
 /// Action keys attached to the saved-media notification.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ACTION_GALLERY: &str = "open-gallery";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ACTION_DELETE: &str = "delete-file";
 
 /// Minimum on-screen time for a notification carrying action buttons.
@@ -181,6 +183,7 @@ pub fn spawn_notification_with_actions(
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileNotificationAction {
     OpenGallery,
@@ -546,6 +549,7 @@ fn mime_for_extension(ext: &str) -> Option<&'static str> {
 
 /// Reports whether a file has any execute bit set.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
@@ -554,12 +558,14 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
 /// Reports whether an executable is reachable on PATH, without shelling out.
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn which(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {

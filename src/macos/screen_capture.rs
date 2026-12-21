@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use anyhow::{Context, Result, bail};
 use block2::RcBlock;
 use image::RgbaImage;

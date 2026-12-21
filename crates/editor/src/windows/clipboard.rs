@@ -272,7 +272,9 @@ pub fn read_text_from_clipboard() -> Option<String> {
     let _guard = ClipboardGuard::open().ok()?;
     let bytes = read_global_bytes(CF_UNICODETEXT)?;
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&v| v != 0)
         .collect();

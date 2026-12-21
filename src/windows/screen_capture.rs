@@ -73,7 +73,7 @@ pub(crate) fn capture_region_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<
 
         anyhow::ensure!(rows > 0, "GetDIBits failed");
         // Convert BGRA -> opaque RGBA in place.
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             px[3] = 255;
         }

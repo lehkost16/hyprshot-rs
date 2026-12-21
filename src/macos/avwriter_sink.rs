@@ -110,7 +110,7 @@ impl AvAssetWriterSink {
             let v_rate = NSNumber::numberWithDouble(48_000.0);
             let v_ch = NSNumber::numberWithInteger(2);
             let v_br = NSNumber::numberWithInteger(128_000);
-            let audio_settings: Retained<NSDictionary<NSString, AnyObject>> = unsafe {
+            let audio_settings: Retained<NSDictionary<NSString, AnyObject>> =
                 NSDictionary::from_slices(
                     &[&*k_fmt, &*k_rate, &*k_ch, &*k_br],
                     &[
@@ -119,8 +119,7 @@ impl AvAssetWriterSink {
                         &*v_ch as &AnyObject,
                         &*v_br as &AnyObject,
                     ],
-                )
-            };
+                );
             let audio_media =
                 unsafe { AVMediaTypeAudio }.context("AVMediaTypeAudio unavailable")?;
             let input = unsafe {

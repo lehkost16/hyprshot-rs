@@ -229,8 +229,11 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     let phys_w = ((logical_w as f32) * scale).round().max(1.0) as u32;
     let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
 
-    let tap_rl: Arc<Mutex<Option<objc2_core_foundation::CFRetained<CFRunLoop>>>> =
-        Arc::new(Mutex::new(None));
+    // CFRunLoopStop is documented thread-safe even though CFRetained<CFRunLoop> is !Send.
+    struct SendRunLoop(objc2_core_foundation::CFRetained<CFRunLoop>);
+    unsafe impl Send for SendRunLoop {}
+
+    let tap_rl: Arc<Mutex<Option<SendRunLoop>>> = Arc::new(Mutex::new(None));
     let tap_rl_bg = tap_rl.clone();
     std::thread::spawn(move || {
         let mask: CGEventMask = (1 << CGEventType::KeyDown.0)
@@ -268,7 +271,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
             }
             CGEventTapEnable(&port, true);
             if let Ok(mut guard) = tap_rl_bg.lock() {
-                *guard = Some(rl);
+                *guard = Some(SendRunLoop(rl));
             }
             CFRunLoopRun();
         }
@@ -356,7 +359,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     if let Ok(mut guard) = tap_rl.lock()
         && let Some(rl) = guard.take()
     {
-        CFRunLoopStop(&rl);
+        CFRunLoopStop(&rl.0);
     }
     Ok(())
 }

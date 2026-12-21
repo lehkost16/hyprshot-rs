@@ -169,6 +169,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
         }
     });
 
+    let app_stop = stop.clone();
     let app = Application::new();
     app.run(move |cx| {
         let bounds = Bounds::new(
@@ -191,7 +192,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
                 hyshot_editor::window_ext::configure_floating_window(window);
                 hyshot_editor::window_ext::set_click_through(window, true);
                 cx.new(|cx| {
-                    let ui_stop = stop.clone();
+                    let ui_stop = app_stop.clone();
                     let ui_tracker = tracker.clone();
                     cx.spawn(async move |this, cx| {
                         let mut last_frame: Option<InputOverlayFrame> = None;

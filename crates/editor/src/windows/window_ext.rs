@@ -8,7 +8,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 fn hwnd_from(window: &Window) -> Option<HWND> {
-    let handle = window.window_handle().ok()?;
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
         return None;
     };

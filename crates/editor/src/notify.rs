@@ -1,5 +1,7 @@
 use notify_rust::Notification;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 pub fn send(summary: &str, body: impl AsRef<str>, icon: &str, timeout: u32) {

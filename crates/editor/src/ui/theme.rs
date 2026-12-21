@@ -1,6 +1,8 @@
 use gpui::{Background, BoxShadow, Hsla, Pixels, Rems, Rgba, hsla, point, px, rems, rgb, rgba};
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 // Xuan-paper & Song porcelain neutral tokens paired with calm mineral-ink accents.
@@ -170,6 +172,7 @@ impl StudioTheme {
 
     /// Detects the active desktop palette plus UI typography scale.
     pub fn detect_with_ui_scale() -> Self {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut theme = Self::detect();
         #[cfg(target_os = "linux")]
         {

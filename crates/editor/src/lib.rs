@@ -4,11 +4,9 @@ pub mod capture_ui;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
 #[cfg(target_os = "macos")]
-#[path = "macos/clipboard.rs"]
-pub mod clipboard;
+pub use crate::macos::clipboard;
 #[cfg(target_os = "windows")]
-#[path = "windows/clipboard.rs"]
-pub mod clipboard;
+pub use crate::windows::clipboard;
 pub mod color_history;
 pub mod config;
 pub mod control_pill;

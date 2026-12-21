@@ -119,10 +119,17 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run clippy
+        env:
+          # Prevent pwsh 7's PSModulePath from breaking Windows PowerShell 5.1 Expand-Archive in ocr-rs build.rs.
+          PSModulePath: ""
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
+        env:
+          PSModulePath: ""
         run: cargo test --workspace
       - name: Build release binary
+        env:
+          PSModulePath: ""
         run: cargo build --release
       - name: Package Windows ZIP
         shell: pwsh

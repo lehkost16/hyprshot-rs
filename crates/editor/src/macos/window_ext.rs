@@ -8,7 +8,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 const SCREEN_SAVER_WINDOW_LEVEL: NSWindowLevel = 1000;
 
 fn ns_window_from(window: &Window) -> Option<Retained<NSWindow>> {
-    let handle = window.window_handle().ok()?;
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
         return None;
     };
@@ -17,7 +17,7 @@ fn ns_window_from(window: &Window) -> Option<Retained<NSWindow>> {
 }
 
 pub(crate) fn ns_view_from(window: &Window) -> Option<&NSView> {
-    let handle = window.window_handle().ok()?;
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
         return None;
     };

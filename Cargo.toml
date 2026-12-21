@@ -1,6 +1,6 @@
 [package]
 name = "hyshot"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 authors = ["shiyuqi <shiyuqi@xiaoyingai.com>"]
 description = "Standalone Wayland screenshot, annotation, pin, longshot, and screen recording app"

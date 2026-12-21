@@ -195,7 +195,10 @@ fn local_calendar_now() -> (i32, u32, u32, u32, u32, u32, u32) {
     #[cfg(unix)]
     let ok = !unsafe { libc::localtime_r(&secs, &mut tm) }.is_null();
     #[cfg(windows)]
-    let ok = unsafe { localtime_s(&mut tm, &secs) } == 0;
+    let ok = {
+        let secs64 = secs as i64;
+        (unsafe { _localtime64_s(&mut tm, &secs64) }) == 0
+    };
     #[cfg(not(any(unix, windows)))]
     let ok = false;
     if !ok {
@@ -214,7 +217,8 @@ fn local_calendar_now() -> (i32, u32, u32, u32, u32, u32, u32) {
 
 #[cfg(windows)]
 unsafe extern "C" {
-    fn localtime_s(tm: *mut libc::tm, time: *const libc::time_t) -> libc::c_int;
+    // MSVC UCRT exposes `_localtime64_s` directly (`localtime_s` is a header-only inline wrapper).
+    fn _localtime64_s(tm: *mut libc::tm, time: *const i64) -> libc::c_int;
 }
 
 #[cfg(test)]

@@ -828,14 +828,19 @@ mod tests {
 
         let f1 = tracker.build_frame(t1 + Duration::from_millis(25));
         assert_eq!(f1.opacity, 1.0);
+        let (ctrl_label, shift_label) = if cfg!(target_os = "macos") {
+            ("⌃", "⇧")
+        } else {
+            ("Ctrl", "Shift")
+        };
         assert_eq!(
             f1.keycaps
                 .iter()
                 .map(|k| (k.label.as_str(), k.active, k.join_plus_after))
                 .collect::<Vec<_>>(),
             vec![
-                ("Ctrl", true, true),
-                ("Shift", true, true),
+                (ctrl_label, true, true),
+                (shift_label, true, true),
                 ("P", true, false),
             ]
         );

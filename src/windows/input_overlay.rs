@@ -95,7 +95,7 @@ impl Render for InputOverlayView {
 }
 
 pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
-    let stop_event = crate::windows::process::create_current_stop_event();
+    let stop_event_raw = crate::windows::process::create_current_stop_event().map(|h| h as usize);
     let stop = Arc::new(AtomicBool::new(false));
     let logical_w = options.w.max(64);
     let logical_h = options.h.max(48);
@@ -114,6 +114,7 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     let poll_stop = stop.clone();
     let poll_tracker = tracker.clone();
     std::thread::spawn(move || {
+        let stop_event = stop_event_raw.map(|p| p as windows_sys::Win32::Foundation::HANDLE);
         let mut prev_keys = vec![false; VK_TO_EVDEV.len()];
         let mut prev_mouse = [false; 3];
         let mouse_vks = [

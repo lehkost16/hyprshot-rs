@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "hyshot"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "block2",

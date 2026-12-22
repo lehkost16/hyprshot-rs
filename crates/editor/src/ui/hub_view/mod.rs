@@ -149,6 +149,97 @@ pub struct HubView {
     new_tool_cmd_input: Entity<TextEditor>,
     ocr_installed: [bool; 3],
     ocr_downloading: Option<OcrModelPreset>,
+    recording_hotkey: Option<HotkeyTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyTarget {
+    Capture,
+    Record,
+    Longshot,
+    Ocr,
+}
+
+fn key_event_to_hotkey_spec(
+    key: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+) -> Option<String> {
+    let lower = key.trim().to_ascii_lowercase();
+    let normalized_key = match lower.as_str() {
+        "" | "control" | "ctrl" | "shift" | "alt" | "option" | "super" | "meta" | "command"
+        | "os" | "win" | "capslock" | "numlock" | "scrolllock" | "lcontrol" | "rcontrol"
+        | "lshift" | "rshift" | "lalt" | "ralt" | "lsuper" | "rsuper" => return None,
+        "print" | "prtsc" => "printscreen",
+        other => other,
+    };
+    let is_fn_or_print = normalized_key == "printscreen"
+        || normalized_key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=12).contains(&n));
+    let has_mod = ctrl || alt || shift || platform;
+    if !has_mod && !is_fn_or_print {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if platform {
+        parts.push("super");
+    }
+    parts.push(normalized_key);
+    let spec = parts.join("+");
+    crate::config::parse_hotkey_spec(&spec).map(|_| spec)
+}
+
+fn format_hotkey_display(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return "未设置".to_string();
+    }
+    let Some((mods, key)) = crate::config::parse_hotkey_spec(trimmed) else {
+        return trimmed.to_string();
+    };
+    let mut out = Vec::with_capacity(mods.len() + 1);
+    for m in mods {
+        out.push(match m {
+            "ctrl" => "Ctrl",
+            "alt" => "Alt",
+            "shift" => "Shift",
+            "super" if cfg!(target_os = "macos") => "Cmd",
+            "super" if cfg!(target_os = "windows") => "Win",
+            "super" => "Super",
+            other => other,
+        });
+    }
+    let key_label = if key.len() == 1 {
+        key.to_ascii_uppercase()
+    } else {
+        match key.as_str() {
+            "printscreen" => "PrintScreen".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            other => {
+                let mut ch = other.chars();
+                match ch.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            }
+        }
+    };
+    out.push(&key_label);
+    out.join(" + ")
 }
 
 impl Focusable for HubView {
@@ -341,6 +432,7 @@ impl HubView {
             new_tool_cmd_input,
             ocr_installed,
             ocr_downloading: None,
+            recording_hotkey: None,
         };
         view.load_missing_thumbnails(cx);
         if let Some(first_path) = view.selected_recent.clone() {
@@ -532,6 +624,7 @@ impl HubView {
         self.route = route;
         self.confirm_reset = false;
         self.pending_delete = None;
+        self.recording_hotkey = None;
         if route == Route::ToolColor {
             self.color_palette = color_history::load_history();
             if let Some(latest) = self.color_palette.first().copied() {
@@ -547,6 +640,7 @@ impl HubView {
         self.settings_section = section;
         self.confirm_reset = false;
         self.pending_delete = None;
+        self.recording_hotkey = None;
         cx.notify();
     }
 
@@ -1422,6 +1516,49 @@ impl HubView {
     // Settings & OCR Model Management
     // -------------------------------------------------------------------------
 
+    fn set_hotkey_value(
+        &mut self,
+        target: HotkeyTarget,
+        value: String,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            HotkeyTarget::Capture => self.config.hotkeys_capture = value,
+            HotkeyTarget::Record => self.config.hotkeys_record = value,
+            HotkeyTarget::Longshot => self.config.hotkeys_longshot = value,
+            HotkeyTarget::Ocr => self.config.hotkeys_ocr = value,
+        }
+        self.persist_change(label, cx);
+    }
+
+    fn handle_hotkey_record_key(
+        &mut self,
+        target: HotkeyTarget,
+        ev: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+        let has_mod = mods.control || mods.alt || mods.shift || mods.platform;
+        if !has_mod && matches!(key, "escape" | "Escape") {
+            self.recording_hotkey = None;
+            cx.notify();
+            return;
+        }
+        if let Some(spec) =
+            key_event_to_hotkey_spec(key, mods.control, mods.alt, mods.shift, mods.platform)
+        {
+            self.recording_hotkey = None;
+            let toast = if cfg!(target_os = "windows") {
+                format!("已设为 {}", format_hotkey_display(&spec))
+            } else {
+                format!("已设为 {}（重启托盘生效）", format_hotkey_display(&spec))
+            };
+            self.set_hotkey_value(target, spec, &toast, cx);
+        }
+    }
+
     fn persist_change(&mut self, label: &str, cx: &mut Context<Self>) {
         self.confirm_reset = false;
         match (self.on_save)(&self.config) {
@@ -1605,6 +1742,11 @@ impl Render for HubView {
             .flex_row()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if let Some(target) = this.recording_hotkey {
+                    cx.stop_propagation();
+                    this.handle_hotkey_record_key(target, ev, cx);
+                    return;
+                }
                 if this.any_input_focused(window, cx)
                     || window.focused(cx).is_some_and(|h| h != this.focus_handle)
                 {
@@ -1712,5 +1854,41 @@ impl Render for HubView {
                     }),
             )
             .child(window_frame::resize_handles())
+    }
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_recorder_formats_and_validates_chords() {
+        assert_eq!(
+            key_event_to_hotkey_spec("a", true, true, false, false),
+            Some("ctrl+alt+a".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey_spec("s", false, false, true, true),
+            Some("shift+super+s".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey_spec("f9", false, false, false, false),
+            Some("f9".to_string())
+        );
+        assert_eq!(
+            key_event_to_hotkey_spec("Print", false, false, false, false),
+            Some("printscreen".to_string())
+        );
+        // Bare modifiers and plain letters must not be captured as global hotkeys.
+        assert_eq!(
+            key_event_to_hotkey_spec("shift", false, false, true, false),
+            None
+        );
+        assert_eq!(
+            key_event_to_hotkey_spec("a", false, false, false, false),
+            None
+        );
+        assert_eq!(format_hotkey_display(""), "未设置");
+        assert_eq!(format_hotkey_display("ctrl+alt+a"), "Ctrl + Alt + A");
     }
 }

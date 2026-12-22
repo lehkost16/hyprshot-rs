@@ -87,22 +87,32 @@ pub fn run(mut args: Args) -> Result<()> {
             let abort_kind = kind.clone();
             let on_stop = Arc::new(move || {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .arg(stop_subcmd)
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg(stop_subcmd)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let _ = cmd.spawn();
                 }
             });
             let on_cancel = Arc::new(move || {
                 if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .args(["abort-session", "--kind", &abort_kind])
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.args(["abort-session", "--kind", &abort_kind])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                        .stderr(std::process::Stdio::null());
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let _ = cmd.spawn();
                 }
             });
             let target_pos = x.zip(*y);

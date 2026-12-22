@@ -214,7 +214,7 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(Vec<&'static str>, String)> {
             "ctrl" | "control" => has_ctrl = true,
             "alt" | "option" => has_alt = true,
             "shift" => has_shift = true,
-            "cmd" | "command" | "super" | "meta" => has_super = true,
+            "cmd" | "command" | "super" | "meta" | "win" => has_super = true,
             other => key = Some(other.to_ascii_lowercase()),
         }
     }
@@ -288,6 +288,10 @@ mod tests {
         assert_eq!(
             parse_hotkey_spec("cmd+ctrl+1"),
             Some((vec!["ctrl", "super"], "1".into()))
+        );
+        assert_eq!(
+            parse_hotkey_spec("Win+Shift+A"),
+            Some((vec!["shift", "super"], "a".into()))
         );
         assert_eq!(parse_hotkey_spec(""), None);
         assert_eq!(parse_hotkey_spec("alt+shift"), None);

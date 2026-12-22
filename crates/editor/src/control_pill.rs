@@ -92,7 +92,7 @@ pub fn run_control_pill(options: ControlPillOptions) -> Result<()> {
         let display_id = options
             .monitor
             .as_deref()
-            .and_then(|name| crate::capture_ui::resolve_display_id(&cx.displays(), name));
+            .and_then(|name| crate::capture_ui::resolve_display_id(&cx.displays(), name, None));
         let (margin_x, margin_y) = options
             .target_pos
             .map(|(x, y)| (x.max(0), y.max(0)))

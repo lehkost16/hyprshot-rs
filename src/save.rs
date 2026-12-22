@@ -460,14 +460,18 @@ pub fn open_path(path: &Path) {
         .spawn()
         .ok();
     #[cfg(target_os = "windows")]
-    let spawned = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok();
+    let spawned = {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let spawned = desktop_handler_command(path)
         .and_then(|(program, args)| {

@@ -38,10 +38,17 @@ pub fn run(initial_tab: HubTab, debug: bool, config: &Config) -> Result<()> {
         } else {
             base_config.clone()
         };
+        let prev_hotkeys = updated.hotkeys.clone();
         apply_hub_config(&mut updated, hub_cfg);
         updated.record.sanitize();
         updated.ocr.sanitize();
         updated.save().context("Failed to write config.toml")?;
+        #[cfg(target_os = "windows")]
+        if updated.hotkeys != prev_hotkeys {
+            crate::tray::notify_hotkeys_changed();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = prev_hotkeys;
         Ok(())
     });
 
@@ -382,17 +389,25 @@ pub(crate) fn apply_hub_config(config: &mut Config, hub: &HubConfig) {
         hyshot_editor::normalize_record_keys_position_key(&hub.record_keys_position).to_string();
     config.record.format = hub.record_format.clone();
     config.record.after_save = config::normalize_record_after_save(&hub.record_after_save);
-    if hyshot_editor::parse_hotkey_spec(&hub.hotkeys_capture).is_some() {
-        config.hotkeys.capture = hub.hotkeys_capture.clone();
+    if hub.hotkeys_capture.trim().is_empty()
+        || hyshot_editor::parse_hotkey_spec(&hub.hotkeys_capture).is_some()
+    {
+        config.hotkeys.capture = hub.hotkeys_capture.trim().to_string();
     }
-    if hyshot_editor::parse_hotkey_spec(&hub.hotkeys_record).is_some() {
-        config.hotkeys.record = hub.hotkeys_record.clone();
+    if hub.hotkeys_record.trim().is_empty()
+        || hyshot_editor::parse_hotkey_spec(&hub.hotkeys_record).is_some()
+    {
+        config.hotkeys.record = hub.hotkeys_record.trim().to_string();
     }
-    if hyshot_editor::parse_hotkey_spec(&hub.hotkeys_longshot).is_some() {
-        config.hotkeys.longshot = hub.hotkeys_longshot.clone();
+    if hub.hotkeys_longshot.trim().is_empty()
+        || hyshot_editor::parse_hotkey_spec(&hub.hotkeys_longshot).is_some()
+    {
+        config.hotkeys.longshot = hub.hotkeys_longshot.trim().to_string();
     }
-    if hyshot_editor::parse_hotkey_spec(&hub.hotkeys_ocr).is_some() {
-        config.hotkeys.ocr = hub.hotkeys_ocr.clone();
+    if hub.hotkeys_ocr.trim().is_empty()
+        || hyshot_editor::parse_hotkey_spec(&hub.hotkeys_ocr).is_some()
+    {
+        config.hotkeys.ocr = hub.hotkeys_ocr.trim().to_string();
     }
 }
 

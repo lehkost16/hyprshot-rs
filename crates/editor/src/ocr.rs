@@ -350,7 +350,13 @@ pub(crate) fn download_preset_to_dir(
 
         let part_path = dir.join(format!(".{filename}.part.{pid}"));
         let url = format!("{base}/{filename}");
-        let output = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let output = cmd
             .args([
                 "-fsSL",
                 "--retry",
@@ -919,7 +925,13 @@ fn form_urlencode_field(key: &str, value: &str) -> Vec<u8> {
 }
 
 fn run_curl_post(url: &str, body: &[u8]) -> Result<String> {
-    let mut child = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .args([
             "-fsSL",
             "--connect-timeout",
@@ -1000,7 +1012,13 @@ fn translate_via_mymemory(text: &str, target: &'static str) -> Result<TranslateR
         query.extend_from_slice(&form_urlencode_field("q", &chunk));
         let query_str = String::from_utf8(query).context("构造翻译参数失败")?;
         let url = format!("https://api.mymemory.translated.net/get?{query_str}");
-        let output = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let output = cmd
             .args(["-fsSL", "--connect-timeout", "5", "--max-time", "12", &url])
             .stdin(Stdio::null())
             .output()

@@ -224,74 +224,49 @@ impl HubView {
                 col.child(settings_group(
                     t,
                     "全局快捷键",
-                    Some("系统托盘运行中生效，也可在 config.toml [hotkeys] 自定义".into()),
+                    Some(
+                        if cfg!(target_os = "windows") {
+                            "点击按键槽后直接按下组合键，Esc 取消；保存后即时生效"
+                        } else {
+                            "点击按键槽后直接按下组合键，Esc 取消；保存后重启托盘生效"
+                        }
+                        .into(),
+                    ),
                     surface_card(t)
-                        .child(segmented_row(
+                        .child(self.hotkey_recorder_row(
                             t,
                             "capture-area.svg",
                             "智能截图",
+                            HotkeyTarget::Capture,
                             self.config.hotkeys_capture.as_str(),
-                            &[
-                                ("alt+shift+a", "⌥⇧A"),
-                                ("cmd+shift+1", "⌘⇧1"),
-                                ("ctrl+shift+a", "⌃⇧A"),
-                            ],
                             cx,
-                            |this, val, cx| {
-                                this.config.hotkeys_capture = val.to_string();
-                                this.persist_change("已保存（重启托盘生效）", cx);
-                            },
                         ))
                         .child(divider(t))
-                        .child(segmented_row(
+                        .child(self.hotkey_recorder_row(
                             t,
                             "capture-record.svg",
                             "区域录屏",
+                            HotkeyTarget::Record,
                             self.config.hotkeys_record.as_str(),
-                            &[
-                                ("alt+shift+r", "⌥⇧R"),
-                                ("cmd+shift+2", "⌘⇧2"),
-                                ("ctrl+shift+r", "⌃⇧R"),
-                            ],
                             cx,
-                            |this, val, cx| {
-                                this.config.hotkeys_record = val.to_string();
-                                this.persist_change("已保存（重启托盘生效）", cx);
-                            },
                         ))
                         .child(divider(t))
-                        .child(segmented_row(
+                        .child(self.hotkey_recorder_row(
                             t,
                             "capture-longshot.svg",
                             "滚动长截图",
+                            HotkeyTarget::Longshot,
                             self.config.hotkeys_longshot.as_str(),
-                            &[
-                                ("alt+shift+l", "⌥⇧L"),
-                                ("cmd+shift+6", "⌘⇧6"),
-                                ("ctrl+shift+l", "⌃⇧L"),
-                            ],
                             cx,
-                            |this, val, cx| {
-                                this.config.hotkeys_longshot = val.to_string();
-                                this.persist_change("已保存（重启托盘生效）", cx);
-                            },
                         ))
                         .child(divider(t))
-                        .child(segmented_row(
+                        .child(self.hotkey_recorder_row(
                             t,
                             "ocr.svg",
                             "文字识别",
+                            HotkeyTarget::Ocr,
                             self.config.hotkeys_ocr.as_str(),
-                            &[
-                                ("alt+shift+o", "⌥⇧O"),
-                                ("cmd+shift+7", "⌘⇧7"),
-                                ("ctrl+shift+o", "⌃⇧O"),
-                            ],
                             cx,
-                            |this, val, cx| {
-                                this.config.hotkeys_ocr = val.to_string();
-                                this.persist_change("已保存（重启托盘生效）", cx);
-                            },
                         )),
                 ))
             })
@@ -344,6 +319,104 @@ impl HubView {
                         ))
                     }),
             ))
+    }
+
+    fn hotkey_recorder_row(
+        &self,
+        t: &StudioTheme,
+        icon: &'static str,
+        label: &'static str,
+        target: HotkeyTarget,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_recording = self.recording_hotkey == Some(target);
+        let has_value = !value.trim().is_empty();
+        let display = if is_recording {
+            "请按下快捷键…".to_string()
+        } else {
+            format_hotkey_display(value)
+        };
+        let row_id = format!("hotkey-record-{label}");
+        let clear_id = format!("hotkey-clear-{label}");
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(row_icon_label(t, icon, label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(!is_recording && has_value, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(clear_id))
+                                .px(t.sp(8.0))
+                                .py(t.sp(5.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .text_size(t.fs(12.0))
+                                .text_color(rgb(t.text_muted))
+                                .hover(|s| s.text_color(rgb(t.text_primary)))
+                                .child("清除")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.recording_hotkey = None;
+                                    let toast = if cfg!(target_os = "windows") {
+                                        "已清除"
+                                    } else {
+                                        "已清除（重启托盘生效）"
+                                    };
+                                    this.set_hotkey_value(target, String::new(), toast, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(row_id))
+                            .px(t.sp(12.0))
+                            .py(t.sp(5.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if is_recording {
+                                gpui::Hsla::from(rgb(t.accent))
+                            } else {
+                                t.hairline()
+                            })
+                            .bg(if is_recording {
+                                gpui::Hsla::from(rgba((t.accent << 8) | 0x24))
+                            } else {
+                                t.ctl_fill()
+                            })
+                            .text_size(t.fs(12.5))
+                            .font_weight(if is_recording {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_recording {
+                                rgb(t.accent)
+                            } else if has_value {
+                                rgb(t.text_primary)
+                            } else {
+                                rgb(t.text_muted)
+                            })
+                            .child(display)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.recording_hotkey = if this.recording_hotkey == Some(target) {
+                                    None
+                                } else {
+                                    window.focus(&this.focus_handle);
+                                    Some(target)
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     pub(super) fn render_capture_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {

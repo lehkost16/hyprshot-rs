@@ -3,16 +3,51 @@
 use anyhow::Result;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::str::FromStr as _;
+use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
 use crate::capture_session::{self, SessionLock};
 use crate::config::Config;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const HOTKEY_RELOAD_EVENT: &str = "Local\\hyshot-reload-hotkeys\0";
+
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn reload_event_name() -> Vec<u16> {
+    HOTKEY_RELOAD_EVENT.encode_utf16().collect()
+}
+
+/// Signals the running Windows tray to reload hotkeys immediately after saving settings.
+pub fn notify_hotkeys_changed() {
+    let name = reload_event_name();
+    let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if !ev.is_null() {
+        unsafe {
+            SetEvent(ev);
+            CloseHandle(ev);
+        }
+    }
+}
 
 pub fn is_autostart_enabled() -> bool {
     crate::windows::autostart::is_autostart_enabled()
@@ -36,6 +71,7 @@ pub fn spawn_tray_detached() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe)
             .arg("tray")
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -47,6 +83,7 @@ fn spawn_action(subcmd: &str) {
     if let Ok(exe) = std::env::current_exe()
         && let Ok(mut child) = Command::new(exe)
             .arg(subcmd)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -72,17 +109,64 @@ fn build_tray_icon() -> Result<Icon> {
     Ok(Icon::from_rgba(img.into_raw(), 32, 32)?)
 }
 
-fn register_hotkey(mgr: &GlobalHotKeyManager, spec: &str) -> Option<u32> {
-    let (mods, key) = hyshot_editor::parse_hotkey_spec(spec)?;
+fn register_hotkey(mgr: &GlobalHotKeyManager, label: &str, spec: &str) -> Option<HotKey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some((mods, key)) = hyshot_editor::parse_hotkey_spec(trimmed) else {
+        log::warn!("Invalid hotkey spec for {label}: {trimmed:?}");
+        return None;
+    };
     let mut normalized = mods.join("+");
     if !normalized.is_empty() {
         normalized.push('+');
     }
     normalized.push_str(&key);
-    let hk = HotKey::from_str(&normalized).ok()?;
-    let id = hk.id();
-    mgr.register(hk).ok()?;
-    Some(id)
+    let hk = match HotKey::from_str(&normalized) {
+        Ok(hk) => hk,
+        Err(err) => {
+            log::warn!("Failed to parse hotkey {label} ({normalized:?}): {err}");
+            return None;
+        }
+    };
+    if let Err(err) = mgr.register(hk) {
+        log::warn!("Failed to register hotkey {label} ({normalized:?}): {err}");
+        return None;
+    }
+    Some(hk)
+}
+
+#[derive(Default)]
+struct RegisteredHotkeys {
+    capture: Option<HotKey>,
+    record: Option<HotKey>,
+    longshot: Option<HotKey>,
+    ocr: Option<HotKey>,
+}
+
+impl RegisteredHotkeys {
+    fn register(mgr: &GlobalHotKeyManager, config: &Config) -> Self {
+        Self {
+            capture: register_hotkey(mgr, "capture", &config.hotkeys.capture),
+            record: register_hotkey(mgr, "record", &config.hotkeys.record),
+            longshot: register_hotkey(mgr, "longshot", &config.hotkeys.longshot),
+            ocr: register_hotkey(mgr, "ocr", &config.hotkeys.ocr),
+        }
+    }
+
+    fn unregister_all(&mut self, mgr: &GlobalHotKeyManager) {
+        for slot in [
+            &mut self.capture,
+            &mut self.record,
+            &mut self.longshot,
+            &mut self.ocr,
+        ] {
+            if let Some(hk) = slot.take() {
+                let _ = mgr.unregister(hk);
+            }
+        }
+    }
 }
 
 pub fn run_tray(debug: bool) -> Result<()> {
@@ -123,19 +207,20 @@ pub fn run_tray(debug: bool) -> Result<()> {
         .build()?;
 
     let config = Config::load().unwrap_or_default();
-    let hotkey_mgr = GlobalHotKeyManager::new().ok();
-    let hk_capture = hotkey_mgr
+    let hotkey_mgr = match GlobalHotKeyManager::new() {
+        Ok(mgr) => Some(mgr),
+        Err(err) => {
+            log::warn!("Failed to initialize global hotkey manager: {err}");
+            None
+        }
+    };
+    let mut hotkeys = hotkey_mgr
         .as_ref()
-        .and_then(|m| register_hotkey(m, &config.hotkeys.capture));
-    let hk_record = hotkey_mgr
-        .as_ref()
-        .and_then(|m| register_hotkey(m, &config.hotkeys.record));
-    let hk_longshot = hotkey_mgr
-        .as_ref()
-        .and_then(|m| register_hotkey(m, &config.hotkeys.longshot));
-    let hk_ocr = hotkey_mgr
-        .as_ref()
-        .and_then(|m| register_hotkey(m, &config.hotkeys.ocr));
+        .map(|m| RegisteredHotkeys::register(m, &config))
+        .unwrap_or_default();
+    let reload_name = reload_event_name();
+    let reload_event =
+        EventGuard(unsafe { CreateEventW(std::ptr::null(), 0, 0, reload_name.as_ptr()) });
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -144,6 +229,16 @@ pub fn run_tray(debug: bool) -> Result<()> {
                 TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
+        }
+
+        // Event-driven reload triggered by Settings UI (zero disk polling).
+        if let Some(mgr) = hotkey_mgr.as_ref()
+            && !reload_event.0.is_null()
+            && unsafe { WaitForSingleObject(reload_event.0, 0) } == WAIT_OBJECT_0
+            && let Ok(next_cfg) = Config::load()
+        {
+            hotkeys.unregister_all(mgr);
+            hotkeys = RegisteredHotkeys::register(mgr, &next_cfg);
         }
 
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
@@ -168,17 +263,17 @@ pub fn run_tray(debug: bool) -> Result<()> {
             if ev.state != HotKeyState::Pressed {
                 continue;
             }
-            if Some(ev.id) == hk_capture {
+            if hotkeys.capture.map(|h| h.id()) == Some(ev.id) {
                 spawn_action("capture");
-            } else if Some(ev.id) == hk_record {
+            } else if hotkeys.record.map(|h| h.id()) == Some(ev.id) {
                 spawn_action("record");
-            } else if Some(ev.id) == hk_longshot {
+            } else if hotkeys.longshot.map(|h| h.id()) == Some(ev.id) {
                 spawn_action("longshot");
-            } else if Some(ev.id) == hk_ocr {
+            } else if hotkeys.ocr.map(|h| h.id()) == Some(ev.id) {
                 spawn_action("ocr");
             }
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }

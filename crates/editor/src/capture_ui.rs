@@ -296,9 +296,32 @@ impl SharedCaptureSession {
     }
 }
 
+fn match_display_by_bounds(
+    bounds_list: &[(f32, f32, f32, f32)],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<usize> {
+    bounds_list
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(dx, dy, dw, dh))| {
+            let err_x = (dx - x).abs();
+            let err_y = (dy - y).abs();
+            let err_w = (dw - w).abs();
+            let err_h = (dh - h).abs();
+            (err_x <= 4.0 && err_y <= 4.0 && err_w <= 4.0 && err_h <= 4.0)
+                .then_some((err_x + err_y + err_w + err_h, idx))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, idx)| idx)
+}
+
 pub(crate) fn resolve_display_id(
     displays: &[std::rc::Rc<dyn gpui::PlatformDisplay>],
     name: &str,
+    mon_rect: Option<(f32, f32, f32, f32)>,
 ) -> Option<gpui::DisplayId> {
     if let Some(d) = displays.iter().find(|d| d.name().as_deref() == Some(name)) {
         return Some(d.id());
@@ -314,7 +337,21 @@ pub(crate) fn resolve_display_id(
             .find(|d| u32::from(d.id()) == raw_id)
             .map(|d| d.id());
     }
-    None
+    // Windows `WindowsDisplay` leaves `name()` as `None`; match by logical display bounds instead.
+    let (x, y, w, h) = mon_rect?;
+    let bounds_list: Vec<(f32, f32, f32, f32)> = displays
+        .iter()
+        .map(|d| {
+            let b = d.bounds();
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            )
+        })
+        .collect();
+    match_display_by_bounds(&bounds_list, x, y, w, h).map(|idx| displays[idx].id())
 }
 
 pub fn run_capture_overlay(
@@ -366,7 +403,16 @@ pub fn run_capture_overlay(
                 .enumerate()
                 .filter_map(|(idx, mon)| {
                     let is_initial = idx == initial_idx;
-                    let display_id = resolve_display_id(&displays, &mon.name);
+                    let display_id = resolve_display_id(
+                        &displays,
+                        &mon.name,
+                        Some((
+                            mon.monitor_x as f32,
+                            mon.monitor_y as f32,
+                            mon.logical_width,
+                            mon.logical_height,
+                        )),
+                    );
                     // Avoid stacking an unbound fullscreen window over the initial monitor
                     // if the backend cannot resolve per-output display handles.
                     if monitor_count > 1 && !is_initial && display_id.is_none() {
@@ -382,7 +428,10 @@ pub fn run_capture_overlay(
         for (monitor_index, monitor, display_id, is_initial) in launch_specs {
             let w = monitor.logical_width.max(320.0);
             let h = monitor.logical_height.max(240.0);
-            let bounds = Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(w), px(h)));
+            let bounds = display_id
+                .and_then(|id| displays.iter().find(|d| d.id() == id))
+                .map(|d| d.bounds())
+                .unwrap_or_else(|| Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(w), px(h))));
             let mode = options.mode.clone();
             let external_tools = options.external_tools.clone();
             let qr_available = options.qr_available;
@@ -4801,5 +4850,26 @@ mod tests {
         assert_eq!((stack[0].w, stack[0].source), (100.0, SnapSource::Element));
         assert_eq!(stack[1].source, SnapSource::Element);
         assert_eq!((stack[2].w, stack[2].source), (1000.0, SnapSource::Window));
+    }
+
+    #[test]
+    fn match_display_by_bounds_resolves_extended_and_mixed_dpi_monitors() {
+        let displays = vec![
+            (0.0, 0.0, 1280.0, 800.0),
+            (1280.0, 0.0, 1920.0, 1080.0),
+            (-1440.0, 0.0, 1440.0, 900.0),
+        ];
+        assert_eq!(
+            match_display_by_bounds(&displays, 1281.0, 0.0, 1920.0, 1080.0),
+            Some(1)
+        );
+        assert_eq!(
+            match_display_by_bounds(&displays, -1440.0, 0.0, 1440.0, 900.0),
+            Some(2)
+        );
+        assert_eq!(
+            match_display_by_bounds(&displays, 5000.0, 0.0, 1920.0, 1080.0),
+            None
+        );
     }
 }

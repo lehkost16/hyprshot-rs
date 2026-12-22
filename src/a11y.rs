@@ -28,6 +28,10 @@ impl SnapHitSession {
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
         window_titles: &HashMap<String, Vec<String>>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        let _ = window_titles;
+        #[cfg(target_os = "windows")]
+        let _ = (window_rects, window_titles);
         Self {
             #[cfg(target_os = "linux")]
             inner: linux::AtspiHitSession::new(monitors, window_rects, window_titles),
@@ -1156,7 +1160,7 @@ mod windows {
                 if unsafe { cur.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
                     break;
                 }
-                if let Ok(r) = (unsafe { cur.CurrentBoundingRectangle() }) {
+                if let Ok(r) = unsafe { cur.CurrentBoundingRectangle() } {
                     raw.push((r.left, r.top, r.right, r.bottom));
                 }
                 let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {

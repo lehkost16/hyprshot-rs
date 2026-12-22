@@ -418,14 +418,12 @@ pub(crate) fn window_candidates_and_titles(
     HashMap<String, Vec<WindowCandidate>>,
     HashMap<String, Vec<String>>,
 ) {
-    #[cfg(target_os = "linux")]
     if active_backend().name() == "Hyprland" {
         return hypr_window_candidates_and_titles(monitors);
     }
     (window_candidates(monitors), HashMap::new())
 }
 
-#[cfg(target_os = "linux")]
 fn hypr_window_candidates_and_titles(
     monitors: &[MonitorInfo],
 ) -> (

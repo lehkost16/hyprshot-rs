@@ -14,8 +14,8 @@ pub(crate) fn probe_capture_protocol() -> (&'static str, bool) {
     ("Win32 GDI / DWM", true)
 }
 
-/// Captures a physical virtual-screen rectangle `(x, y, w, h)` into tightly packed RGBA8 bytes.
-pub(crate) fn capture_region_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>> {
+/// Captures a physical virtual-screen rectangle `(x, y, w, h)` into tightly packed top-down BGRA8 bytes.
+pub(crate) fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>> {
     anyhow::ensure!(w > 0 && h > 0, "Invalid capture region {w}x{h}");
     unsafe {
         let screen_dc = GetDC(std::ptr::null_mut() as HWND);
@@ -72,13 +72,19 @@ pub(crate) fn capture_region_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<
         ReleaseDC(std::ptr::null_mut(), screen_dc);
 
         anyhow::ensure!(rows > 0, "GetDIBits failed");
-        // Convert BGRA -> opaque RGBA in place.
-        for px in buf.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
-        }
         Ok(buf)
     }
+}
+
+/// Captures a physical virtual-screen rectangle `(x, y, w, h)` into tightly packed opaque RGBA8 bytes.
+pub(crate) fn capture_region_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<Vec<u8>> {
+    let mut buf = capture_region_bgra(x, y, w, h)?;
+    // Convert BGRA -> opaque RGBA in place.
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    Ok(buf)
 }
 
 pub(crate) fn capture_monitors(monitors: &[MonitorInfo]) -> Result<HashMap<String, RgbaImage>> {

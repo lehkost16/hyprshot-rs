@@ -251,13 +251,7 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
     #[cfg(target_os = "windows")]
     {
         let (capture_proto, capture_ok) = crate::screen_capture::probe_capture_protocol();
-        let ffmpeg_ok = Command::new("ffmpeg")
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let mf_ok = crate::windows::mf_sink::is_available();
         vec![
             HealthCheckItem {
                 name: capture_proto.to_string(),
@@ -268,8 +262,8 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
                 ok: hyshot_editor::clipboard::is_available(),
             },
             HealthCheckItem {
-                name: "FFmpeg (MP4 录屏)".to_string(),
-                ok: ffmpeg_ok,
+                name: "Media Foundation (MP4 录屏)".to_string(),
+                ok: mf_ok,
             },
             HealthCheckItem {
                 name: "OCR (built-in)".to_string(),

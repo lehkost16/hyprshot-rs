@@ -697,6 +697,10 @@ struct VerticalCore {
     top: usize,
     bottom: usize,
     borders_locked: bool,
+    pending_top: usize,
+    pending_top_hits: u8,
+    pending_bottom: usize,
+    pending_bottom_hits: u8,
     header: Vec<u8>,
     footer: Vec<u8>,
     position: i64,
@@ -722,6 +726,10 @@ impl VerticalCore {
             top: 0,
             bottom: 0,
             borders_locked: false,
+            pending_top: 0,
+            pending_top_hits: 0,
+            pending_bottom: 0,
+            pending_bottom_hits: 0,
             header: Vec::new(),
             footer: Vec::new(),
             position: 0,
@@ -821,6 +829,7 @@ impl VerticalCore {
         }
 
         let row_bytes = self.work_w * 3;
+        let mut top_delta = 0i64;
         if !self.borders_locked {
             self.top = top;
             self.bottom = bottom;
@@ -831,12 +840,40 @@ impl VerticalCore {
                 let first_body = &first[top * row_bytes..(self.work_h - bottom) * row_bytes];
                 self.canvas.place(first_body, 0)?;
             }
+        } else if offset.abs() >= 4 {
+            let (cand_top, cand_bottom) = detect_dynamic_borders(prev_sig, &sig, self.work_h);
+            // Allow mid-scroll sticky bars to promote after 2 agreeing moving frames.
+            if let Some(new_top) = promote_border(
+                self.top,
+                cand_top,
+                self.bottom,
+                self.work_h,
+                &mut self.pending_top,
+                &mut self.pending_top_hits,
+            ) {
+                top_delta = (new_top - self.top) as i64;
+                self.top = new_top;
+                self.header = work_rgb[..self.top * row_bytes].to_vec();
+            }
+            if let Some(new_bottom) = promote_border(
+                self.bottom,
+                cand_bottom,
+                self.top,
+                self.work_h,
+                &mut self.pending_bottom,
+                &mut self.pending_bottom_hits,
+            ) {
+                self.bottom = new_bottom;
+                self.footer = work_rgb[(self.work_h - self.bottom) * row_bytes..].to_vec();
+            }
         }
 
         let position = self
             .position
             .checked_add(i64::from(offset))
+            .and_then(|p| p.checked_add(top_delta))
             .context("Live stitch position overflow")?;
+        let active_h = self.work_h.saturating_sub(self.top + self.bottom);
         let old_origin = self.canvas.origin();
         let old_end = self.canvas.end();
         let body = &work_rgb[self.top * row_bytes..(self.work_h - self.bottom) * row_bytes];
@@ -1184,30 +1221,92 @@ impl LiveStitcher {
     }
 }
 
-fn detect_dynamic_borders(prev: &LineSignatures, cur: &LineSignatures, h: usize) -> (usize, usize) {
-    let max_border = h / 3;
-    let mut top = 0;
-    while top < max_border
-        && (prev.hashes[top] == cur.hashes[top]
-            || hyshot_kernels::scroll::line_profile_max_diff(
-                &prev.profiles[top],
-                &cur.profiles[top],
-            ) <= 2)
-    {
-        top += 1;
+fn line_is_static(prev: &LineSignatures, cur: &LineSignatures, r: usize) -> bool {
+    if prev.hashes[r] == cur.hashes[r] {
+        return true;
     }
-    let mut bottom = 0;
-    while bottom < max_border && top + bottom + 24 < h {
-        let r = h - 1 - bottom;
-        if prev.hashes[r] == cur.hashes[r]
-            || hyshot_kernels::scroll::line_profile_max_diff(&prev.profiles[r], &cur.profiles[r])
-                <= 2
-        {
-            bottom += 1;
+    let a = &prev.profiles[r];
+    let b = &cur.profiles[r];
+    let mut sum = 0u32;
+    let mut max_d = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = x.abs_diff(y);
+        sum += u32::from(d);
+        max_d = max_d.max(d);
+    }
+    max_d <= 3 || (sum as f32 / a.len() as f32) <= 1.5
+}
+
+fn promote_border(
+    current: usize,
+    candidate: usize,
+    other: usize,
+    height: usize,
+    pending: &mut usize,
+    hits: &mut u8,
+) -> Option<usize> {
+    if candidate > current && candidate + other + 24 < height {
+        if *pending > current && candidate.abs_diff(*pending) <= 4 {
+            *hits = hits.saturating_add(1);
+            *pending = (*pending).min(candidate);
         } else {
-            break;
+            *pending = candidate;
+            *hits = 1;
+        }
+        if *hits >= 2 {
+            let promoted = *pending;
+            *pending = 0;
+            *hits = 0;
+            return Some(promoted);
+        }
+    } else {
+        *pending = 0;
+        *hits = 0;
+    }
+    None
+}
+
+fn scan_static_border(
+    prev: &LineSignatures,
+    cur: &LineSignatures,
+    limit: usize,
+    row_at: impl Fn(usize) -> usize,
+) -> usize {
+    // Bridge brief dynamic strips (e.g. shadows or thin progress bars) followed by static rows.
+    const MAX_STATIC_GAP: usize = 6;
+    const MIN_BRIDGE_STATIC_RUN: usize = 4;
+
+    let mut border = 0;
+    let mut gap = 0;
+    let mut bridge_run = 0;
+    for i in 0..limit {
+        if line_is_static(prev, cur, row_at(i)) {
+            if gap == 0 {
+                border = i + 1;
+            } else {
+                bridge_run += 1;
+                if bridge_run >= MIN_BRIDGE_STATIC_RUN {
+                    border = i + 1;
+                    gap = 0;
+                    bridge_run = 0;
+                }
+            }
+        } else {
+            gap += 1;
+            bridge_run = 0;
+            if gap > MAX_STATIC_GAP {
+                break;
+            }
         }
     }
+    border
+}
+
+fn detect_dynamic_borders(prev: &LineSignatures, cur: &LineSignatures, h: usize) -> (usize, usize) {
+    let max_border = h / 3;
+    let top = scan_static_border(prev, cur, max_border, |i| i);
+    let bottom_limit = max_border.min(h.saturating_sub(top + 24));
+    let bottom = scan_static_border(prev, cur, bottom_limit, |i| h - 1 - i);
     if top + bottom >= (h * 2) / 3 {
         (0, 0)
     } else {
@@ -1660,5 +1759,44 @@ mod tests {
         );
         assert_eq!(auto_v.resolved_axis(), "vertical");
         assert_eq!(auto_v.finish().unwrap().dimensions(), (64, 148));
+    }
+
+    #[test]
+    fn detect_dynamic_borders_bridges_thin_dynamic_gap() {
+        let (w, h) = (64usize, 120usize);
+        let mut f1 = synthetic_frame(w, h, 0, 18);
+        let mut f2 = synthetic_frame(w, h, 24, 18);
+        // Simulate a 3px dynamic progress bar / shadow inside the sticky header.
+        for y in 8..11 {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                f1[i..i + 3].copy_from_slice(&[20, 40, 200]);
+                f2[i..i + 3].copy_from_slice(&[220, 60, 20]);
+            }
+        }
+        let s1 = LineSignatures::from_rgb(&f1, w, h);
+        let s2 = LineSignatures::from_rgb(&f2, w, h);
+        let (top, bottom) = detect_dynamic_borders(&s1, &s2, h);
+        assert_eq!(top, 18);
+        assert_eq!(bottom, 18);
+    }
+
+    #[test]
+    fn live_stitcher_promotes_mid_scroll_sticky_header() {
+        let config = crate::config::Config::default();
+        let mut live = LiveStitcher::new(64, 120, &config, false).unwrap();
+        // Start scrolling with no sticky borders so top locks at 0 initially.
+        live.push_rgb(synthetic_frame(64, 120, 0, 0)).unwrap();
+        live.push_rgb(synthetic_frame(64, 120, 20, 0)).unwrap();
+        // Now a 14px sticky header appears while the bottom continues scrolling.
+        for offset in [40, 60, 80, 100] {
+            let mut frame = synthetic_frame(64, 120, offset, 0);
+            let sticky = synthetic_frame(64, 120, offset, 14);
+            frame[..14 * 64 * 3].copy_from_slice(&sticky[..14 * 64 * 3]);
+            assert_eq!(live.push_rgb(frame).unwrap(), StitchUpdate::Appended);
+        }
+        let img = live.finish().unwrap();
+        assert_eq!(img.dimensions(), (64, 234));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 20, 30]);
     }
 }

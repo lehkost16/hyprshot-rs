@@ -104,7 +104,7 @@ impl LibavSink {
         let enc_w = (opts.width + 1) & !1;
         let enc_h = (opts.height + 1) & !1;
         let src_pixfmt = parse_src_pixel(opts.pixfmt)?;
-        let bitrate = bitrate_bps_from_spec(opts.bitrate_spec);
+        let bitrate = super::sink::bitrate_bps_from_spec(opts.bitrate_spec);
         let fps = opts.fps.clamp(1, 240);
 
         let mut octx = format::output(opts.output)
@@ -331,32 +331,6 @@ fn parse_src_pixel(pixfmt: &str) -> Result<Pixel> {
         "rgb0" => Ok(Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_RGB0)),
         other => bail!("Unsupported capture pixel format '{other}'"),
     }
-}
-
-/// Converts `"2 MB"`, `"5 MB"`, `"12 MB"` byte/s specs to bits per second clamped to `2..=96` Mbps.
-pub(crate) fn bitrate_bps_from_spec(spec: &str) -> usize {
-    let lower = spec.trim().to_ascii_lowercase();
-    if let Some(num) = lower.strip_suffix("mb")
-        && let Ok(val) = num.trim().parse::<f64>()
-        && val > 0.0
-    {
-        let mbps = (val * 8.0).round().clamp(2.0, 96.0) as usize;
-        return mbps * 1_000_000;
-    }
-    if let Some(num) = lower.strip_suffix("kb")
-        && let Ok(val) = num.trim().parse::<f64>()
-        && val > 0.0
-    {
-        let kbps = (val * 8.0).round().max(500.0) as usize;
-        return kbps * 1_000;
-    }
-    if let Some(num) = lower.strip_suffix('m')
-        && let Ok(val) = num.trim().parse::<f64>()
-        && val > 0.0
-    {
-        return (val * 1_000_000.0).round() as usize;
-    }
-    40_000_000
 }
 
 #[allow(clippy::too_many_arguments)]

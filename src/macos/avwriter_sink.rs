@@ -45,7 +45,7 @@ impl AvAssetWriterSink {
         );
         let enc_w = (width + 1) & !1;
         let enc_h = (height + 1) & !1;
-        let bitrate = bitrate_bps_from_spec(bitrate_spec);
+        let bitrate = crate::record::sink::bitrate_bps_from_spec(bitrate_spec);
 
         let ns_path = NSString::from_str(&output.to_string_lossy());
         let url = NSURL::fileURLWithPath(&ns_path);
@@ -286,21 +286,4 @@ fn rgba_to_bgra_pixel_buffer(
     }
     let _ = unsafe { CVPixelBufferUnlockBaseAddress(&pb, CVPixelBufferLockFlags(0)) };
     Ok(pb)
-}
-
-fn bitrate_bps_from_spec(spec: &str) -> usize {
-    let lower = spec.trim().to_ascii_lowercase();
-    if let Some(num) = lower.strip_suffix("mb")
-        && let Ok(val) = num.trim().parse::<f64>()
-        && val > 0.0
-    {
-        return (val * 8.0).round().clamp(2.0, 96.0) as usize * 1_000_000;
-    }
-    if let Some(num) = lower.strip_suffix("kb")
-        && let Ok(val) = num.trim().parse::<f64>()
-        && val > 0.0
-    {
-        return (val * 8.0).round().max(500.0) as usize * 1_000;
-    }
-    40_000_000
 }

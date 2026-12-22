@@ -26,7 +26,14 @@ fn wide_slice_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<MonitorInfo> {
+#[derive(Clone, Copy)]
+struct MonitorRect {
+    phys_x: i32,
+    phys_y: i32,
+    scale: f64,
+}
+
+fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<(MonitorInfo, MonitorRect)> {
     let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     if unsafe { GetMonitorInfoW(hmon, (&raw mut info.monitorInfo).cast()) } == 0 {
@@ -52,18 +59,54 @@ fn monitor_info_from_hmonitor(hmon: HMONITOR) -> Option<MonitorInfo> {
     let log_h = ((phys_h as f64) / scale).round().max(1.0) as i32;
     let raw_name = wide_slice_to_string(&info.szDevice);
     let name = raw_name.trim_start_matches(r"\\.\").to_string();
-    Some(MonitorInfo {
-        name: if name.is_empty() {
-            format!("DISPLAY-{}", hmon as usize)
-        } else {
-            name
+    Some((
+        MonitorInfo {
+            name: if name.is_empty() {
+                format!("DISPLAY-{}", hmon as usize)
+            } else {
+                name
+            },
+            scale,
+            x: log_x,
+            y: log_y,
+            width: log_w,
+            height: log_h,
         },
-        scale,
-        x: log_x,
-        y: log_y,
-        width: log_w,
-        height: log_h,
-    })
+        MonitorRect {
+            phys_x: r.left,
+            phys_y: r.top,
+            scale,
+        },
+    ))
+}
+
+fn window_rect_to_logical(
+    rect: (i32, i32, i32, i32),
+    phys_mon_origin: (i32, i32),
+    scale: f64,
+    mon_w: i32,
+    mon_h: i32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (left, top, right, bottom) = rect;
+    let pw = right - left;
+    let ph = bottom - top;
+    if pw < 32 || ph < 24 {
+        return None;
+    }
+    let s = scale.max(0.5);
+    // Subtract physical monitor origin before scaling to avoid mixed-DPI/rounding drift.
+    let lx = ((left - phys_mon_origin.0) as f64 / s) as f32;
+    let ly = ((top - phys_mon_origin.1) as f64 / s) as f32;
+    let lw = (pw as f64 / s) as f32;
+    let lh = (ph as f64 / s) as f32;
+    let x0 = lx.clamp(0.0, mon_w as f32);
+    let y0 = ly.clamp(0.0, mon_h as f32);
+    let x1 = (lx + lw).clamp(0.0, mon_w as f32);
+    let y1 = (ly + lh).clamp(0.0, mon_h as f32);
+    if x1 - x0 < 24.0 || y1 - y0 < 20.0 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Returns physical Win32 virtual-screen bounds `(x, y, width, height)` for a monitor name.
@@ -120,7 +163,7 @@ pub(crate) fn query_all_monitors() -> Result<Vec<MonitorInfo>> {
         lparam: LPARAM,
     ) -> BOOL {
         let list = unsafe { &mut *(lparam as *mut Vec<MonitorInfo>) };
-        if let Some(mon) = monitor_info_from_hmonitor(hmon) {
+        if let Some((mon, _)) = monitor_info_from_hmonitor(hmon) {
             list.push(mon);
         }
         1
@@ -142,7 +185,7 @@ pub(crate) fn focused_monitor(monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
     let hwnd = unsafe { GetForegroundWindow() };
     if !hwnd.is_null() {
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        if let Some(active) = monitor_info_from_hmonitor(hmon)
+        if let Some((active, _)) = monitor_info_from_hmonitor(hmon)
             && let Some(matched) = monitors.iter().find(|m| m.name == active.name)
         {
             return Some(matched.clone());
@@ -197,39 +240,31 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
         if dwm_ok != 0 && unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
             return 1;
         }
-        let pw = rect.right - rect.left;
-        let ph = rect.bottom - rect.top;
-        if pw < 32 || ph < 24 {
-            return 1;
-        }
         let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let Some(active) = monitor_info_from_hmonitor(hmon) else {
+        let Some((active, phys_mon)) = monitor_info_from_hmonitor(hmon) else {
             return 1;
         };
         let Some(mon) = ctx.monitors.iter().find(|m| m.name == active.name) else {
             return 1;
         };
-        let scale = mon.scale.max(0.5);
-        let lx = (rect.left as f64 / scale) as f32 - mon.x as f32;
-        let ly = (rect.top as f64 / scale) as f32 - mon.y as f32;
-        let lw = (pw as f64 / scale) as f32;
-        let lh = (ph as f64 / scale) as f32;
-        let x0 = lx.clamp(0.0, mon.width as f32);
-        let y0 = ly.clamp(0.0, mon.height as f32);
-        let x1 = (lx + lw).clamp(0.0, mon.width as f32);
-        let y1 = (ly + lh).clamp(0.0, mon.height as f32);
-        if x1 - x0 < 24.0 || y1 - y0 < 20.0 {
+        let Some((x, y, w, h)) = window_rect_to_logical(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (phys_mon.phys_x, phys_mon.phys_y),
+            phys_mon.scale,
+            mon.width,
+            mon.height,
+        ) else {
             return 1;
-        }
+        };
         let title = window_title(hwnd);
         ctx.out
             .entry(mon.name.clone())
             .or_default()
             .push(WindowCandidate {
-                x: x0,
-                y: y0,
-                w: x1 - x0,
-                h: y1 - y0,
+                x,
+                y,
+                w,
+                h,
                 title: if title.is_empty() {
                     process_name(pid)
                 } else {
@@ -297,4 +332,26 @@ pub(crate) fn active_window_info() -> (String, String) {
     };
     let title = window_title(hwnd);
     (app, title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_rect_to_logical;
+
+    #[test]
+    fn converts_physical_window_rect_on_scaled_and_secondary_monitors() {
+        // 1920x1080 @ 125% primary monitor -> logical 1536x864.
+        let r = window_rect_to_logical((250, 125, 1250, 875), (0, 0), 1.25, 1536, 864).unwrap();
+        assert_eq!(r, (200.0, 100.0, 800.0, 600.0));
+
+        // Secondary monitor to the left at physical (-1920, 0) @ 100%.
+        let sec =
+            window_rect_to_logical((-1720, 80, -720, 680), (-1920, 0), 1.0, 1920, 1080).unwrap();
+        assert_eq!(sec, (200.0, 80.0, 1000.0, 600.0));
+
+        // Secondary monitor to the right at physical (2560, 0) @ 150% where mon.x would round.
+        let right =
+            window_rect_to_logical((2710, 150, 3610, 750), (2560, 0), 1.5, 1280, 720).unwrap();
+        assert_eq!(right, (100.0, 100.0, 600.0, 400.0));
+    }
 }

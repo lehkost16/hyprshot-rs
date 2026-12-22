@@ -3331,6 +3331,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols 0.32.13",
  "wayland-protocols-wlr",
+ "windows 0.61.3",
  "windows-sys 0.59.0",
  "zbus",
 ]

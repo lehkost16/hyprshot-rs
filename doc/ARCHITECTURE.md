@@ -9,7 +9,7 @@ Platform-specific backends are selected at compile time (`#[cfg(target_os = ...)
 | Capability | Linux (Wayland) | macOS 14+ (Aqua / Metal) | Windows (Win32) |
 | :--- | :--- | :--- | :--- |
 | Capture & Displays | `ext-image-copy-capture` / `grim-rs` + `zxdg_output` / Hyprland | `ScreenCaptureKit` (`SCScreenshotManager`) + CoreGraphics | Win32 GDI BitBlt + monitor enumeration |
-| Recording (`VideoSink`) | In-process `record-worker` (`LibavSink` VA-API → `libx264` + AAC) & `GifSink` | In-process `AvAssetWriterSink` (`SCStream` H.264 + AAC) & `GifSink` | In-process `record-worker` (`ffmpeg` pipe / `GifSink`) |
+| Recording (`VideoSink`) | In-process `record-worker` (`LibavSink` VA-API → `libx264` + AAC) & `GifSink` | In-process `AvAssetWriterSink` (`SCStream` H.264 + AAC) & `GifSink` | In-process `record-worker` (`MediaFoundationSink` H.264 / `GifSink`) |
 | Longshot Frame Stream | Wayland SHM capture → `LiveStitcher` (`Auto`/`Vertical`/`Horizontal`) | `SCStream` RGBA capture → `LiveStitcher` | Win32 GDI RGBA capture → `LiveStitcher` |
 | Input Overlay | `ext-image-copy-capture-v1` cursor session + `evdev` + `layer-shell` | `CGEventTapCreate` + click-through floating GPUI window | `GetCursorPos` + `GetAsyncKeyState` + click-through GPUI window |
 | Clipboard & File Drag | `wl-clipboard-rs` + `wl_data_device` | `NSPasteboard` + `NSDraggingSession` | Win32 Clipboard / native editor integration |

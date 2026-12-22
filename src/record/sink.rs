@@ -8,6 +8,30 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Converts byte/s (`"5 MB"`, `"800 KB"`) or Mbps (`"12M"`) specs to bps (default 40 Mbps).
+pub(crate) fn bitrate_bps_from_spec(spec: &str) -> usize {
+    let lower = spec.trim().to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix("mb")
+        && let Ok(val) = num.trim().parse::<f64>()
+        && val > 0.0
+    {
+        return (val * 8.0).round().clamp(2.0, 96.0) as usize * 1_000_000;
+    }
+    if let Some(num) = lower.strip_suffix("kb")
+        && let Ok(val) = num.trim().parse::<f64>()
+        && val > 0.0
+    {
+        return (val * 8.0).round().max(500.0) as usize * 1_000;
+    }
+    if let Some(num) = lower.strip_suffix('m')
+        && let Ok(val) = num.trim().parse::<f64>()
+        && val > 0.0
+    {
+        return (val * 1_000_000.0).round() as usize;
+    }
+    40_000_000
+}
+
 /// Unified per-recording encoder sink. Frames arrive tightly packed with monotonic PTS.
 pub(crate) trait VideoSink {
     fn push_frame(&mut self, bytes: &[u8], width: u32, height: u32, pts: Duration) -> Result<()>;
@@ -271,5 +295,13 @@ mod tests {
         write_video_poster(&poster, &rgba, 2, 1);
         let decoded = image::open(&poster).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (2, 1));
+    }
+
+    #[test]
+    fn bitrate_bps_from_spec_parses_all_supported_units() {
+        assert_eq!(bitrate_bps_from_spec("5MB"), 40_000_000);
+        assert_eq!(bitrate_bps_from_spec("800 KB"), 6_400_000);
+        assert_eq!(bitrate_bps_from_spec("12M"), 12_000_000);
+        assert_eq!(bitrate_bps_from_spec("invalid"), 40_000_000);
     }
 }

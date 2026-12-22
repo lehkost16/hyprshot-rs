@@ -182,6 +182,8 @@ pub enum CaptureOutcome {
     OpenSettings,
 }
 
+pub type SnapHitFn = Arc<dyn Fn(&str, f32, f32) -> Vec<WindowCandidate> + Send + Sync>;
+
 pub struct CaptureMonitorOverlay {
     pub name: String,
     pub background: Arc<RgbaImage>,
@@ -202,6 +204,7 @@ pub struct CaptureOverlayOptions {
     pub editor_preferences: EditorPreferences,
     pub tool_state: EditorToolState,
     pub prefs: CaptureRuntimePrefs,
+    pub snap_hit_provider: Option<SnapHitFn>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,6 +390,7 @@ pub fn run_capture_overlay(
             let editor_preferences = options.editor_preferences.clone();
             let tool_state = options.tool_state.clone();
             let prefs = options.prefs.clone();
+            let snap_hit_provider = options.snap_hit_provider.clone();
             let session_for_view = session.clone();
 
             if let Ok(handle) = cx.open_window(
@@ -429,6 +433,7 @@ pub fn run_capture_overlay(
                             editor_preferences,
                             tool_state,
                             prefs,
+                            snap_hit_provider,
                             session_for_view,
                         )
                     })
@@ -614,6 +619,7 @@ fn to_global_rect(rect: SelectionRect, monitor_x: i32, monitor_y: i32) -> Global
 struct CaptureOverlayView {
     focus_handle: FocusHandle,
     monitor_index: usize,
+    monitor_name: String,
     is_initial_monitor: bool,
     session: Arc<Mutex<SharedCaptureSession>>,
     mode: CaptureMode,
@@ -624,6 +630,12 @@ struct CaptureOverlayView {
     logical_w: f32,
     logical_h: f32,
     window_candidates: Vec<WindowCandidate>,
+    snap_hit_provider: Option<SnapHitFn>,
+    snap_elements: Vec<WindowCandidate>,
+    snap_inflight: bool,
+    snap_pending: Option<(f32, f32, u64)>,
+    snap_seq: u64,
+    snap_last_query: Option<(f32, f32)>,
     snap_depth: usize,
     snap_anchor: Option<(f32, f32)>,
     external_tools: Vec<String>,
@@ -694,6 +706,7 @@ impl CaptureOverlayView {
         editor_preferences: EditorPreferences,
         tool_state: EditorToolState,
         prefs: CaptureRuntimePrefs,
+        snap_hit_provider: Option<SnapHitFn>,
         session: Arc<Mutex<SharedCaptureSession>>,
     ) -> Self {
         let render_bg = rgba_to_render_image(&monitor.background);
@@ -720,6 +733,7 @@ impl CaptureOverlayView {
         Self {
             focus_handle: cx.focus_handle(),
             monitor_index,
+            monitor_name: monitor.name,
             is_initial_monitor,
             session,
             mode,
@@ -730,6 +744,12 @@ impl CaptureOverlayView {
             logical_w: monitor.logical_width.max(1.0),
             logical_h: monitor.logical_height.max(1.0),
             window_candidates: monitor.window_candidates,
+            snap_hit_provider,
+            snap_elements: Vec::new(),
+            snap_inflight: false,
+            snap_pending: None,
+            snap_seq: 0,
+            snap_last_query: None,
             snap_depth: 0,
             snap_anchor: None,
             external_tools,
@@ -1283,7 +1303,11 @@ impl CaptureOverlayView {
         if let Some(idx) = win_idx {
             let win = self.window_candidates[idx].clone();
             // Scope elements to the frontmost z-ordered window so obscured windows never bleed through.
-            for cand in &self.window_candidates {
+            for cand in self
+                .window_candidates
+                .iter()
+                .chain(self.snap_elements.iter())
+            {
                 if cand.source == SnapSource::Element
                     && cand.x + cand.w > win.x
                     && cand.x < win.x + win.w
@@ -1295,13 +1319,86 @@ impl CaptureOverlayView {
             }
             pool.push(win);
         } else {
-            for cand in &self.window_candidates {
+            for cand in self
+                .window_candidates
+                .iter()
+                .chain(self.snap_elements.iter())
+            {
                 if cand.source == SnapSource::Element {
                     pool.push(cand.clone());
                 }
             }
         }
         build_snap_stack(&pool, x, y)
+    }
+
+    fn maybe_query_snap_elements(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.snap_hit_provider.clone() else {
+            return;
+        };
+        if self.selection.is_some() || self.drag.is_some() || self.mode == CaptureMode::ColorPicker
+        {
+            return;
+        }
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        if self.enclosing_window_index(x, y).is_none() {
+            self.snap_elements.clear();
+            self.snap_last_query = None;
+            self.snap_seq = self.snap_seq.wrapping_add(1);
+            self.snap_pending = None;
+            return;
+        }
+        if let Some((lx, ly)) = self.snap_last_query
+            && (x - lx).abs() < 6.0
+            && (y - ly).abs() < 6.0
+        {
+            return;
+        }
+        self.snap_last_query = Some((x, y));
+        self.snap_seq = self.snap_seq.wrapping_add(1);
+        let seq = self.snap_seq;
+        if self.snap_inflight {
+            // Latest-wins coalescing skips intermediate cursor samples during fast sweeps.
+            self.snap_pending = Some((x, y, seq));
+            return;
+        }
+        self.launch_snap_query(provider, x, y, seq, cx);
+    }
+
+    fn launch_snap_query(
+        &mut self,
+        provider: SnapHitFn,
+        x: f32,
+        y: f32,
+        seq: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.snap_inflight = true;
+        let mon_name = self.monitor_name.clone();
+        cx.spawn(async move |this, cx| {
+            let provider_for_task = provider.clone();
+            let elements = cx
+                .background_executor()
+                .spawn(async move { provider_for_task(&mon_name, x, y) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.snap_inflight = false;
+                if view.selection.is_some() || view.mode == CaptureMode::ColorPicker {
+                    view.snap_pending = None;
+                    return;
+                }
+                if seq == view.snap_seq {
+                    view.snap_elements = elements;
+                    if view.snap_anchor.is_none() {
+                        view.snap_depth = 0;
+                    }
+                    cx.notify();
+                } else if let Some((px, py, pseq)) = view.snap_pending.take() {
+                    view.launch_snap_query(provider, px, py, pseq, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn hovered_window(&mut self) -> Option<WindowCandidate> {
@@ -3311,6 +3408,7 @@ impl Render for CaptureOverlayView {
                         cx.notify();
                     }
                 } else {
+                    this.maybe_query_snap_elements(cx);
                     cx.notify();
                 }
             }))

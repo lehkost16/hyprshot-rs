@@ -66,7 +66,7 @@ pub fn run_smart_capture_with_options(
     } else {
         (raw_app, raw_title)
     };
-    let (monitors, initial_monitor) = capture_session_monitors()?;
+    let (monitors, initial_monitor, snap_hit_provider) = capture_session_monitors()?;
     let external_tools: Vec<String> = config.external.keys().cloned().collect();
     let qr_available = hyshot_editor::qr::is_available();
     let ocr_available = hyshot_editor::ocr::is_available_for(&config.ocr);
@@ -85,6 +85,7 @@ pub fn run_smart_capture_with_options(
             editor_preferences: config.editor.clone(),
             tool_state: initial_tool_state.clone(),
             prefs: initial_prefs.clone(),
+            snap_hit_provider,
         })?;
     let _ =
         crate::editor_state::save_changes(&state_path, &initial_tool_state, &updated_tool_state);
@@ -298,7 +299,7 @@ pub fn pick_region_via_studio(
     mode: CaptureMode,
     config: &Config,
 ) -> Result<Option<(Geometry, Config)>> {
-    let (monitors, initial_monitor) = capture_session_monitors()?;
+    let (monitors, initial_monitor, snap_hit_provider) = capture_session_monitors()?;
     let external_tools: Vec<String> = config.external.keys().cloned().collect();
     let initial_prefs = to_capture_prefs(config);
 
@@ -312,6 +313,7 @@ pub fn pick_region_via_studio(
         editor_preferences: config.editor.clone(),
         tool_state: hyshot_editor::EditorToolState::default(),
         prefs: initial_prefs.clone(),
+        snap_hit_provider,
     })?;
 
     match outcome {
@@ -501,17 +503,21 @@ fn read_clipboard_image() -> Option<Vec<u8>> {
     hyshot_editor::clipboard::read_image_from_clipboard()
 }
 
-fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
+fn capture_session_monitors() -> Result<(
+    Vec<CaptureMonitorOverlay>,
+    String,
+    Option<hyshot_editor::SnapHitFn>,
+)> {
     let monitors = crate::compositor::query_all_monitors()?;
     let initial_monitor = crate::compositor::focused_monitor_in(&monitors)
         .map(|m| m.name)
         .unwrap_or_else(|| monitors.first().map(|m| m.name.clone()).unwrap_or_default());
 
-    let (captured_res, (mut candidates_map, mut a11y_map)) = std::thread::scope(|s| {
+    let (captured_res, (mut candidates_map, hit_session)) = std::thread::scope(|s| {
         let win_handle = s.spawn(|| {
             let windows = crate::compositor::window_candidates(&monitors);
-            let a11y = crate::a11y::element_candidates(&monitors, &windows);
-            (windows, a11y)
+            let session = Arc::new(crate::a11y::SnapHitSession::new(&monitors, &windows));
+            (windows, Some(session))
         });
         let cap_res = crate::screen_capture::capture_monitors(&monitors);
         let cands = win_handle.join().unwrap_or_default();
@@ -524,10 +530,7 @@ fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
         let Some(background) = captured_map.remove(&monitor.name) else {
             continue;
         };
-        let mut monitor_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
-        if let Some(elements) = a11y_map.remove(&monitor.name) {
-            monitor_candidates.extend(elements);
-        }
+        let monitor_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
         overlays.push(CaptureMonitorOverlay {
             name: monitor.name.clone(),
             background: Arc::new(background),
@@ -542,7 +545,9 @@ fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
     if overlays.is_empty() {
         anyhow::bail!("Failed to capture any enabled Wayland output");
     }
-    Ok((overlays, initial_monitor))
+    let snap_hit_provider: Option<hyshot_editor::SnapHitFn> = hit_session
+        .map(|session| Arc::new(move |mon: &str, x: f32, y: f32| session.hit_test(mon, x, y)) as _);
+    Ok((overlays, initial_monitor, snap_hit_provider))
 }
 
 fn global_to_geometry(rect: GlobalRect) -> Result<Geometry> {

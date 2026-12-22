@@ -1,34 +1,49 @@
-//! Cross-platform OS accessibility element candidate provider for Smart Capture snapping.
+//! Cross-platform OS accessibility hit-test provider for Smart Capture snapping.
 //!
-//! Each platform queries its native standard accessibility API directly (no visual guessing fallback):
-//! - Linux: AT-SPI (`org.a11y.Bus` over `zbus`)
-//! - macOS: `AXUIElement` (`ApplicationServices.framework`, requires Accessibility permission)
-//! - Windows: `UIAutomation` (`IUIAutomation` over COM)
+//! Each platform queries its native standard accessibility API on demand at the cursor position
+//! and walks the ancestor chain (`Parent`) so deep Electron/web trees never hit BFS depth/node caps:
+//! - Linux: AT-SPI `Component.GetAccessibleAtPoint` + `Accessible.Parent` (`zbus`)
+//! - macOS: `AXUIElementCopyElementAtPosition` + `AXParent` (`ApplicationServices.framework`)
+//! - Windows: `IUIAutomation::ElementFromPoint` + `ControlViewWalker::GetParentElement` (COM)
 //!
-//! For privacy and speed, only geometry, visibility state, and (on Linux) toolkit/role metadata
-//! for Chromium scale detection are queried — never text/value/title.
+//! For privacy and speed, only geometry, visibility state, and (on Linux Chromium) role/toolkit
+//! metadata for scale conversion are queried — never text/value/title.
 
 use crate::compositor::MonitorInfo;
 use hyshot_editor::WindowCandidate;
 use std::collections::HashMap;
 
-pub(crate) fn element_candidates(
-    monitors: &[MonitorInfo],
-    window_rects: &HashMap<String, Vec<WindowCandidate>>,
-) -> HashMap<String, Vec<WindowCandidate>> {
+pub(crate) struct SnapHitSession {
     #[cfg(target_os = "linux")]
-    {
-        linux::collect_atspi_candidates(monitors, window_rects)
-    }
+    inner: linux::AtspiHitSession,
     #[cfg(target_os = "macos")]
-    {
-        let _ = window_rects;
-        macos::collect_ax_candidates(monitors)
-    }
+    inner: macos::AxHitSession,
     #[cfg(target_os = "windows")]
-    {
-        let _ = window_rects;
-        windows::collect_uia_candidates(monitors)
+    inner: windows::UiaHitSession,
+}
+
+impl SnapHitSession {
+    pub(crate) fn new(
+        monitors: &[MonitorInfo],
+        window_rects: &HashMap<String, Vec<WindowCandidate>>,
+    ) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            inner: linux::AtspiHitSession::new(monitors, window_rects),
+            #[cfg(target_os = "macos")]
+            inner: macos::AxHitSession::new(monitors, window_rects),
+            #[cfg(target_os = "windows")]
+            inner: windows::UiaHitSession::new(monitors),
+        }
+    }
+
+    pub(crate) fn hit_test(
+        &self,
+        monitor_name: &str,
+        local_x: f32,
+        local_y: f32,
+    ) -> Vec<WindowCandidate> {
+        self.inner.hit_test(monitor_name, local_x, local_y)
     }
 }
 
@@ -82,27 +97,28 @@ fn map_logical_rect_to_monitor(
 mod linux {
     use super::*;
     use hyshot_editor::SnapSource;
-    use std::collections::VecDeque;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
     const ATSPI_STATE_DEFUNCT: u32 = 1 << 6;
     const ATSPI_STATE_ICONIFIED: u32 = 1 << 15;
     const ATSPI_STATE_SHOWING: u32 = 1 << 25;
     const ATSPI_STATE_VISIBLE: u32 = 1 << 30;
-    const TOTAL_BUDGET: Duration = Duration::from_millis(220);
-    const MAX_VISITED_NODES: usize = 512;
-    const MAX_DEPTH: usize = 16;
-    const MAX_CHILDREN_PER_NODE: usize = 64;
+    const INIT_BUDGET: Duration = Duration::from_millis(120);
+    const HIT_BUDGET: Duration = Duration::from_millis(120);
+    const MAX_DRILL_STEPS: usize = 12;
+    const MAX_PARENT_STEPS: usize = 48;
 
     #[derive(Clone, Copy)]
     struct FrameAnchor {
-        mon_name_idx: usize,
         mon_x: f32,
         mon_y: f32,
         origin_x: f32,
         origin_y: f32,
+        win_x: f32,
+        win_y: f32,
         win_w: f32,
         win_h: f32,
         mon_w: f32,
@@ -113,122 +129,310 @@ mod linux {
         window_relative: bool,
     }
 
-    pub(super) fn collect_atspi_candidates(
+    struct AtspiFrame {
+        mon_name: String,
+        win_class: String,
+        dest: String,
+        path: String,
+        anchor: FrameAnchor,
+    }
+
+    struct SessionState {
+        conn: Connection,
+        frames: Vec<AtspiFrame>,
+        windows_by_mon: HashMap<String, Vec<WindowCandidate>>,
+    }
+
+    pub(super) struct AtspiHitSession {
+        state: Option<Mutex<SessionState>>,
+    }
+
+    impl AtspiHitSession {
+        pub(super) fn new(
+            monitors: &[MonitorInfo],
+            window_rects: &HashMap<String, Vec<WindowCandidate>>,
+        ) -> Self {
+            Self {
+                state: init_session(monitors, window_rects).map(Mutex::new),
+            }
+        }
+
+        pub(super) fn hit_test(
+            &self,
+            monitor_name: &str,
+            local_x: f32,
+            local_y: f32,
+        ) -> Vec<WindowCandidate> {
+            let Some(lock) = &self.state else {
+                return Vec::new();
+            };
+            let Ok(guard) = lock.lock() else {
+                return Vec::new();
+            };
+            // Only query the frontmost z-ordered window so obscured windows never bleed through.
+            let Some(front_win) = guard.windows_by_mon.get(monitor_name).and_then(|wins| {
+                wins.iter().find(|w| {
+                    w.source == SnapSource::Window
+                        && local_x >= w.x
+                        && local_x <= w.x + w.w
+                        && local_y >= w.y
+                        && local_y <= w.y + w.h
+                })
+            }) else {
+                return Vec::new();
+            };
+            let Some(frame) = guard.frames.iter().find(|f| {
+                f.mon_name == monitor_name
+                    && f.win_class == front_win.title
+                    && (f.anchor.win_x - front_win.x).abs() <= 2.0
+                    && (f.anchor.win_y - front_win.y).abs() <= 2.0
+                    && (f.anchor.win_w - front_win.w).abs() <= 2.0
+                    && (f.anchor.win_h - front_win.h).abs() <= 2.0
+            }) else {
+                return Vec::new();
+            };
+
+            let deadline = Instant::now() + HIT_BUDGET;
+            hit_test_frame(&guard.conn, frame, local_x, local_y, deadline)
+        }
+    }
+
+    fn init_session(
         monitors: &[MonitorInfo],
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
-    ) -> HashMap<String, Vec<WindowCandidate>> {
+    ) -> Option<SessionState> {
         if monitors.is_empty() {
-            return HashMap::new();
+            return None;
         }
-        let deadline = Instant::now() + TOTAL_BUDGET;
-        let Ok(session) = Connection::session() else {
-            return HashMap::new();
-        };
-        let Ok(bus_proxy) = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
-        else {
-            return HashMap::new();
-        };
-        let Ok(addr) = bus_proxy.call::<_, _, String>("GetAddress", &()) else {
-            return HashMap::new();
-        };
-        let Ok(builder) = zbus::blocking::connection::Builder::address(addr.as_str()) else {
-            return HashMap::new();
-        };
-        let Ok(a11y_conn) = builder.method_timeout(Duration::from_millis(80)).build() else {
-            return HashMap::new();
-        };
-        let Ok(apps) = get_children(
-            &a11y_conn,
+        let deadline = Instant::now() + INIT_BUDGET;
+        let session = Connection::session().ok()?;
+        let bus_proxy =
+            Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus").ok()?;
+        let addr: String = bus_proxy.call("GetAddress", &()).ok()?;
+        let conn = zbus::blocking::connection::Builder::address(addr.as_str())
+            .ok()?
+            .method_timeout(Duration::from_millis(80))
+            .build()
+            .ok()?;
+        let apps = get_children(
+            &conn,
             "org.a11y.atspi.Registry",
             "/org/a11y/atspi/accessible/root",
-        ) else {
-            return HashMap::new();
-        };
+        )
+        .ok()?;
 
-        let mut out: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
-        let mut anchors: Vec<FrameAnchor> = Vec::new();
-        // Queue tracks `(dest, path, depth, anchor_idx, node_scale)` so Chromium's physical-px
-        // `document web` subtree scale never leaks onto logical-px browser chrome siblings.
-        let mut queue: VecDeque<(String, OwnedObjectPath, usize, usize, f32)> = VecDeque::new();
-        let mut visited = 0usize;
-
+        let mut frames = Vec::new();
         for (dest, path) in apps {
-            if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
+            if Instant::now() >= deadline {
                 break;
             }
-            let Ok(wins) = get_children(&a11y_conn, &dest, path.as_str()) else {
+            let Ok(wins) = get_children(&conn, &dest, path.as_str()) else {
                 continue;
             };
             if wins.is_empty() {
                 continue;
             }
-            let is_chromium = is_chromium_toolkit(&a11y_conn, &dest, path.as_str());
+            let app_name = get_accessible_name(&conn, &dest, path.as_str());
+            let is_chromium = is_chromium_toolkit(&conn, &dest, path.as_str());
             for (wd, wp) in wins {
-                if !is_showing(&a11y_conn, &wd, wp.as_str()) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if wp.as_str().ends_with("/null") || !is_showing(&conn, &wd, wp.as_str()) {
                     continue;
                 }
-                let Some((fx, fy, fw, fh)) = get_extents(&a11y_conn, &wd, wp.as_str()) else {
+                let Some((fx, fy, fw, fh)) = get_extents(&conn, &wd, wp.as_str()) else {
                     continue;
                 };
-                let Some(anchor) =
-                    match_frame_anchor(monitors, window_rects, fx, fy, fw, fh, is_chromium)
-                else {
-                    continue;
-                };
-                let anchor_idx = anchors.len();
-                anchors.push(anchor);
-                queue.push_back((wd, wp, 0, anchor_idx, 1.0));
+                if let Some((mon_name, win_class, anchor)) = match_frame_anchor(
+                    monitors,
+                    window_rects,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    is_chromium,
+                    &app_name,
+                ) {
+                    frames.push(AtspiFrame {
+                        mon_name,
+                        win_class,
+                        dest: wd,
+                        path: wp.to_string(),
+                        anchor,
+                    });
+                }
             }
         }
+        if frames.is_empty() {
+            return None;
+        }
+        Some(SessionState {
+            conn,
+            frames,
+            windows_by_mon: window_rects.clone(),
+        })
+    }
 
-        while let Some((dest, path, depth, anchor_idx, mut node_scale)) = queue.pop_front() {
-            if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
+    fn hit_test_frame(
+        conn: &Connection,
+        frame: &AtspiFrame,
+        local_x: f32,
+        local_y: f32,
+        deadline: Instant,
+    ) -> Vec<WindowCandidate> {
+        let a = frame.anchor;
+        let (primary_x, primary_y, fallback_xy) = hit_query_points(a, local_x, local_y);
+        let mut hit = drill_at_point(
+            conn,
+            &frame.dest,
+            &frame.path,
+            primary_x,
+            primary_y,
+            deadline,
+        );
+        if hit.is_none()
+            && let Some((fx, fy)) = fallback_xy
+        {
+            hit = drill_at_point(conn, &frame.dest, &frame.path, fx, fy, deadline);
+        }
+        let Some((leaf_dest, leaf_path)) = hit else {
+            return Vec::new();
+        };
+        if !is_showing(conn, &leaf_dest, &leaf_path) {
+            return Vec::new();
+        }
+
+        // Collect leaf -> frame child, then reverse so `resolve_node_scale` runs top-down.
+        let mut chain_bottom_up: Vec<(bool, i32, i32, i32, i32)> = Vec::new();
+        let mut cur_dest = leaf_dest;
+        let mut cur_path = leaf_path;
+        let check_role = a.is_chromium && a.mon_scale > 1.05;
+        for _ in 0..MAX_PARENT_STEPS {
+            if Instant::now() >= deadline || cur_path == frame.path || is_terminal_path(&cur_path) {
                 break;
             }
-            visited += 1;
+            if let Some((rx, ry, rw, rh)) = get_extents(conn, &cur_dest, &cur_path) {
+                let is_doc_web = check_role
+                    && (rw as f32 - a.win_w * a.mon_scale).abs() <= 32.0
+                    && (rh as f32) >= a.win_h * 0.4
+                    && (rh as f32) <= a.win_h * a.mon_scale + 32.0
+                    && get_role_name(conn, &cur_dest, &cur_path) == "document web";
+                chain_bottom_up.push((is_doc_web, rx, ry, rw, rh));
+            }
+            let Some((pd, pp)) = get_parent(conn, &cur_dest, &cur_path) else {
+                break;
+            };
+            if pp == cur_path || is_terminal_path(&pp) {
+                break;
+            }
+            cur_dest = pd;
+            cur_path = pp;
+        }
+        chain_bottom_up.reverse();
+        map_chain_to_monitor(a, &chain_bottom_up)
+    }
 
-            if !is_showing(&a11y_conn, &dest, path.as_str()) {
-                continue;
-            }
-            if depth > 0
-                && let Some((rx, ry, rw, rh)) = get_extents(&a11y_conn, &dest, path.as_str())
-            {
-                let anchor = anchors[anchor_idx];
-                if anchor.mon_scale > 1.05 && node_scale <= 1.05 {
-                    let is_doc_probe = anchor.is_chromium
-                        && (rw as f32 - anchor.win_w * anchor.mon_scale).abs() <= 32.0
-                        && (rh as f32) >= anchor.win_h * 0.4
-                        && (rh as f32) <= anchor.win_h * anchor.mon_scale + 32.0;
-                    let is_doc_web = is_doc_probe
-                        && get_role_name(&a11y_conn, &dest, path.as_str()) == "document web";
-                    node_scale = resolve_node_scale(anchor, node_scale, rw, rh, is_doc_web);
-                }
-                if let Some(cand) = map_element_to_monitor(anchor, node_scale, rx, ry, rw, rh) {
-                    let mon_name = monitors[anchor.mon_name_idx].name.clone();
-                    out.entry(mon_name).or_default().push(cand);
-                }
-            }
-            if depth >= MAX_DEPTH {
-                continue;
-            }
-            if let Ok(children) = get_children(&a11y_conn, &dest, path.as_str()) {
-                for (cd, cp) in children.into_iter().take(MAX_CHILDREN_PER_NODE) {
-                    queue.push_back((cd, cp, depth + 1, anchor_idx, node_scale));
-                }
+    fn hit_query_points(
+        a: FrameAnchor,
+        local_x: f32,
+        local_y: f32,
+    ) -> (i32, i32, Option<(i32, i32)>) {
+        if a.window_relative {
+            let flx = local_x - a.origin_x;
+            let fly = local_y - a.origin_y;
+            // Wayland Chromium, Electron, and Gecko all expect physical px in `GetAccessibleAtPoint`.
+            let px = (flx * a.mon_scale).round() as i32;
+            let py = (fly * a.mon_scale).round() as i32;
+            let fallback = (a.mon_scale > 1.05 && !a.is_chromium)
+                .then_some((flx.round() as i32, fly.round() as i32));
+            (px, py, fallback)
+        } else {
+            let gx = a.mon_x + local_x;
+            let gy = a.mon_y + local_y;
+            if a.is_chromium && a.mon_scale > 1.05 {
+                (
+                    (gx * a.mon_scale).round() as i32,
+                    (gy * a.mon_scale).round() as i32,
+                    Some((gx.round() as i32, gy.round() as i32)),
+                )
+            } else {
+                (gx.round() as i32, gy.round() as i32, None)
             }
         }
+    }
 
+    fn drill_at_point(
+        conn: &Connection,
+        dest: &str,
+        frame_path: &str,
+        x: i32,
+        y: i32,
+        deadline: Instant,
+    ) -> Option<(String, String)> {
+        let mut cur_dest = dest.to_string();
+        let mut cur_path = frame_path.to_string();
+        let mut found = false;
+        for _ in 0..MAX_DRILL_STEPS {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some((nd, np)) = get_accessible_at_point(conn, &cur_dest, &cur_path, x, y) else {
+                break;
+            };
+            if np == cur_path || is_terminal_path(&np) {
+                break;
+            }
+            cur_dest = nd;
+            cur_path = np;
+            found = true;
+        }
+        found.then_some((cur_dest, cur_path))
+    }
+
+    fn is_terminal_path(path: &str) -> bool {
+        path.ends_with("/null") || path.ends_with("/root")
+    }
+
+    fn map_chain_to_monitor(
+        anchor: FrameAnchor,
+        top_down_nodes: &[(bool, i32, i32, i32, i32)],
+    ) -> Vec<WindowCandidate> {
+        let mut node_scale = 1.0f32;
+        let mut out = Vec::with_capacity(top_down_nodes.len());
+        for &(is_doc_web, rx, ry, rw, rh) in top_down_nodes {
+            node_scale = resolve_node_scale(anchor, node_scale, rw, rh, is_doc_web);
+            if let Some(cand) = map_element_to_monitor(anchor, node_scale, rx, ry, rw, rh) {
+                out.push(cand);
+            }
+        }
         out
+    }
+
+    fn get_accessible_name(conn: &Connection, dest: &str, path: &str) -> String {
+        let Ok(proxy) = Proxy::new(conn, dest, path, "org.freedesktop.DBus.Properties") else {
+            return String::new();
+        };
+        let Ok(val) = proxy.call::<_, _, OwnedValue>("Get", &("org.a11y.atspi.Accessible", "Name"))
+        else {
+            return String::new();
+        };
+        String::try_from(val).unwrap_or_default()
+    }
+
+    fn app_matches_window_class(app_name: &str, win_class: &str) -> bool {
+        let a = app_name.trim().to_ascii_lowercase();
+        let w = win_class.trim().to_ascii_lowercase();
+        !a.is_empty() && !w.is_empty() && (a == w || w.contains(&a) || a.contains(&w))
     }
 
     fn is_chromium_toolkit(conn: &Connection, dest: &str, path: &str) -> bool {
         let Ok(proxy) = Proxy::new(conn, dest, path, "org.freedesktop.DBus.Properties") else {
             return false;
         };
-        let Ok(val) = proxy.call::<_, _, zbus::zvariant::OwnedValue>(
-            "Get",
-            &("org.a11y.atspi.Application", "ToolkitName"),
-        ) else {
+        let Ok(val) =
+            proxy.call::<_, _, OwnedValue>("Get", &("org.a11y.atspi.Application", "ToolkitName"))
+        else {
             return false;
         };
         let Ok(name) = String::try_from(val) else {
@@ -253,6 +457,28 @@ mod linux {
         proxy.call("GetChildren", &())
     }
 
+    fn get_parent(conn: &Connection, dest: &str, path: &str) -> Option<(String, String)> {
+        let proxy = Proxy::new(conn, dest, path, "org.freedesktop.DBus.Properties").ok()?;
+        let val: OwnedValue = proxy
+            .call("Get", &("org.a11y.atspi.Accessible", "Parent"))
+            .ok()?;
+        let (pd, pp): (String, OwnedObjectPath) = val.try_into().ok()?;
+        Some((pd, pp.to_string()))
+    }
+
+    fn get_accessible_at_point(
+        conn: &Connection,
+        dest: &str,
+        path: &str,
+        x: i32,
+        y: i32,
+    ) -> Option<(String, String)> {
+        let proxy = Proxy::new(conn, dest, path, "org.a11y.atspi.Component").ok()?;
+        let (nd, np): (String, OwnedObjectPath) =
+            proxy.call("GetAccessibleAtPoint", &(x, y, 0u32)).ok()?;
+        Some((nd, np.to_string()))
+    }
+
     fn is_showing(conn: &Connection, dest: &str, path: &str) -> bool {
         let Ok(proxy) = Proxy::new(conn, dest, path, "org.a11y.atspi.Accessible") else {
             return false;
@@ -274,6 +500,7 @@ mod linux {
         (w >= 12 && h >= 12).then_some((x, y, w, h))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_frame_anchor(
         monitors: &[MonitorInfo],
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
@@ -282,10 +509,11 @@ mod linux {
         fw: i32,
         fh: i32,
         is_chromium: bool,
-    ) -> Option<FrameAnchor> {
+        app_name: &str,
+    ) -> Option<(String, String, FrameAnchor)> {
         let window_relative = fx == 0 && fy == 0;
-        let mut best: Option<(f32, FrameAnchor)> = None;
-        for (mon_idx, mon) in monitors.iter().enumerate() {
+        let mut best: Option<(bool, f32, String, String, FrameAnchor)> = None;
+        for mon in monitors {
             let Some(cands) = window_rects.get(&mon.name) else {
                 continue;
             };
@@ -304,6 +532,7 @@ mod linux {
                             + (mon.y as f32 + win.y - fy as f32).abs()
                     };
                     let score = dw + dh + pos_err;
+                    let class_match = app_matches_window_class(app_name, &win.title);
                     let (origin_x, origin_y) = if window_relative {
                         let pad_x = (fw as f32 - win.w).max(0.0) * 0.5;
                         let pad_y = (fh as f32 - win.h).max(0.0) * 0.5;
@@ -312,11 +541,12 @@ mod linux {
                         ((fx - mon.x) as f32, (fy - mon.y) as f32)
                     };
                     let anchor = FrameAnchor {
-                        mon_name_idx: mon_idx,
                         mon_x: mon.x as f32,
                         mon_y: mon.y as f32,
                         origin_x,
                         origin_y,
+                        win_x: win.x,
+                        win_y: win.y,
                         win_w: win.w,
                         win_h: win.h,
                         mon_w: mon.width as f32,
@@ -325,35 +555,21 @@ mod linux {
                         is_chromium,
                         window_relative,
                     };
-                    if best.is_none_or(|(b, _)| score < b) {
-                        best = Some((score, anchor));
+                    if best.as_ref().is_none_or(|(bm, bs, _, _, _)| {
+                        (class_match && !*bm) || (class_match == *bm && score < *bs)
+                    }) {
+                        best = Some((
+                            class_match,
+                            score,
+                            mon.name.clone(),
+                            win.title.clone(),
+                            anchor,
+                        ));
                     }
                 }
             }
         }
-        if let Some((_, anchor)) = best {
-            return Some(anchor);
-        }
-        let cx = fx + fw / 2;
-        let cy = fy + fh / 2;
-        let (mon_idx, mon) = monitors
-            .iter()
-            .enumerate()
-            .find(|(_, m)| m.x <= cx && cx < m.x + m.width && m.y <= cy && cy < m.y + m.height)?;
-        Some(FrameAnchor {
-            mon_name_idx: mon_idx,
-            mon_x: mon.x as f32,
-            mon_y: mon.y as f32,
-            origin_x: (fx - mon.x) as f32,
-            origin_y: (fy - mon.y) as f32,
-            win_w: fw as f32,
-            win_h: fh as f32,
-            mon_w: mon.width as f32,
-            mon_h: mon.height as f32,
-            mon_scale: mon.scale.max(1.0) as f32,
-            is_chromium,
-            window_relative,
-        })
+        best.map(|(_, _, name, win_class, anchor)| (name, win_class, anchor))
     }
 
     fn resolve_node_scale(
@@ -437,7 +653,7 @@ mod linux {
         use super::*;
 
         #[test]
-        fn anchors_wayland_chromium_and_gecko_csd_and_keeps_scroll_docs_logical() {
+        fn hit_chain_isolates_chromium_chrome_and_scales_deep_doc_descendants() {
             let monitors = vec![MonitorInfo {
                 name: "eDP-1".into(),
                 scale: 1.25,
@@ -459,30 +675,51 @@ mod linux {
                 }],
             );
 
-            // Chromium `--app` window: logical frame, physical `document web` (2530x1527).
-            let cr = match_frame_anchor(&monitors, &wins, 0, 0, 2024, 1221, true).unwrap();
-            assert_eq!((cr.origin_x, cr.origin_y), (12.0, 47.0));
-            let doc_scale = resolve_node_scale(cr, 1.0, 2530, 1527, true);
-            assert!((doc_scale - 1.25).abs() < 1e-4);
-            let entry = map_element_to_monitor(cr, doc_scale, 1980, 10, 300, 39).unwrap();
-            assert!((entry.x - 1596.0).abs() < 0.5);
-            assert!((entry.y - 55.0).abs() < 0.5);
-            assert!((entry.w - 240.0).abs() < 0.5);
-            assert!((entry.h - 31.2).abs() < 0.5);
-            assert!(map_element_to_monitor(cr, doc_scale, 0, 0, 2530, 1527).is_none());
+            // Live tabbed Helium chain: logical chrome panel -> physical `document web` -> leaf section.
+            let (_, _, cr) =
+                match_frame_anchor(&monitors, &wins, 0, 0, 2024, 1221, true, "Helium").unwrap();
+            let helium_chain = vec![
+                (false, 0, 102, 2024, 1119),
+                (true, 0, 127, 2530, 1399),
+                (false, 93, 220, 2419, 41),
+            ];
+            let mapped = map_chain_to_monitor(cr, &helium_chain);
+            assert_eq!(mapped.len(), 3);
+            assert!((mapped[0].y - 149.0).abs() < 0.5);
+            assert!((mapped[1].y - 148.6).abs() < 0.5);
+            assert!((mapped[2].x - 86.4).abs() < 0.5);
+            assert!((mapped[2].y - 223.0).abs() < 0.5);
+            assert!((mapped[2].w - 1935.2).abs() < 0.5);
+            assert!((mapped[2].h - 32.8).abs() < 0.5);
 
-            // Tabbed Chromium window: `document web` trimmed vertically by toolbar height.
-            let tabbed_scale = resolve_node_scale(cr, 1.0, 2530, 1417, true);
-            assert!((tabbed_scale - 1.25).abs() < 1e-4);
+            // Live Chromium toolbar hit-test query converts logical bookmark center (70, 131) to (73, 105).
+            assert_eq!(hit_query_points(cr, 70.0, 131.0), (73, 105, None));
 
-            // Zen/Gecko CSD frame (+10px border) stays anchored and keeps tall scrollable doc at 1.0x.
-            let gecko = match_frame_anchor(&monitors, &wins, 0, 0, 2034, 1231, false).unwrap();
-            assert!((gecko.origin_x - 7.0).abs() < 0.5);
-            assert!((gecko.origin_y - 42.0).abs() < 0.5);
-            assert!((resolve_node_scale(gecko, 1.0, 1840, 3000, true) - 1.0).abs() < 1e-4);
-            let gecko_entry = map_element_to_monitor(gecko, 1.0, 1584, 16, 240, 31).unwrap();
-            assert!((gecko_entry.x - 1591.0).abs() < 0.5);
-            assert!((gecko_entry.y - 58.0).abs() < 0.5);
+            // Antigravity deep sidebar button stays scaled by ancestor `document web`.
+            let ag_chain = vec![
+                (false, 0, 0, 2024, 1221),
+                (true, 0, 0, 2530, 1527),
+                (false, 0, 0, 384, 1527),
+                (false, 12, 123, 360, 48),
+            ];
+            let ag_mapped = map_chain_to_monitor(cr, &ag_chain);
+            assert_eq!(ag_mapped.len(), 2);
+            assert!((ag_mapped[1].x - 21.6).abs() < 0.5);
+            assert!((ag_mapped[1].y - 145.4).abs() < 0.5);
+            assert!((ag_mapped[1].w - 288.0).abs() < 0.5);
+            assert!((ag_mapped[1].h - 38.4).abs() < 0.5);
+
+            // Zen/Gecko CSD frame (+10px border) keeps tall scrollable doc at 1.0x.
+            let (_, _, gecko) =
+                match_frame_anchor(&monitors, &wins, 0, 0, 2034, 1231, false, "Zen").unwrap();
+            let gecko_chain = vec![(true, 186, 8, 1840, 3000), (false, 1584, 16, 240, 31)];
+            let gm = map_chain_to_monitor(gecko, &gecko_chain);
+            assert!((gm[1].x - 1591.0).abs() < 0.5);
+            assert!((gm[1].y - 58.0).abs() < 0.5);
+            assert_eq!(
+                hit_query_points(gecko, 107.0, 142.0),
+                (125, 125, Some((100, 100)))
+            );
 
             // Secondary monitor with negative global origin subtracts `mon_x` when `!window_relative`.
             let multi = vec![MonitorInfo {
@@ -505,8 +742,8 @@ mod linux {
                     source: SnapSource::Window,
                 }],
             );
-            let sec = match_frame_anchor(&multi, &mwins, -1948, 100, 1200, 800, false).unwrap();
-            assert!(!sec.window_relative);
+            let (_, _, sec) =
+                match_frame_anchor(&multi, &mwins, -1948, 100, 1200, 800, false, "app").unwrap();
             let sec_btn = map_element_to_monitor(sec, 1.0, -1848, 200, 120, 40).unwrap();
             assert!((sec_btn.x - 200.0).abs() < 0.5);
             assert!((sec_btn.y - 200.0).abs() < 0.5);
@@ -517,20 +754,15 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-    use std::collections::VecDeque;
     use std::ffi::{c_char, c_void};
     use std::ptr;
-    use std::time::{Duration, Instant};
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_AX_ERROR_SUCCESS: i32 = 0;
     const K_AX_VALUE_TYPE_CG_POINT: u32 = 1;
     const K_AX_VALUE_TYPE_CG_SIZE: u32 = 2;
-    const TOTAL_BUDGET: Duration = Duration::from_millis(200);
     const MAX_APPS: usize = 6;
-    const MAX_VISITED_NODES: usize = 400;
-    const MAX_DEPTH: usize = 12;
-    const MAX_CHILDREN_PER_NODE: isize = 48;
+    const MAX_PARENT_STEPS: usize = 40;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -548,11 +780,7 @@ mod macos {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFArrayGetCount(array: *const c_void) -> isize;
-        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
-        fn CFArrayGetTypeID() -> usize;
         fn CFGetTypeID(cf: *const c_void) -> usize;
-        fn CFRetain(cf: *const c_void) -> *const c_void;
         fn CFRelease(cf: *const c_void);
         fn CFStringCreateWithCString(
             alloc: *const c_void,
@@ -566,11 +794,18 @@ mod macos {
         fn AXIsProcessTrusted() -> u8;
         fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
         fn AXUIElementSetMessagingTimeout(element: *const c_void, timeout_in_seconds: f32) -> i32;
+        fn AXUIElementCopyElementAtPosition(
+            application: *const c_void,
+            x: f32,
+            y: f32,
+            element: *mut *const c_void,
+        ) -> i32;
         fn AXUIElementCopyAttributeValue(
             element: *const c_void,
             attribute: *const c_void,
             value: *mut *const c_void,
         ) -> i32;
+        fn AXUIElementGetTypeID() -> usize;
         fn AXValueGetTypeID() -> usize;
         fn AXValueGetValue(value: *const c_void, the_type: u32, value_ptr: *mut c_void) -> u8;
     }
@@ -635,111 +870,101 @@ mod macos {
         Some((pt.x as f32, pt.y as f32, sz.width as f32, sz.height as f32))
     }
 
-    fn intersects_any_monitor(monitors: &[MonitorInfo], x: f32, y: f32, w: f32, h: f32) -> bool {
-        monitors.iter().any(|m| {
-            x + w > m.x as f32
-                && x < (m.x + m.width) as f32
-                && y + h > m.y as f32
-                && y < (m.y + m.height) as f32
-        })
+    pub(super) struct AxHitSession {
+        monitors: Vec<MonitorInfo>,
+        pids: Vec<i32>,
+        trusted: bool,
     }
 
-    pub(super) fn collect_ax_candidates(
-        monitors: &[MonitorInfo],
-    ) -> HashMap<String, Vec<WindowCandidate>> {
-        if monitors.is_empty() || unsafe { AXIsProcessTrusted() } == 0 {
-            return HashMap::new();
-        }
-        let pids = crate::macos::display::top_level_window_pids(MAX_APPS);
-        if pids.is_empty() {
-            return HashMap::new();
-        }
-
-        let attr_windows = cf_string(c"AXWindows");
-        let attr_children = cf_string(c"AXChildren");
-        let attr_pos = cf_string(c"AXPosition");
-        let attr_size = cf_string(c"AXSize");
-        let array_tid = unsafe { CFArrayGetTypeID() };
-
-        let deadline = Instant::now() + TOTAL_BUDGET;
-        let mut out: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
-        let mut queue: VecDeque<(CfRef, usize, f32, f32)> = VecDeque::new();
-        let mut visited = 0usize;
-
-        for pid in pids {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let app = CfRef(unsafe { AXUIElementCreateApplication(pid) });
-            if app.0.is_null() {
-                continue;
-            }
-            unsafe {
-                AXUIElementSetMessagingTimeout(app.0, 0.08);
-            }
-            let Some(wins) = copy_attr(app.0, &attr_windows) else {
-                continue;
+    impl AxHitSession {
+        pub(super) fn new(
+            monitors: &[MonitorInfo],
+            _window_rects: &HashMap<String, Vec<WindowCandidate>>,
+        ) -> Self {
+            let trusted = unsafe { AXIsProcessTrusted() } != 0;
+            let pids = if trusted {
+                crate::macos::display::top_level_window_pids(MAX_APPS)
+            } else {
+                Vec::new()
             };
-            if unsafe { CFGetTypeID(wins.0) } != array_tid {
-                continue;
-            }
-            let count = unsafe { CFArrayGetCount(wins.0) }.min(8);
-            for i in 0..count {
-                let ptr = unsafe { CFArrayGetValueAtIndex(wins.0, i) };
-                if ptr.is_null() {
-                    continue;
-                }
-                let Some((wx, wy, ww, wh)) = read_bounds(ptr, &attr_pos, &attr_size) else {
-                    continue;
-                };
-                if !intersects_any_monitor(monitors, wx, wy, ww, wh) {
-                    continue;
-                }
-                let retained = CfRef(unsafe { CFRetain(ptr) });
-                queue.push_back((retained, 0, ww, wh));
+            Self {
+                monitors: monitors.to_vec(),
+                pids,
+                trusted,
             }
         }
 
-        while let Some((elem, depth, win_w, win_h)) = queue.pop_front() {
-            if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
-                break;
+        pub(super) fn hit_test(
+            &self,
+            monitor_name: &str,
+            local_x: f32,
+            local_y: f32,
+        ) -> Vec<WindowCandidate> {
+            if !self.trusted || self.pids.is_empty() {
+                return Vec::new();
             }
-            visited += 1;
-
-            if depth > 0
-                && let Some((x, y, w, h)) = read_bounds(elem.0, &attr_pos, &attr_size)
-                && let Some((mon_name, cand)) =
-                    map_logical_rect_to_monitor(monitors, x, y, w, h, win_w, win_h)
-            {
-                out.entry(mon_name).or_default().push(cand);
-            }
-            if depth >= MAX_DEPTH {
-                continue;
-            }
-            let Some(children) = copy_attr(elem.0, &attr_children) else {
-                continue;
+            let Some(mon) = self.monitors.iter().find(|m| m.name == monitor_name) else {
+                return Vec::new();
             };
-            if unsafe { CFGetTypeID(children.0) } != array_tid {
-                continue;
-            }
-            let count = unsafe { CFArrayGetCount(children.0) }.min(MAX_CHILDREN_PER_NODE);
-            for i in 0..count {
-                let child = unsafe { CFArrayGetValueAtIndex(children.0, i) };
-                if !child.is_null() {
-                    let retained = CfRef(unsafe { CFRetain(child) });
-                    queue.push_back((retained, depth + 1, win_w, win_h));
+            let gx = mon.x as f32 + local_x;
+            let gy = mon.y as f32 + local_y;
+            let attr_parent = cf_string(c"AXParent");
+            let attr_pos = cf_string(c"AXPosition");
+            let attr_size = cf_string(c"AXSize");
+            let elem_tid = unsafe { AXUIElementGetTypeID() };
+
+            for &pid in &self.pids {
+                let app = CfRef(unsafe { AXUIElementCreateApplication(pid) });
+                if app.0.is_null() {
+                    continue;
+                }
+                unsafe { AXUIElementSetMessagingTimeout(app.0, 0.06) };
+                let mut hit_ptr: *const c_void = ptr::null();
+                let err =
+                    unsafe { AXUIElementCopyElementAtPosition(app.0, gx, gy, &raw mut hit_ptr) };
+                if err != K_AX_ERROR_SUCCESS || hit_ptr.is_null() {
+                    continue;
+                }
+                let mut cur = CfRef(hit_ptr);
+                let mut rects = Vec::new();
+                for _ in 0..MAX_PARENT_STEPS {
+                    if let Some(bounds) = read_bounds(cur.0, &attr_pos, &attr_size) {
+                        rects.push(bounds);
+                    }
+                    let Some(parent) = copy_attr(cur.0, &attr_parent) else {
+                        break;
+                    };
+                    if unsafe { CFGetTypeID(parent.0) } != elem_tid {
+                        break;
+                    }
+                    cur = parent;
+                }
+                if rects.is_empty() {
+                    continue;
+                }
+                // Treat the outermost ancestor rect as the window bounds for full-window filtering.
+                let (_, _, win_w, win_h) = *rects.last().unwrap();
+                let out: Vec<WindowCandidate> = rects
+                    .into_iter()
+                    .filter_map(|(x, y, w, h)| {
+                        let (name, cand) =
+                            map_logical_rect_to_monitor(&self.monitors, x, y, w, h, win_w, win_h)?;
+                        (name == monitor_name).then_some(cand)
+                    })
+                    .collect();
+                if !out.is_empty() {
+                    return out;
                 }
             }
+            Vec::new()
         }
-
-        out
     }
 }
 
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
-    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::Foundation::POINT;
     use ::windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
@@ -747,14 +972,8 @@ mod windows {
     use ::windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
     };
-    use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
 
-    const TOTAL_BUDGET: Duration = Duration::from_millis(220);
-    const MAX_WINDOWS: usize = 6;
-    const MAX_VISITED_NODES: usize = 512;
-    const MAX_DEPTH: usize = 14;
-    const MAX_CHILDREN_PER_NODE: usize = 64;
+    const MAX_PARENT_STEPS: usize = 40;
 
     struct ComGuard(bool);
 
@@ -766,107 +985,98 @@ mod windows {
         }
     }
 
-    pub(super) fn collect_uia_candidates(
-        monitors: &[MonitorInfo],
-    ) -> HashMap<String, Vec<WindowCandidate>> {
-        if monitors.is_empty() {
-            return HashMap::new();
-        }
-        let hwnds = crate::windows::display::top_level_window_handles(MAX_WINDOWS);
-        if hwnds.is_empty() {
-            return HashMap::new();
-        }
-        let phys_monitors: Vec<(String, i32, i32, i32, i32, f64)> = monitors
-            .iter()
-            .filter_map(|m| {
-                let (px, py, pw, ph) = crate::windows::display::physical_monitor_rect(&m.name)?;
-                Some((m.name.clone(), px, py, pw, ph, m.scale.max(0.5)))
-            })
-            .collect();
-        if phys_monitors.is_empty() {
-            return HashMap::new();
-        }
+    pub(super) struct UiaHitSession {
+        monitors: Vec<MonitorInfo>,
+        phys_monitors: Vec<(String, i32, i32, i32, i32, f64)>,
+    }
 
-        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let _com = ComGuard(com_ok);
-
-        let Ok(automation): ::windows::core::Result<IUIAutomation> =
-            (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-        else {
-            return HashMap::new();
-        };
-        let Ok(walker): ::windows::core::Result<IUIAutomationTreeWalker> =
-            (unsafe { automation.ControlViewWalker() })
-        else {
-            return HashMap::new();
-        };
-
-        let deadline = Instant::now() + TOTAL_BUDGET;
-        let mut out: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
-        let mut queue: VecDeque<(IUIAutomationElement, usize, i32, i32)> = VecDeque::new();
-        let mut visited = 0usize;
-
-        for raw_hwnd in hwnds {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let Ok(root) = (unsafe { automation.ElementFromHandle(HWND(raw_hwnd)) }) else {
-                continue;
-            };
-            let Ok(rect) = (unsafe { root.CurrentBoundingRectangle() }) else {
-                continue;
-            };
-            let ww = rect.right - rect.left;
-            let wh = rect.bottom - rect.top;
-            if ww >= 32 && wh >= 24 {
-                queue.push_back((root, 0, ww, wh));
+    impl UiaHitSession {
+        pub(super) fn new(monitors: &[MonitorInfo]) -> Self {
+            let phys_monitors = monitors
+                .iter()
+                .filter_map(|m| {
+                    let (px, py, pw, ph) = crate::windows::display::physical_monitor_rect(&m.name)?;
+                    Some((m.name.clone(), px, py, pw, ph, m.scale.max(0.5)))
+                })
+                .collect();
+            Self {
+                monitors: monitors.to_vec(),
+                phys_monitors,
             }
         }
 
-        while let Some((elem, depth, win_pw, win_ph)) = queue.pop_front() {
-            if Instant::now() >= deadline || visited >= MAX_VISITED_NODES {
-                break;
-            }
-            visited += 1;
-
-            if unsafe { elem.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
-                continue;
-            }
-            if depth > 0
-                && let Ok(r) = (unsafe { elem.CurrentBoundingRectangle() })
-                && let Some((mon_name, cand)) = map_physical_rect_to_monitor(
-                    monitors,
-                    &phys_monitors,
-                    r.left,
-                    r.top,
-                    r.right,
-                    r.bottom,
-                    win_pw,
-                    win_ph,
-                )
-            {
-                out.entry(mon_name).or_default().push(cand);
-            }
-            if depth >= MAX_DEPTH {
-                continue;
-            }
-            let Ok(mut child_opt) = (unsafe { walker.GetFirstChildElement(&elem) }).map(Some)
+        pub(super) fn hit_test(
+            &self,
+            monitor_name: &str,
+            local_x: f32,
+            local_y: f32,
+        ) -> Vec<WindowCandidate> {
+            let Some((_, mon_px, mon_py, _, _, scale)) = self
+                .phys_monitors
+                .iter()
+                .find(|(name, _, _, _, _, _)| name == monitor_name)
             else {
-                continue;
+                return Vec::new();
             };
-            let mut count = 0usize;
-            while let Some(child) = child_opt.take() {
-                if count >= MAX_CHILDREN_PER_NODE {
+            let pt = POINT {
+                x: mon_px + (local_x as f64 * scale).round() as i32,
+                y: mon_py + (local_y as f64 * scale).round() as i32,
+            };
+
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let _com = ComGuard(com_ok);
+
+            let Ok(automation): ::windows::core::Result<IUIAutomation> =
+                (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+            else {
+                return Vec::new();
+            };
+            let Ok(walker): ::windows::core::Result<IUIAutomationTreeWalker> =
+                (unsafe { automation.ControlViewWalker() })
+            else {
+                return Vec::new();
+            };
+            let Ok(mut cur): ::windows::core::Result<IUIAutomationElement> =
+                (unsafe { automation.ElementFromPoint(pt) })
+            else {
+                return Vec::new();
+            };
+
+            let mut raw = Vec::new();
+            for _ in 0..MAX_PARENT_STEPS {
+                if unsafe { cur.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
                     break;
                 }
-                count += 1;
-                let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-                queue.push_back((child, depth + 1, win_pw, win_ph));
-                child_opt = next;
+                if let Ok(r) = (unsafe { cur.CurrentBoundingRectangle() }) {
+                    raw.push((r.left, r.top, r.right, r.bottom));
+                }
+                let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+                    break;
+                };
+                cur = parent;
             }
+            if raw.is_empty() {
+                return Vec::new();
+            }
+            let &(wl, wt, wr, wb) = raw.last().unwrap();
+            let win_pw = wr - wl;
+            let win_ph = wb - wt;
+            raw.into_iter()
+                .filter_map(|(l, t, r, b)| {
+                    let (name, cand) = map_physical_rect_to_monitor(
+                        &self.monitors,
+                        &self.phys_monitors,
+                        l,
+                        t,
+                        r,
+                        b,
+                        win_pw,
+                        win_ph,
+                    )?;
+                    (name == monitor_name).then_some(cand)
+                })
+                .collect()
         }
-
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -892,11 +1102,12 @@ mod windows {
                 cx >= *px && cx < px + mpw && cy >= *py && cy < py + mph
             })?;
         let mon = monitors.iter().find(|m| &m.name == name)?;
-        // Check full-window skip in physical pixels so mixed-DPI spanning windows stay exact.
-        if pw as f64 >= win_pw as f64 * 0.98 && ph as f64 >= win_ph as f64 * 0.98 {
+        // Check full-window/desktop skip in physical pixels so mixed-DPI spanning windows stay exact.
+        if (pw as f64 >= win_pw as f64 * 0.98 && ph as f64 >= win_ph as f64 * 0.98)
+            || (pw >= mon_pw - 2 && ph >= mon_ph - 2)
+        {
             return None;
         }
-        let _ = (mon_pw, mon_ph);
         let s = *scale;
         let gx = mon.x as f32 + ((left - px) as f64 / s) as f32;
         let gy = mon.y as f32 + ((top - py) as f64 / s) as f32;

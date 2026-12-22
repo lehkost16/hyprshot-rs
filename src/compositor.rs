@@ -392,99 +392,7 @@ impl CompositorBackend for HyprlandBackend {
     }
 
     fn window_candidates(&self, monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
-        let ws_by_monitor: HashMap<String, i64> =
-            hypr_ipc_query("j/monitors", &["monitors", "-j"], Duration::from_secs(2))
-                .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
-                .map(|list| {
-                    list.into_iter()
-                        .filter_map(|m| {
-                            let name = m["name"].as_str()?.to_string();
-                            let ws_id = m["activeWorkspace"]["id"].as_i64()?;
-                            Some((name, ws_id))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-        let Some(client_bytes) =
-            hypr_ipc_query("j/clients", &["clients", "-j"], Duration::from_secs(2))
-        else {
-            return HashMap::new();
-        };
-        let Ok(clients) = serde_json::from_slice::<Vec<Value>>(&client_bytes) else {
-            return HashMap::new();
-        };
-
-        let mut per_monitor: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
-        for monitor in monitors {
-            let active_ws_id = ws_by_monitor.get(&monitor.name).copied();
-            let mut ranked: Vec<((bool, bool, i64), WindowCandidate)> = Vec::new();
-            for c in &clients {
-                if c["mapped"].as_bool() != Some(true) || c["hidden"].as_bool() == Some(true) {
-                    continue;
-                }
-                if let Some(ws_id) = active_ws_id
-                    && c["workspace"]["id"].as_i64() != Some(ws_id)
-                {
-                    continue;
-                }
-                let Some(at) = c["at"].as_array() else {
-                    continue;
-                };
-                let Some(sz) = c["size"].as_array() else {
-                    continue;
-                };
-                let (Some(gx), Some(gy), Some(w), Some(h)) = (
-                    at.first().and_then(|v| v.as_i64()),
-                    at.get(1).and_then(|v| v.as_i64()),
-                    sz.first().and_then(|v| v.as_i64()),
-                    sz.get(1).and_then(|v| v.as_i64()),
-                ) else {
-                    continue;
-                };
-                if w <= 16 || h <= 16 {
-                    continue;
-                }
-                let lx = (gx as i32 - monitor.x) as f32;
-                let ly = (gy as i32 - monitor.y) as f32;
-                let x0 = lx.clamp(0.0, monitor.width as f32);
-                let y0 = ly.clamp(0.0, monitor.height as f32);
-                let x1 = (lx + w as f32).clamp(0.0, monitor.width as f32);
-                let y1 = (ly + h as f32).clamp(0.0, monitor.height as f32);
-                if x1 - x0 <= 16.0 || y1 - y0 <= 16.0 {
-                    continue;
-                }
-                let title = c["class"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| c["title"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let fullscreen = c["fullscreen"]
-                    .as_i64()
-                    .map(|v| v != 0)
-                    .or_else(|| c["fullscreen"].as_bool())
-                    .unwrap_or(false);
-                let floating = c["floating"].as_bool().unwrap_or(false);
-                let focus_rank = c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
-                ranked.push((
-                    (fullscreen, floating, focus_rank),
-                    WindowCandidate {
-                        x: x0,
-                        y: y0,
-                        w: x1 - x0,
-                        h: y1 - y0,
-                        title,
-                        source: hyshot_editor::SnapSource::Window,
-                    },
-                ));
-            }
-            // Match compositor z-order: fullscreen, then floating, then most recently focused.
-            ranked.sort_by_key(|((fs, fl, fh), _)| (!*fs, !*fl, *fh));
-            let out: Vec<WindowCandidate> = ranked.into_iter().map(|(_, cand)| cand).collect();
-            per_monitor.insert(monitor.name.clone(), out);
-        }
-        per_monitor
+        hypr_window_candidates_and_titles(monitors).0
     }
 
     fn spawn_pin_at_rect(
@@ -502,6 +410,134 @@ impl CompositorBackend for HyprlandBackend {
         crate::utils::output_with_timeout(cmd, Duration::from_secs(2))
             .is_ok_and(|out| out.status.success())
     }
+}
+
+pub(crate) fn window_candidates_and_titles(
+    monitors: &[MonitorInfo],
+) -> (
+    HashMap<String, Vec<WindowCandidate>>,
+    HashMap<String, Vec<String>>,
+) {
+    #[cfg(target_os = "linux")]
+    if active_backend().name() == "Hyprland" {
+        return hypr_window_candidates_and_titles(monitors);
+    }
+    (window_candidates(monitors), HashMap::new())
+}
+
+#[cfg(target_os = "linux")]
+fn hypr_window_candidates_and_titles(
+    monitors: &[MonitorInfo],
+) -> (
+    HashMap<String, Vec<WindowCandidate>>,
+    HashMap<String, Vec<String>>,
+) {
+    let ws_by_monitor: HashMap<String, i64> =
+        hypr_ipc_query("j/monitors", &["monitors", "-j"], Duration::from_secs(2))
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .map(|list| {
+                list.into_iter()
+                    .filter_map(|m| {
+                        let name = m["name"].as_str()?.to_string();
+                        let ws_id = m["activeWorkspace"]["id"].as_i64()?;
+                        Some((name, ws_id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+    let Some(client_bytes) =
+        hypr_ipc_query("j/clients", &["clients", "-j"], Duration::from_secs(2))
+    else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let Ok(clients) = serde_json::from_slice::<Vec<Value>>(&client_bytes) else {
+        return (HashMap::new(), HashMap::new());
+    };
+
+    let mut per_monitor: HashMap<String, Vec<WindowCandidate>> = HashMap::new();
+    let mut titles_by_monitor: HashMap<String, Vec<String>> = HashMap::new();
+    for monitor in monitors {
+        let active_ws_id = ws_by_monitor.get(&monitor.name).copied();
+        let mut ranked: Vec<((bool, bool, i64), WindowCandidate, String)> = Vec::new();
+        for c in &clients {
+            // Skip hidden and monocle-occluded windows (`visible: false` on Hyprland 0.57+).
+            if c["mapped"].as_bool() != Some(true)
+                || c["hidden"].as_bool() == Some(true)
+                || c["visible"].as_bool() == Some(false)
+            {
+                continue;
+            }
+            if let Some(ws_id) = active_ws_id
+                && c["workspace"]["id"].as_i64() != Some(ws_id)
+            {
+                continue;
+            }
+            let Some(at) = c["at"].as_array() else {
+                continue;
+            };
+            let Some(sz) = c["size"].as_array() else {
+                continue;
+            };
+            let (Some(gx), Some(gy), Some(w), Some(h)) = (
+                at.first().and_then(|v| v.as_i64()),
+                at.get(1).and_then(|v| v.as_i64()),
+                sz.first().and_then(|v| v.as_i64()),
+                sz.get(1).and_then(|v| v.as_i64()),
+            ) else {
+                continue;
+            };
+            if w <= 16 || h <= 16 {
+                continue;
+            }
+            let lx = (gx as i32 - monitor.x) as f32;
+            let ly = (gy as i32 - monitor.y) as f32;
+            let x0 = lx.clamp(0.0, monitor.width as f32);
+            let y0 = ly.clamp(0.0, monitor.height as f32);
+            let x1 = (lx + w as f32).clamp(0.0, monitor.width as f32);
+            let y1 = (ly + h as f32).clamp(0.0, monitor.height as f32);
+            if x1 - x0 <= 16.0 || y1 - y0 <= 16.0 {
+                continue;
+            }
+            let raw_title = c["title"].as_str().unwrap_or("").to_string();
+            let title = c["class"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| c["title"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let fullscreen = c["fullscreen"]
+                .as_i64()
+                .map(|v| v != 0)
+                .or_else(|| c["fullscreen"].as_bool())
+                .unwrap_or(false);
+            let floating = c["floating"].as_bool().unwrap_or(false);
+            let focus_rank = c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+            ranked.push((
+                (fullscreen, floating, focus_rank),
+                WindowCandidate {
+                    x: x0,
+                    y: y0,
+                    w: x1 - x0,
+                    h: y1 - y0,
+                    title,
+                    source: hyshot_editor::SnapSource::Window,
+                },
+                raw_title,
+            ));
+        }
+        // Match compositor z-order: fullscreen, then floating, then most recently focused.
+        ranked.sort_by_key(|((fs, fl, fh), _, _)| (!*fs, !*fl, *fh));
+        let mut out = Vec::with_capacity(ranked.len());
+        let mut raw_titles = Vec::with_capacity(ranked.len());
+        for (_, cand, raw_title) in ranked {
+            out.push(cand);
+            raw_titles.push(raw_title);
+        }
+        per_monitor.insert(monitor.name.clone(), out);
+        titles_by_monitor.insert(monitor.name.clone(), raw_titles);
+    }
+    (per_monitor, titles_by_monitor)
 }
 
 fn lua_single_quote(s: &str) -> String {

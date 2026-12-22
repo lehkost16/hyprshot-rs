@@ -632,6 +632,7 @@ struct CaptureOverlayView {
     window_candidates: Vec<WindowCandidate>,
     snap_hit_provider: Option<SnapHitFn>,
     snap_elements: Vec<WindowCandidate>,
+    snap_elements_win: Option<usize>,
     snap_inflight: bool,
     snap_pending: Option<(f32, f32, u64)>,
     snap_seq: u64,
@@ -746,6 +747,7 @@ impl CaptureOverlayView {
             window_candidates: monitor.window_candidates,
             snap_hit_provider,
             snap_elements: Vec::new(),
+            snap_elements_win: None,
             snap_inflight: false,
             snap_pending: None,
             snap_seq: 0,
@@ -1302,12 +1304,13 @@ impl CaptureOverlayView {
         let mut pool = Vec::new();
         if let Some(idx) = win_idx {
             let win = self.window_candidates[idx].clone();
+            let dyn_elems = if self.snap_elements_win == Some(idx) {
+                self.snap_elements.as_slice()
+            } else {
+                &[]
+            };
             // Scope elements to the frontmost z-ordered window so obscured windows never bleed through.
-            for cand in self
-                .window_candidates
-                .iter()
-                .chain(self.snap_elements.iter())
-            {
+            for cand in self.window_candidates.iter().chain(dyn_elems.iter()) {
                 if cand.source == SnapSource::Element
                     && cand.x + cand.w > win.x
                     && cand.x < win.x + win.w
@@ -1341,14 +1344,23 @@ impl CaptureOverlayView {
             return;
         }
         let (x, y) = (self.cursor.x, self.cursor.y);
-        if self.enclosing_window_index(x, y).is_none() {
+        let cur_win = self.enclosing_window_index(x, y);
+        if cur_win.is_none() {
             self.snap_elements.clear();
+            self.snap_elements_win = None;
             self.snap_last_query = None;
             self.snap_seq = self.snap_seq.wrapping_add(1);
             self.snap_pending = None;
             return;
         }
-        if let Some((lx, ly)) = self.snap_last_query
+        let win_changed = cur_win != self.snap_elements_win;
+        if win_changed {
+            self.snap_elements.clear();
+            self.snap_elements_win = cur_win;
+            self.snap_last_query = None;
+        }
+        if !win_changed
+            && let Some((lx, ly)) = self.snap_last_query
             && (x - lx).abs() < 6.0
             && (y - ly).abs() < 6.0
         {
@@ -1362,7 +1374,7 @@ impl CaptureOverlayView {
             self.snap_pending = Some((x, y, seq));
             return;
         }
-        self.launch_snap_query(provider, x, y, seq, cx);
+        self.launch_snap_query(provider, x, y, seq, cur_win, cx);
     }
 
     fn launch_snap_query(
@@ -1371,6 +1383,7 @@ impl CaptureOverlayView {
         x: f32,
         y: f32,
         seq: u64,
+        win_idx: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         self.snap_inflight = true;
@@ -1389,12 +1402,14 @@ impl CaptureOverlayView {
                 }
                 if seq == view.snap_seq {
                     view.snap_elements = elements;
+                    view.snap_elements_win = win_idx;
                     if view.snap_anchor.is_none() {
                         view.snap_depth = 0;
                     }
                     cx.notify();
                 } else if let Some((px, py, pseq)) = view.snap_pending.take() {
-                    view.launch_snap_query(provider, px, py, pseq, cx);
+                    let pwin = view.enclosing_window_index(px, py);
+                    view.launch_snap_query(provider, px, py, pseq, pwin, cx);
                 }
             });
         })

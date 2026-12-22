@@ -515,8 +515,13 @@ fn capture_session_monitors() -> Result<(
 
     let (captured_res, (mut candidates_map, hit_session)) = std::thread::scope(|s| {
         let win_handle = s.spawn(|| {
-            let windows = crate::compositor::window_candidates(&monitors);
-            let session = Arc::new(crate::a11y::SnapHitSession::new(&monitors, &windows));
+            let (windows, window_titles) =
+                crate::compositor::window_candidates_and_titles(&monitors);
+            let session = Arc::new(crate::a11y::SnapHitSession::new(
+                &monitors,
+                &windows,
+                &window_titles,
+            ));
             (windows, Some(session))
         });
         let cap_res = crate::screen_capture::capture_monitors(&monitors);

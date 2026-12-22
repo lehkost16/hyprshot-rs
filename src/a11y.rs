@@ -26,10 +26,11 @@ impl SnapHitSession {
     pub(crate) fn new(
         monitors: &[MonitorInfo],
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
+        window_titles: &HashMap<String, Vec<String>>,
     ) -> Self {
         Self {
             #[cfg(target_os = "linux")]
-            inner: linux::AtspiHitSession::new(monitors, window_rects),
+            inner: linux::AtspiHitSession::new(monitors, window_rects, window_titles),
             #[cfg(target_os = "macos")]
             inner: macos::AxHitSession::new(monitors, window_rects),
             #[cfg(target_os = "windows")]
@@ -117,8 +118,6 @@ mod linux {
         mon_y: f32,
         origin_x: f32,
         origin_y: f32,
-        win_x: f32,
-        win_y: f32,
         win_w: f32,
         win_h: f32,
         mon_w: f32,
@@ -131,7 +130,9 @@ mod linux {
 
     struct AtspiFrame {
         mon_name: String,
-        win_class: String,
+        win_idx: usize,
+        title_rank: u8,
+        class_match: bool,
         dest: String,
         path: String,
         anchor: FrameAnchor,
@@ -151,9 +152,10 @@ mod linux {
         pub(super) fn new(
             monitors: &[MonitorInfo],
             window_rects: &HashMap<String, Vec<WindowCandidate>>,
+            window_titles: &HashMap<String, Vec<String>>,
         ) -> Self {
             Self {
-                state: init_session(monitors, window_rects).map(Mutex::new),
+                state: init_session(monitors, window_rects, window_titles).map(Mutex::new),
             }
         }
 
@@ -170,25 +172,25 @@ mod linux {
                 return Vec::new();
             };
             // Only query the frontmost z-ordered window so obscured windows never bleed through.
-            let Some(front_win) = guard.windows_by_mon.get(monitor_name).and_then(|wins| {
-                wins.iter().find(|w| {
-                    w.source == SnapSource::Window
-                        && local_x >= w.x
-                        && local_x <= w.x + w.w
-                        && local_y >= w.y
-                        && local_y <= w.y + w.h
+            let Some((front_win_idx, _)) =
+                guard.windows_by_mon.get(monitor_name).and_then(|wins| {
+                    wins.iter().enumerate().find(|(_, w)| {
+                        w.source == SnapSource::Window
+                            && local_x >= w.x
+                            && local_x <= w.x + w.w
+                            && local_y >= w.y
+                            && local_y <= w.y + w.h
+                    })
                 })
-            }) else {
+            else {
                 return Vec::new();
             };
-            let Some(frame) = guard.frames.iter().find(|f| {
-                f.mon_name == monitor_name
-                    && f.win_class == front_win.title
-                    && (f.anchor.win_x - front_win.x).abs() <= 2.0
-                    && (f.anchor.win_y - front_win.y).abs() <= 2.0
-                    && (f.anchor.win_w - front_win.w).abs() <= 2.0
-                    && (f.anchor.win_h - front_win.h).abs() <= 2.0
-            }) else {
+            let Some(frame) = guard
+                .frames
+                .iter()
+                .filter(|f| f.mon_name == monitor_name && f.win_idx == front_win_idx)
+                .max_by_key(|f| (f.title_rank, f.class_match))
+            else {
                 return Vec::new();
             };
 
@@ -200,6 +202,7 @@ mod linux {
     fn init_session(
         monitors: &[MonitorInfo],
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
+        window_titles: &HashMap<String, Vec<String>>,
     ) -> Option<SessionState> {
         if monitors.is_empty() {
             return None;
@@ -244,19 +247,26 @@ mod linux {
                 let Some((fx, fy, fw, fh)) = get_extents(&conn, &wd, wp.as_str()) else {
                     continue;
                 };
-                if let Some((mon_name, win_class, anchor)) = match_frame_anchor(
-                    monitors,
-                    window_rects,
-                    fx,
-                    fy,
-                    fw,
-                    fh,
-                    is_chromium,
-                    &app_name,
-                ) {
+                let win_name = get_accessible_name(&conn, &wd, wp.as_str());
+                if let Some((mon_name, win_idx, title_rank, class_match, anchor)) =
+                    match_frame_anchor(
+                        monitors,
+                        window_rects,
+                        window_titles,
+                        fx,
+                        fy,
+                        fw,
+                        fh,
+                        is_chromium,
+                        &app_name,
+                        &win_name,
+                    )
+                {
                     frames.push(AtspiFrame {
                         mon_name,
-                        win_class,
+                        win_idx,
+                        title_rank,
+                        class_match,
                         dest: wd,
                         path: wp.to_string(),
                         anchor,
@@ -426,6 +436,21 @@ mod linux {
         !a.is_empty() && !w.is_empty() && (a == w || w.contains(&a) || a.contains(&w))
     }
 
+    fn title_match_rank(atspi_win_name: &str, raw_title: &str) -> u8 {
+        let a = atspi_win_name.trim().to_ascii_lowercase();
+        let r = raw_title.trim().to_ascii_lowercase();
+        if a.is_empty() || r.is_empty() {
+            return 1;
+        }
+        if a == r {
+            3
+        } else if a.contains(&r) || r.contains(&a) {
+            2
+        } else {
+            0
+        }
+    }
+
     fn is_chromium_toolkit(conn: &Connection, dest: &str, path: &str) -> bool {
         let Ok(proxy) = Proxy::new(conn, dest, path, "org.freedesktop.DBus.Properties") else {
             return false;
@@ -504,20 +529,23 @@ mod linux {
     fn match_frame_anchor(
         monitors: &[MonitorInfo],
         window_rects: &HashMap<String, Vec<WindowCandidate>>,
+        window_titles: &HashMap<String, Vec<String>>,
         fx: i32,
         fy: i32,
         fw: i32,
         fh: i32,
         is_chromium: bool,
         app_name: &str,
-    ) -> Option<(String, String, FrameAnchor)> {
+        win_name: &str,
+    ) -> Option<(String, usize, u8, bool, FrameAnchor)> {
         let window_relative = fx == 0 && fy == 0;
-        let mut best: Option<(bool, f32, String, String, FrameAnchor)> = None;
+        let mut best: Option<(u8, bool, f32, String, usize, FrameAnchor)> = None;
         for mon in monitors {
             let Some(cands) = window_rects.get(&mon.name) else {
                 continue;
             };
-            for win in cands {
+            let raw_titles = window_titles.get(&mon.name);
+            for (idx, win) in cands.iter().enumerate() {
                 if win.source != SnapSource::Window {
                     continue;
                 }
@@ -525,6 +553,15 @@ mod linux {
                 let dh = (win.h - fh as f32).abs();
                 // Allow up to 24px tolerance so CSD shadow margins (e.g. Gecko +10px) still anchor.
                 if dw <= 24.0 && dh <= 24.0 {
+                    let raw_title = raw_titles
+                        .and_then(|v| v.get(idx))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let title_rank = title_match_rank(win_name, raw_title);
+                    // Reject windows with conflicting non-empty titles (e.g. same-app monocle tabs).
+                    if title_rank == 0 {
+                        continue;
+                    }
                     let pos_err = if window_relative {
                         0.0
                     } else {
@@ -545,8 +582,6 @@ mod linux {
                         mon_y: mon.y as f32,
                         origin_x,
                         origin_y,
-                        win_x: win.x,
-                        win_y: win.y,
                         win_w: win.w,
                         win_h: win.h,
                         mon_w: mon.width as f32,
@@ -555,21 +590,25 @@ mod linux {
                         is_chromium,
                         window_relative,
                     };
-                    if best.as_ref().is_none_or(|(bm, bs, _, _, _)| {
-                        (class_match && !*bm) || (class_match == *bm && score < *bs)
-                    }) {
+                    let better = best.as_ref().is_none_or(|(bt, bm, bs, _, _, _)| {
+                        (title_rank > *bt)
+                            || (title_rank == *bt && class_match && !*bm)
+                            || (title_rank == *bt && class_match == *bm && score < *bs)
+                    });
+                    if better {
                         best = Some((
+                            title_rank,
                             class_match,
                             score,
                             mon.name.clone(),
-                            win.title.clone(),
+                            idx,
                             anchor,
                         ));
                     }
                 }
             }
         }
-        best.map(|(_, _, name, win_class, anchor)| (name, win_class, anchor))
+        best.map(|(tr, cm, _, name, win_idx, anchor)| (name, win_idx, tr, cm, anchor))
     }
 
     fn resolve_node_scale(
@@ -675,9 +714,21 @@ mod linux {
                 }],
             );
 
+            let empty_titles = HashMap::new();
             // Live tabbed Helium chain: logical chrome panel -> physical `document web` -> leaf section.
-            let (_, _, cr) =
-                match_frame_anchor(&monitors, &wins, 0, 0, 2024, 1221, true, "Helium").unwrap();
+            let (_, _, _, _, cr) = match_frame_anchor(
+                &monitors,
+                &wins,
+                &empty_titles,
+                0,
+                0,
+                2024,
+                1221,
+                true,
+                "Helium",
+                "Cygnus-K - Helium",
+            )
+            .unwrap();
             let helium_chain = vec![
                 (false, 0, 102, 2024, 1119),
                 (true, 0, 127, 2530, 1399),
@@ -710,8 +761,19 @@ mod linux {
             assert!((ag_mapped[1].h - 38.4).abs() < 0.5);
 
             // Zen/Gecko CSD frame (+10px border) keeps tall scrollable doc at 1.0x.
-            let (_, _, gecko) =
-                match_frame_anchor(&monitors, &wins, 0, 0, 2034, 1231, false, "Zen").unwrap();
+            let (_, _, _, _, gecko) = match_frame_anchor(
+                &monitors,
+                &wins,
+                &empty_titles,
+                0,
+                0,
+                2034,
+                1231,
+                false,
+                "Zen",
+                "Zen Browser",
+            )
+            .unwrap();
             let gecko_chain = vec![(true, 186, 8, 1840, 3000), (false, 1584, 16, 240, 31)];
             let gm = map_chain_to_monitor(gecko, &gecko_chain);
             assert!((gm[1].x - 1591.0).abs() < 0.5);
@@ -742,11 +804,58 @@ mod linux {
                     source: SnapSource::Window,
                 }],
             );
-            let (_, _, sec) =
-                match_frame_anchor(&multi, &mwins, -1948, 100, 1200, 800, false, "app").unwrap();
+            let (_, _, _, _, sec) = match_frame_anchor(
+                &multi,
+                &mwins,
+                &empty_titles,
+                -1948,
+                100,
+                1200,
+                800,
+                false,
+                "app",
+                "app",
+            )
+            .unwrap();
             let sec_btn = map_element_to_monitor(sec, 1.0, -1848, 200, 120, 40).unwrap();
             assert!((sec_btn.x - 200.0).abs() < 0.5);
             assert!((sec_btn.y - 200.0).abs() < 0.5);
+
+            // Reject a conflicting same-app monocle tab title even when geometry matches identically.
+            let mut htitles = HashMap::new();
+            htitles.insert("eDP-1".to_string(), vec!["Cygnus-K - Helium".to_string()]);
+            assert!(
+                match_frame_anchor(
+                    &monitors,
+                    &wins,
+                    &htitles,
+                    0,
+                    0,
+                    2024,
+                    1221,
+                    true,
+                    "Helium",
+                    "Cygnus-K-Bug - 禅道 - Helium",
+                )
+                .is_none()
+            );
+            assert_eq!(
+                match_frame_anchor(
+                    &monitors,
+                    &wins,
+                    &htitles,
+                    0,
+                    0,
+                    2024,
+                    1221,
+                    true,
+                    "Helium",
+                    "Cygnus-K - Helium",
+                )
+                .unwrap()
+                .2,
+                3
+            );
         }
     }
 }

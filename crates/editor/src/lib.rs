@@ -52,7 +52,7 @@ pub mod window_ext {
 
 pub use capture_ui::{
     CaptureMode, CaptureMonitorOverlay, CaptureOutcome, CaptureOverlayOptions, GlobalRect,
-    WindowCandidate, run_capture_overlay,
+    SnapSource, WindowCandidate, run_capture_overlay,
 };
 pub use control_pill::{ControlPillOptions, PillKind, run_control_pill};
 pub use hub::{

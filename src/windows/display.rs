@@ -270,6 +270,7 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
                 } else {
                     title
                 },
+                source: hyshot_editor::SnapSource::Window,
             });
         1
     }
@@ -316,6 +317,53 @@ fn process_name(pid: u32) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string()
+}
+
+pub(crate) fn top_level_window_handles(max_count: usize) -> Vec<*mut std::ffi::c_void> {
+    struct Ctx {
+        self_pid: u32,
+        max_count: usize,
+        out: Vec<*mut std::ffi::c_void>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        if ctx.out.len() >= ctx.max_count {
+            return 0;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &raw mut pid) };
+        if pid == 0 || pid == ctx.self_pid {
+            return 1;
+        }
+        let mut cloaked: u32 = 0;
+        let cloaked_ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloaked_ok == 0 && cloaked != 0 {
+            return 1;
+        }
+        ctx.out.push(hwnd.cast());
+        if ctx.out.len() >= ctx.max_count { 0 } else { 1 }
+    }
+
+    let mut ctx = Ctx {
+        self_pid: std::process::id(),
+        max_count,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumWindows(Some(cb), (&raw mut ctx) as LPARAM);
+    }
+    ctx.out
 }
 
 pub(crate) fn active_window_info() -> (String, String) {

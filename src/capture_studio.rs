@@ -507,11 +507,15 @@ fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
         .map(|m| m.name)
         .unwrap_or_else(|| monitors.first().map(|m| m.name.clone()).unwrap_or_default());
 
-    let (captured_res, mut candidates_map) = std::thread::scope(|s| {
-        let win_handle = s.spawn(|| crate::compositor::window_candidates(&monitors));
+    let (captured_res, (mut candidates_map, mut a11y_map)) = std::thread::scope(|s| {
+        let win_handle = s.spawn(|| {
+            let windows = crate::compositor::window_candidates(&monitors);
+            let a11y = crate::a11y::element_candidates(&monitors, &windows);
+            (windows, a11y)
+        });
         let cap_res = crate::screen_capture::capture_monitors(&monitors);
-        let candidates = win_handle.join().unwrap_or_default();
-        (cap_res, candidates)
+        let cands = win_handle.join().unwrap_or_default();
+        (cap_res, cands)
     });
     let mut captured_map = captured_res?;
     let mut overlays = Vec::with_capacity(monitors.len());
@@ -520,6 +524,10 @@ fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
         let Some(background) = captured_map.remove(&monitor.name) else {
             continue;
         };
+        let mut monitor_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
+        if let Some(elements) = a11y_map.remove(&monitor.name) {
+            monitor_candidates.extend(elements);
+        }
         overlays.push(CaptureMonitorOverlay {
             name: monitor.name.clone(),
             background: Arc::new(background),
@@ -527,7 +535,7 @@ fn capture_session_monitors() -> Result<(Vec<CaptureMonitorOverlay>, String)> {
             monitor_y: monitor.y,
             logical_width: monitor.width as f32,
             logical_height: monitor.height as f32,
-            window_candidates: candidates_map.remove(&monitor.name).unwrap_or_default(),
+            window_candidates: monitor_candidates,
         });
     }
 

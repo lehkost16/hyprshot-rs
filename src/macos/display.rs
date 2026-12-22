@@ -124,10 +124,45 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
                     w: w as f32,
                     h: h as f32,
                     title: String::new(),
+                    source: hyshot_editor::SnapSource::Window,
                 });
         }
     }
     result
+}
+
+pub(crate) fn top_level_window_pids(max_count: usize) -> Vec<i32> {
+    let mut pids = Vec::new();
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(array) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) else {
+        return pids;
+    };
+    let self_pid = std::process::id() as i64;
+    for idx in 0..array.count() {
+        let dict_ptr = unsafe { array.value_at_index(idx) };
+        if dict_ptr.is_null() {
+            continue;
+        }
+        let dict = unsafe { &*(dict_ptr as *const CFDictionary) };
+        if dict_i64(dict, unsafe { kCGWindowLayer }) != Some(0) {
+            continue;
+        }
+        let Some(pid) = dict_i64(dict, unsafe { kCGWindowOwnerPID }) else {
+            continue;
+        };
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        let pid_i32 = pid as i32;
+        if !pids.contains(&pid_i32) {
+            pids.push(pid_i32);
+            if pids.len() >= max_count {
+                break;
+            }
+        }
+    }
+    pids
 }
 
 pub(crate) fn active_window_info() -> (String, String) {

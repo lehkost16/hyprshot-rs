@@ -475,6 +475,7 @@ impl CompositorBackend for HyprlandBackend {
                         w: x1 - x0,
                         h: y1 - y0,
                         title,
+                        source: hyshot_editor::SnapSource::Window,
                     },
                 ));
             }

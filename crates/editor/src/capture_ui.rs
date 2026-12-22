@@ -107,6 +107,29 @@ pub fn format_color(rgb: [u8; 3], fmt: ColorFormat) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SnapSource {
+    Element,
+    #[default]
+    Window,
+}
+
+impl SnapSource {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Element => 0,
+            Self::Window => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Element => "元素",
+            Self::Window => "窗口",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WindowCandidate {
     pub x: f32,
@@ -114,6 +137,7 @@ pub struct WindowCandidate {
     pub w: f32,
     pub h: f32,
     pub title: String,
+    pub source: SnapSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,6 +624,8 @@ struct CaptureOverlayView {
     logical_w: f32,
     logical_h: f32,
     window_candidates: Vec<WindowCandidate>,
+    snap_depth: usize,
+    snap_anchor: Option<(f32, f32)>,
     external_tools: Vec<String>,
     qr_available: bool,
     ocr_available: bool,
@@ -704,6 +730,8 @@ impl CaptureOverlayView {
             logical_w: monitor.logical_width.max(1.0),
             logical_h: monitor.logical_height.max(1.0),
             window_candidates: monitor.window_candidates,
+            snap_depth: 0,
+            snap_anchor: None,
             external_tools,
             qr_available,
             ocr_available,
@@ -1239,16 +1267,80 @@ impl CaptureOverlayView {
         cx.quit();
     }
 
-    fn hovered_window(&self) -> Option<&WindowCandidate> {
+    fn enclosing_window_index(&self, x: f32, y: f32) -> Option<usize> {
+        self.window_candidates.iter().position(|w| {
+            w.source == SnapSource::Window
+                && x >= w.x
+                && x <= w.x + w.w
+                && y >= w.y
+                && y <= w.y + w.h
+        })
+    }
+
+    fn snap_stack_at(&self, x: f32, y: f32) -> Vec<WindowCandidate> {
+        let win_idx = self.enclosing_window_index(x, y);
+        let mut pool = Vec::new();
+        if let Some(idx) = win_idx {
+            let win = self.window_candidates[idx].clone();
+            // Scope elements to the frontmost z-ordered window so obscured windows never bleed through.
+            for cand in &self.window_candidates {
+                if cand.source == SnapSource::Element
+                    && cand.x + cand.w > win.x
+                    && cand.x < win.x + win.w
+                    && cand.y + cand.h > win.y
+                    && cand.y < win.y + win.h
+                {
+                    pool.push(cand.clone());
+                }
+            }
+            pool.push(win);
+        } else {
+            for cand in &self.window_candidates {
+                if cand.source == SnapSource::Element {
+                    pool.push(cand.clone());
+                }
+            }
+        }
+        build_snap_stack(&pool, x, y)
+    }
+
+    fn hovered_window(&mut self) -> Option<WindowCandidate> {
         if self.selection.is_some() || !self.has_cursor {
             return None;
         }
-        self.window_candidates.iter().find(|w| {
-            self.cursor.x >= w.x
-                && self.cursor.x <= w.x + w.w
-                && self.cursor.y >= w.y
-                && self.cursor.y <= w.y + w.h
-        })
+        let (cx, cy) = (self.cursor.x, self.cursor.y);
+        if let Some((ax, ay)) = self.snap_anchor
+            && ((cx - ax).abs() > 6.0 || (cy - ay).abs() > 6.0)
+        {
+            self.snap_depth = 0;
+            self.snap_anchor = None;
+        }
+        let stack = self.snap_stack_at(cx, cy);
+        if stack.is_empty() {
+            self.snap_depth = 0;
+            return None;
+        }
+        let idx = self.snap_depth.min(stack.len() - 1);
+        self.snap_depth = idx;
+        Some(stack[idx].clone())
+    }
+
+    fn step_snap_depth(&mut self, delta: isize) -> bool {
+        if self.selection.is_some() || !self.has_cursor || self.mode == CaptureMode::ColorPicker {
+            return false;
+        }
+        let stack = self.snap_stack_at(self.cursor.x, self.cursor.y);
+        if stack.len() <= 1 {
+            return false;
+        }
+        let cur = self.snap_depth.min(stack.len() - 1) as isize;
+        let next = (cur + delta).clamp(0, (stack.len() - 1) as isize) as usize;
+        if next == self.snap_depth {
+            return false;
+        }
+        self.snap_depth = next;
+        self.snap_anchor = Some((self.cursor.x, self.cursor.y));
+        true
     }
 
     fn cursor_pixel_coords(&self) -> (u32, u32) {
@@ -2777,7 +2869,7 @@ impl Render for CaptureOverlayView {
         let is_active_screen = self.is_active_screen(window);
         let hovered_win =
             if is_active_screen && pointer_inside && self.mode != CaptureMode::ColorPicker {
-                self.hovered_window().cloned()
+                self.hovered_window()
             } else {
                 None
             };
@@ -2804,7 +2896,7 @@ impl Render for CaptureOverlayView {
             InlineStage::Record => "框选录屏 · Enter 开始",
             InlineStage::Longshot => "框选长图 · 支持纵/横向",
             InlineStage::Default => match &self.mode {
-                CaptureMode::Full => "框选 · 吸附窗口",
+                CaptureMode::Full => "框选 · Tab/滚轮切层级",
                 CaptureMode::Record => "框选录屏 · Enter 开始",
                 CaptureMode::Longshot => "框选长图 · 支持纵/横向",
                 CaptureMode::ColorPicker => "取色 · Tab 切格式",
@@ -3259,9 +3351,7 @@ impl Render for CaptureOverlayView {
                         let moved = (p.x - origin_x as f32).abs() > 4.0
                             || (p.y - origin_y as f32).abs() > 4.0;
                         if !moved {
-                            if let Some(win) = this.window_candidates.iter().find(|w| {
-                                p.x >= w.x && p.x <= w.x + w.w && p.y >= w.y && p.y <= w.y + w.h
-                            }) {
+                            if let Some(win) = this.hovered_window() {
                                 this.selection = Some(SelectionRect {
                                     x: win.x,
                                     y: win.y,
@@ -3293,6 +3383,20 @@ impl Render for CaptureOverlayView {
                     return;
                 }
                 if this.selection.is_none() {
+                    let dy: f32 = match ev.delta {
+                        gpui::ScrollDelta::Lines(l) => l.y,
+                        gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                    };
+                    let delta = if dy > 0.0 {
+                        1
+                    } else if dy < 0.0 {
+                        -1
+                    } else {
+                        0
+                    };
+                    if delta != 0 && this.step_snap_depth(delta) {
+                        cx.notify();
+                    }
                     return;
                 }
                 let dy: f32 = match ev.delta {
@@ -3434,6 +3538,18 @@ impl Render for CaptureOverlayView {
                     "tab" | "Tab" | " " | "space" if this.mode == CaptureMode::ColorPicker => {
                         this.color_format = this.color_format.next();
                         cx.notify();
+                    }
+                    "tab" | "Tab" | "ISO_Left_Tab"
+                        if this.selection.is_none() && this.mode != CaptureMode::ColorPicker =>
+                    {
+                        let delta = if ev.keystroke.modifiers.shift || key == "ISO_Left_Tab" {
+                            -1
+                        } else {
+                            1
+                        };
+                        if this.step_snap_depth(delta) {
+                            cx.notify();
+                        }
                     }
                     "[" if this.selection.is_some() => {
                         if this.adjust_active_tool_size(-1, cx) {
@@ -3621,10 +3737,17 @@ impl Render for CaptureOverlayView {
                 let badge_x = r.x.clamp(10.0, (self.logical_w - 260.0).max(10.0));
                 let badge_text = if !is_locked_selection {
                     if let Some(win) = &hovered_win {
-                        if !win.title.is_empty() {
-                            format!("{phys_w} × {phys_h} · {}", win.title)
+                        let kind = win.source.label();
+                        if win.source == SnapSource::Window {
+                            if !win.title.is_empty() {
+                                format!("{phys_w} × {phys_h} · {}", win.title)
+                            } else {
+                                format!("{phys_w} × {phys_h} · {kind}")
+                            }
+                        } else if !win.title.is_empty() {
+                            format!("{phys_w} × {phys_h} · {} · {kind}", win.title)
                         } else {
-                            format!("{phys_w} × {phys_h}")
+                            format!("{phys_w} × {phys_h} · {kind}")
                         }
                     } else {
                         format!("{phys_w} × {phys_h}")
@@ -4339,6 +4462,41 @@ fn action_chip_owned(
         .child(div().text_sm().text_color(rgb(text_c)).child(label))
 }
 
+fn build_snap_stack(candidates: &[WindowCandidate], x: f32, y: f32) -> Vec<WindowCandidate> {
+    let mut hits: Vec<WindowCandidate> = candidates
+        .iter()
+        .filter(|w| {
+            x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h && w.w > 0.0 && w.h > 0.0
+        })
+        .cloned()
+        .collect();
+    // Smallest rect first; on near-equal areas prefer OS element > window.
+    hits.sort_by(|a, b| {
+        let area_a = a.w * a.h;
+        let area_b = b.w * b.h;
+        area_a
+            .partial_cmp(&area_b)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.source.rank().cmp(&b.source.rank()))
+    });
+    let mut stack: Vec<WindowCandidate> = Vec::with_capacity(hits.len());
+    for cand in hits {
+        if let Some(existing) = stack.iter_mut().find(|k| {
+            (k.x - cand.x).abs() <= 4.0
+                && (k.y - cand.y).abs() <= 4.0
+                && (k.w - cand.w).abs() <= 4.0
+                && (k.h - cand.h).abs() <= 4.0
+        }) {
+            if cand.source.rank() < existing.source.rank() {
+                *existing = cand;
+            }
+            continue;
+        }
+        stack.push(cand);
+    }
+    stack
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4479,5 +4637,56 @@ mod tests {
             format_color([128, 128, 128], ColorFormat::Hsl),
             "hsl(0, 0%, 50%)"
         );
+    }
+
+    #[test]
+    fn snap_stack_orders_smallest_first_and_prefers_element_over_window() {
+        let cands = vec![
+            WindowCandidate {
+                x: 0.0,
+                y: 0.0,
+                w: 1000.0,
+                h: 600.0,
+                title: "browser".into(),
+                source: SnapSource::Window,
+            },
+            WindowCandidate {
+                x: 100.0,
+                y: 100.0,
+                w: 300.0,
+                h: 200.0,
+                title: "browser".into(),
+                source: SnapSource::Window,
+            },
+            WindowCandidate {
+                x: 102.0,
+                y: 101.0,
+                w: 298.0,
+                h: 199.0,
+                title: "browser".into(),
+                source: SnapSource::Element,
+            },
+            WindowCandidate {
+                x: 150.0,
+                y: 150.0,
+                w: 100.0,
+                h: 40.0,
+                title: String::new(),
+                source: SnapSource::Element,
+            },
+            WindowCandidate {
+                x: 800.0,
+                y: 500.0,
+                w: 100.0,
+                h: 50.0,
+                title: String::new(),
+                source: SnapSource::Element,
+            },
+        ];
+        let stack = build_snap_stack(&cands, 180.0, 170.0);
+        assert_eq!(stack.len(), 3);
+        assert_eq!((stack[0].w, stack[0].source), (100.0, SnapSource::Element));
+        assert_eq!(stack[1].source, SnapSource::Element);
+        assert_eq!((stack[2].w, stack[2].source), (1000.0, SnapSource::Window));
     }
 }

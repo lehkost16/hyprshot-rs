@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 
+mod a11y;
 mod app;
 mod capture_session;
 mod capture_studio;

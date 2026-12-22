@@ -89,6 +89,8 @@ pub struct EditorView {
     initial_zoom: f32,
     pin_opacity: f32,
     click_through_locked: bool,
+    hover_resize_edge: Option<PinResizeEdge>,
+    resize_drag: Option<PinResizeState>,
     display_scale: f32,
     has_initial_compositor_scale: bool,
     last_window_scale: Option<f32>,
@@ -208,6 +210,8 @@ impl EditorView {
             initial_zoom,
             pin_opacity: 1.0,
             click_through_locked: false,
+            hover_resize_edge: None,
+            resize_drag: None,
             display_scale: if display_scale.is_finite() && display_scale > 0.25 {
                 display_scale
             } else {
@@ -380,6 +384,10 @@ impl EditorView {
         self.save_active_tool_settings();
         self.active_tool = new_tool;
         self.context_menu_pos = None;
+        if new_tool.is_some() {
+            self.hover_resize_edge = None;
+            self.resize_drag = None;
+        }
         if new_tool != Some(ToolKind::Select) {
             self.selected_annotation = None;
             self.dragging_handle = None;
@@ -461,6 +469,8 @@ impl EditorView {
         self.context_menu_pos = None;
         if self.click_through_locked {
             self.active_tool = None;
+            self.hover_resize_edge = None;
+            self.resize_drag = None;
         }
         self.sync_window_size(window);
     }
@@ -825,7 +835,9 @@ impl EditorView {
                         let preview = ocr::truncate_preview(&joined, 120);
                         let (summary, body) = match &copy_err {
                             None => (format!("已复制 {} 行文字", lines.len()), preview),
-                            Some(err) => ("复制识别结果失败".to_string(), format!("{err} · {preview}")),
+                            Some(err) => {
+                                ("复制识别结果失败".to_string(), format!("{err} · {preview}"))
+                            }
                         };
                         match ocr::write_temp_text_file(&joined) {
                             Ok(tmp_path) => {
@@ -1166,6 +1178,12 @@ impl Render for EditorView {
             CursorStyle::ClosedHand
         } else if self.active_tool == Some(ToolKind::Select) {
             CursorStyle::PointingHand
+        } else if self.active_tool.is_none() && !self.click_through_locked {
+            self.resize_drag
+                .as_ref()
+                .map(|d| d.edge)
+                .or(self.hover_resize_edge)
+                .map_or(CursorStyle::OpenHand, PinResizeEdge::cursor_style)
         } else if self.active_tool.is_none() {
             CursorStyle::OpenHand
         } else if self.active_tool == Some(ToolKind::Text) {
@@ -1245,6 +1263,28 @@ impl Render for EditorView {
                         return;
                     }
                     if ev.modifiers.alt || this.active_tool.is_none() {
+                        if !ev.modifiers.alt
+                            && !this.click_through_locked
+                            && let Some(edge) = hit_test_pin_resize_edge(
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                image_x,
+                                img_w,
+                                img_h,
+                            )
+                        {
+                            this.hover_resize_edge = Some(edge);
+                            this.resize_drag = Some(PinResizeState {
+                                edge,
+                                start_zoom: this.zoom,
+                                start_img_w: img_w,
+                                start_img_h: img_h,
+                                start_x: f32::from(ev.position.x),
+                                start_y: f32::from(ev.position.y),
+                            });
+                            cx.notify();
+                            return;
+                        }
                         window.start_window_move();
                         return;
                     }
@@ -1371,7 +1411,48 @@ impl Render for EditorView {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
+                if let Some(drag) = this.resize_drag {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.resize_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    let dx = f32::from(ev.position.x) - drag.start_x;
+                    let dy = f32::from(ev.position.y) - drag.start_y;
+                    let next_zoom = compute_edge_resize_zoom(
+                        drag.edge,
+                        drag.start_zoom,
+                        drag.start_img_w,
+                        drag.start_img_h,
+                        dx,
+                        dy,
+                    );
+                    if (next_zoom - this.zoom).abs() > 1e-4 {
+                        this.zoom = next_zoom;
+                        this.sync_window_size(window);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.active_tool.is_none()
+                    && !this.click_through_locked
+                    && this.context_menu_pos.is_none()
+                {
+                    let next_hover = hit_test_pin_resize_edge(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        image_x,
+                        img_w,
+                        img_h,
+                    );
+                    if next_hover != this.hover_resize_edge {
+                        this.hover_resize_edge = next_hover;
+                        cx.notify();
+                    }
+                } else if this.hover_resize_edge.take().is_some() {
+                    cx.notify();
+                }
                 if let Some(handle) = this.dragging_handle
                     && let Some(idx) = this.selected_annotation
                     && idx < this.annotations.len()
@@ -1417,6 +1498,10 @@ impl Render for EditorView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _ev: &MouseUpEvent, window, cx| {
+                    if this.resize_drag.take().is_some() {
+                        cx.notify();
+                        return;
+                    }
                     if this.dragging_handle.is_some() || this.dragging_annotation.is_some() {
                         this.dragging_handle = None;
                         this.dragging_annotation = None;
@@ -1701,7 +1786,7 @@ impl Render for EditorView {
                     cx.notify();
                 }
             }))
-            // Screenshot Canvas with clean hairline, elevation shadow, and Pin opacity
+            // Screenshot Canvas with non-shrinking hairline overlay and Pin opacity
             .child(
                 div()
                     .absolute()
@@ -1710,15 +1795,21 @@ impl Render for EditorView {
                     .w(px(img_w))
                     .h(px(img_h))
                     .opacity(self.pin_opacity)
-                    .border_1()
-                    .border_color(t.float_border())
                     .child({
                         let anim_flag = u64::from(self.cached_render_image.frame_count() > 1);
                         let canvas_id = (self.image_generation << 1) | anim_flag;
                         img(self.cached_render_image.clone())
                             .id(("editor-canvas", canvas_id))
                             .size_full()
-                    }),
+                    })
+                    .child(
+                        // Overlay the hairline so border width never shrinks the 1:1 image viewport.
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .border_1()
+                            .border_color(t.float_border()),
+                    ),
             )
             // Transient in-window status/error banner (save/copy/OCR/QR feedback)
             .when_some(self.status_banner.as_ref(), |parent, (msg, is_error)| {
@@ -3414,6 +3505,108 @@ fn toolbar_button(
         .child(svg().path(icon_name).size(px(22.0)).text_color(icon_color))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl PinResizeEdge {
+    fn cursor_style(self) -> CursorStyle {
+        match self {
+            Self::Left | Self::Right => CursorStyle::ResizeLeftRight,
+            Self::Top | Self::Bottom => CursorStyle::ResizeUpDown,
+            Self::TopLeft | Self::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+            Self::TopRight | Self::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinResizeState {
+    edge: PinResizeEdge,
+    start_zoom: f32,
+    start_img_w: f32,
+    start_img_h: f32,
+    start_x: f32,
+    start_y: f32,
+}
+
+fn hit_test_pin_resize_edge(
+    x: f32,
+    y: f32,
+    img_x: f32,
+    img_w: f32,
+    img_h: f32,
+) -> Option<PinResizeEdge> {
+    if img_w < 16.0 || img_h < 16.0 {
+        return None;
+    }
+    let rx = x - img_x;
+    if rx < 0.0 || rx > img_w || y < 0.0 || y > img_h {
+        return None;
+    }
+    let margin = 8.0_f32.min(img_w * 0.25).min(img_h * 0.25);
+    let on_left = rx <= margin;
+    let on_right = rx >= img_w - margin;
+    let on_top = y <= margin;
+    let on_bottom = y >= img_h - margin;
+    match (on_left, on_right, on_top, on_bottom) {
+        (true, _, true, _) => Some(PinResizeEdge::TopLeft),
+        (_, true, true, _) => Some(PinResizeEdge::TopRight),
+        (true, _, _, true) => Some(PinResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(PinResizeEdge::BottomRight),
+        (true, _, _, _) => Some(PinResizeEdge::Left),
+        (_, true, _, _) => Some(PinResizeEdge::Right),
+        (_, _, true, _) => Some(PinResizeEdge::Top),
+        (_, _, _, true) => Some(PinResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn compute_edge_resize_zoom(
+    edge: PinResizeEdge,
+    start_zoom: f32,
+    start_img_w: f32,
+    start_img_h: f32,
+    dx: f32,
+    dy: f32,
+) -> f32 {
+    let w_delta = match edge {
+        PinResizeEdge::Right | PinResizeEdge::TopRight | PinResizeEdge::BottomRight => dx,
+        PinResizeEdge::Left | PinResizeEdge::TopLeft | PinResizeEdge::BottomLeft => -dx,
+        PinResizeEdge::Top | PinResizeEdge::Bottom => 0.0,
+    };
+    let h_delta = match edge {
+        PinResizeEdge::Bottom | PinResizeEdge::BottomLeft | PinResizeEdge::BottomRight => dy,
+        PinResizeEdge::Top | PinResizeEdge::TopLeft | PinResizeEdge::TopRight => -dy,
+        PinResizeEdge::Left | PinResizeEdge::Right => 0.0,
+    };
+    let scale_x = (!matches!(edge, PinResizeEdge::Top | PinResizeEdge::Bottom))
+        .then(|| ((start_img_w + w_delta) / start_img_w.max(1.0)).max(0.05));
+    let scale_y = (!matches!(edge, PinResizeEdge::Left | PinResizeEdge::Right))
+        .then(|| ((start_img_h + h_delta) / start_img_h.max(1.0)).max(0.05));
+    let factor = match (scale_x, scale_y) {
+        (Some(sx), Some(sy)) => {
+            if (sx - 1.0).abs() >= (sy - 1.0).abs() {
+                sx
+            } else {
+                sy
+            }
+        }
+        (Some(sx), None) => sx,
+        (None, Some(sy)) => sy,
+        (None, None) => 1.0,
+    };
+    (start_zoom * factor).clamp(0.1, 10.0)
+}
+
 fn apply_zoom_delta(old_zoom: f32, delta: f32) -> f32 {
     (old_zoom * delta.clamp(-0.35, 0.35).exp()).clamp(0.1, 10.0)
 }
@@ -3545,6 +3738,57 @@ mod tests {
         let (text_w, text_c, _) = resolve_tool_defaults(ToolKind::Text, &state);
         assert_eq!(text_w, 40.0);
         assert_eq!(text_c, PALETTE[2]);
+    }
+
+    #[test]
+    fn pin_edge_hit_test_and_proportional_resize_zoom() {
+        // Inside image rect with margin=8 on 200x100 shifted by img_x=50.
+        assert_eq!(
+            hit_test_pin_resize_edge(150.0, 50.0, 50.0, 200.0, 100.0),
+            None
+        );
+        assert_eq!(
+            hit_test_pin_resize_edge(20.0, 50.0, 50.0, 200.0, 100.0),
+            None
+        );
+        assert_eq!(
+            hit_test_pin_resize_edge(52.0, 2.0, 50.0, 200.0, 100.0),
+            Some(PinResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            hit_test_pin_resize_edge(248.0, 98.0, 50.0, 200.0, 100.0),
+            Some(PinResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            hit_test_pin_resize_edge(248.0, 50.0, 50.0, 200.0, 100.0),
+            Some(PinResizeEdge::Right)
+        );
+        assert_eq!(
+            hit_test_pin_resize_edge(150.0, 98.0, 50.0, 200.0, 100.0),
+            Some(PinResizeEdge::Bottom)
+        );
+
+        assert!(
+            (compute_edge_resize_zoom(PinResizeEdge::Right, 1.0, 200.0, 100.0, 100.0, 0.0) - 1.5)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_edge_resize_zoom(PinResizeEdge::Left, 1.0, 200.0, 100.0, -50.0, 0.0) - 1.25)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_edge_resize_zoom(PinResizeEdge::BottomRight, 1.0, 200.0, 200.0, 100.0, 40.0)
+                - 1.5)
+                .abs()
+                < 1e-5
+        );
+        assert!(
+            (compute_edge_resize_zoom(PinResizeEdge::Bottom, 1.0, 200.0, 200.0, 0.0, -400.0) - 0.1)
+                .abs()
+                < 1e-5
+        );
     }
 
     #[test]

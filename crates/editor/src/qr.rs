@@ -3,7 +3,7 @@
 use anyhow::Result;
 use image::RgbaImage;
 use notify_rust::Notification;
-use rxing::{BarcodeFormat, DecodeHints, MultiFormatWriter, Writer};
+use rxing::{BarcodeFormat, DecodeHints, EncodeHintValue, EncodeHints, MultiFormatWriter, Writer};
 
 pub fn is_available() -> bool {
     true
@@ -54,26 +54,42 @@ pub fn decode_image(image: &RgbaImage) -> Result<Option<String>> {
     }
 }
 
-/// Generates a crisp square QR code image with a clean white quiet zone and no caption text.
+/// Generates a crisp square QR code image on exact integer module boundaries
+/// with a standard 4-module quiet zone and no caption text.
 pub fn encode_qr_card(text: &str) -> Result<RgbaImage> {
     let content = text.trim();
     anyhow::ensure!(!content.is_empty(), "二维码内容不能为空");
+    let hints = EncodeHints::default().with(EncodeHintValue::Margin("0".to_string()));
     let matrix = MultiFormatWriter
-        .encode(content, &BarcodeFormat::QR_CODE, 260, 260)
+        .encode_with_hints(content, &BarcodeFormat::QR_CODE, 0, 0, &hints)
         .map_err(|e| anyhow::anyhow!("生成二维码失败: {e}"))?;
 
-    const PAD: u32 = 24;
-    let qr_w = matrix.getWidth().max(260);
-    let qr_h = matrix.getHeight().max(260);
-    let side = qr_w.max(qr_h) + PAD * 2;
+    const QUIET_MODULES: u32 = 4;
+    let raw_w = matrix.getWidth();
+    let raw_h = matrix.getHeight();
+    let total_modules = raw_w.max(raw_h) + QUIET_MODULES * 2;
+    // 10px/module yields exact integer logical pixels on 1.0x, 1.25x, and 2.0x displays for V1–V5.
+    let module_px = if total_modules <= 45 {
+        10
+    } else {
+        (400 / total_modules).max(4)
+    };
+    let side = total_modules * module_px;
+    let ox = (total_modules - raw_w) / 2;
+    let oy = (total_modules - raw_h) / 2;
 
+    let fg = image::Rgba([20, 23, 31, 255]);
     let mut img = RgbaImage::from_pixel(side, side, image::Rgba([255, 255, 255, 255]));
-    let ox = (side - matrix.getWidth()) / 2;
-    let oy = (side - matrix.getHeight()) / 2;
-    for y in 0..matrix.getHeight() {
-        for x in 0..matrix.getWidth() {
+    for y in 0..raw_h {
+        for x in 0..raw_w {
             if matrix.get(x, y) {
-                img.put_pixel(ox + x, oy + y, image::Rgba([20, 23, 31, 255]));
+                let px0 = (ox + x) * module_px;
+                let py0 = (oy + y) * module_px;
+                for dy in 0..module_px {
+                    for dx in 0..module_px {
+                        img.put_pixel(px0 + dx, py0 + dy, fg);
+                    }
+                }
             }
         }
     }
@@ -224,6 +240,10 @@ mod tests {
     fn encode_qr_card_roundtrips_through_decode_image() {
         let card = encode_qr_card("https://example.com/hyshot-card").unwrap();
         assert_eq!(card.width(), card.height());
+        assert_eq!(card.width() % 10, 0);
+        // Standard 4-module quiet zone at 10px/module leaves a clean white border without double padding.
+        assert_eq!(card.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(card.get_pixel(40, 40).0, [20, 23, 31, 255]);
         assert_eq!(
             decode_image(&card).unwrap().as_deref(),
             Some("https://example.com/hyshot-card")

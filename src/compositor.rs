@@ -525,7 +525,7 @@ fn build_hypr_pin_exec_lua(
     parts.push(crate::utils::shell_quote(&image_path.to_string_lossy()));
     let shell_cmd = parts.join(" ");
     format!(
-        "hl.exec_cmd('{}', {{ float = true, pin = true, no_anim = true, monitor = '{}', move = '{} {}' }})",
+        "hl.exec_cmd('{}', {{ float = true, pin = true, no_anim = true, no_blur = true, no_shadow = true, monitor = '{}', move = '{} {}' }})",
         lua_single_quote(&shell_cmd),
         lua_single_quote(monitor_name),
         local_x,
@@ -631,6 +631,8 @@ mod tests {
         );
         assert!(lua.starts_with("hl.exec_cmd("));
         assert!(lua.contains("no_anim = true"));
+        assert!(lua.contains("no_blur = true"));
+        assert!(lua.contains("no_shadow = true"));
         assert!(lua.contains("monitor = 'DP-2'"));
         assert!(lua.contains("move = '120 140'"));
         assert!(lua.contains("--monitor"));

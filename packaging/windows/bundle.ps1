@@ -28,6 +28,10 @@ if (Test-Path $StageDir) {
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $BinPath (Join-Path $StageDir "hyshot.exe")
+$IcoPath = Join-Path $Root "resources/hyshot.ico"
+if (Test-Path $IcoPath) {
+    Copy-Item $IcoPath (Join-Path $StageDir "hyshot.ico")
+}
 foreach ($doc in @("README.md", "LICENSE.md", "NOTICE.md", "config.example.toml")) {
     $src = Join-Path $Root $doc
     if (Test-Path $src) {

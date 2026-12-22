@@ -10,6 +10,7 @@ use zbus::{
     MatchRule,
     blocking::{Connection, MessageIterator},
     interface,
+    object_server::SignalEmitter,
     zvariant::{ObjectPath, OwnedValue, Value},
 };
 
@@ -109,8 +110,10 @@ pub fn run_tray(debug: bool) -> Result<()> {
     conn.request_name(service_name.as_str())
         .context("Failed to request StatusNotifierItem bus name")?;
 
+    let initial_dark = detect_dark_tray_theme(&conn);
+    let shared_pixmap = Arc::new(Mutex::new(build_hyshot_icon_pixmaps(initial_dark)));
     let sni = StatusNotifierItem {
-        icon_pixmap: build_hyshot_icon_pixmaps(),
+        icon_pixmap: shared_pixmap.clone(),
     };
     let menu = DBusMenu { quit: quit.clone() };
 
@@ -120,6 +123,55 @@ pub fn run_tray(debug: bool) -> Result<()> {
     conn.object_server()
         .at("/MenuBar", menu)
         .context("Failed to register /MenuBar")?;
+
+    // Watch freedesktop appearance changes so the tray pixmap adapts live when switching light/dark mode.
+    if let Ok(rule) = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Settings")
+        .and_then(|b| b.member("SettingChanged"))
+        .and_then(|b| b.arg(0, "org.freedesktop.appearance"))
+        .and_then(|b| b.arg(1, "color-scheme"))
+        .map(|b| b.build())
+    {
+        let theme_conn = conn.clone();
+        let theme_pixmap = shared_pixmap.clone();
+        if let Ok(mut stream) = MessageIterator::for_match_rule(rule, &theme_conn, Some(4)) {
+            let mut last_dark = initial_dark;
+            std::thread::Builder::new()
+                .name("hyshot-tray-theme".into())
+                .spawn(move || {
+                    while let Some(Ok(msg)) = stream.next() {
+                        let Ok((_, _, val)) =
+                            msg.body().deserialize::<(String, String, OwnedValue)>()
+                        else {
+                            continue;
+                        };
+                        let Some(is_dark) = color_scheme_value_is_dark(&val) else {
+                            continue;
+                        };
+                        if is_dark == last_dark {
+                            continue;
+                        }
+                        last_dark = is_dark;
+                        if let Ok(mut guard) = theme_pixmap.lock() {
+                            *guard = build_hyshot_icon_pixmaps(is_dark);
+                        }
+                        if let Ok(iface_ref) = theme_conn
+                            .object_server()
+                            .interface::<_, StatusNotifierItem>("/StatusNotifierItem")
+                        {
+                            let emitter = iface_ref.signal_emitter();
+                            let _ = zbus::block_on(async {
+                                let sni = iface_ref.get();
+                                let _ = sni.icon_pixmap_changed(emitter).await;
+                                StatusNotifierItem::new_icon(emitter).await
+                            });
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
 
     // Subscribe before the initial watcher check so StatusNotifierWatcher restarts
     // between check and wait cannot be missed.
@@ -235,8 +287,10 @@ fn spawn_action(args: &[&str]) {
     }
 }
 
+type IconPixmaps = Vec<(i32, i32, Vec<u8>)>;
+
 struct StatusNotifierItem {
-    icon_pixmap: Vec<(i32, i32, Vec<u8>)>,
+    icon_pixmap: Arc<Mutex<IconPixmaps>>,
 }
 
 #[interface(name = "org.kde.StatusNotifierItem")]
@@ -261,17 +315,23 @@ impl StatusNotifierItem {
         "Active"
     }
 
-    // Match `hyshot.desktop` (`Icon=hyshot`) so StatusNotifier hosts resolve the same theme SVG;
-    // `IconPixmap` provides an identical hand-drawn fallback when theme lookup is unavailable.
+    // Return empty `IconName` so hosts (Waybar, KDE, Swaybar, GNOME) use the adaptive
+    // light/dark `IconPixmap` instead of overriding it with the dark squircle app launcher icon.
     #[zbus(property)]
     fn icon_name(&self) -> &'static str {
-        "hyshot"
+        ""
     }
 
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        self.icon_pixmap.clone()
+        self.icon_pixmap
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
+
+    #[zbus(signal)]
+    async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     #[zbus(property)]
     fn menu(&self) -> ObjectPath<'static> {
@@ -545,12 +605,43 @@ impl DBusMenu {
     }
 }
 
-/// Renders `resources/hyshot.svg` (the desktop icon) into antialiased 32×32 and 64×64 ARGB32
-/// pixmaps for crisp rendering on both standard and HiDPI Wayland panels.
-fn build_hyshot_icon_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
+fn color_scheme_value_is_dark(value: &OwnedValue) -> Option<bool> {
+    let raw = match &**value {
+        Value::U32(v) => *v,
+        Value::Value(inner) => match &**inner {
+            Value::U32(v) => *v,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match raw {
+        1 => Some(true),  // prefer-dark
+        2 => Some(false), // prefer-light
+        _ => None,
+    }
+}
+
+fn detect_dark_tray_theme(conn: &Connection) -> bool {
+    let portal = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            "Read",
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .ok()
+        .and_then(|msg| msg.body().deserialize::<OwnedValue>().ok())
+        .and_then(|val| color_scheme_value_is_dark(&val));
+    portal.unwrap_or_else(|| hyshot_editor::ui::theme::StudioTheme::detect().is_dark)
+}
+
+/// Renders the refined Hyshot viewfinder mark into antialiased 32×32 and 64×64 ARGB32
+/// pixmaps tuned for light or dark panels on both standard and HiDPI Wayland bars.
+fn build_hyshot_icon_pixmaps(is_dark_bg: bool) -> Vec<(i32, i32, Vec<u8>)> {
     vec![
-        hyshot_editor::renderer::render_app_icon_argb32(32),
-        hyshot_editor::renderer::render_app_icon_argb32(64),
+        hyshot_editor::renderer::render_app_icon_argb32_for_theme(32, is_dark_bg),
+        hyshot_editor::renderer::render_app_icon_argb32_for_theme(64, is_dark_bg),
     ]
 }
 
@@ -559,17 +650,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_icon_pixmap_has_exact_argb32_byte_size() {
-        let pixmaps = build_hyshot_icon_pixmaps();
-        assert_eq!(pixmaps.len(), 2);
-        for ((w, h, bytes), expected) in pixmaps.iter().zip([32i32, 64i32]) {
-            assert_eq!((*w, *h), (expected, expected));
-            assert_eq!(bytes.len(), (*w * *h * 4) as usize);
-            // Outer corner pixel and hollow center pixel are transparent; stroke pixels are drawn.
-            assert_eq!(bytes[0], 0);
-            let center_off = (((*h / 2) * *w + (*w / 2)) * 4) as usize;
-            assert_eq!(bytes[center_off], 0);
-            assert!(bytes.as_chunks::<4>().0.iter().any(|px| px[0] > 200));
+    fn tray_icon_pixmap_adapts_to_light_and_dark_themes() {
+        let light = build_hyshot_icon_pixmaps(false);
+        let dark = build_hyshot_icon_pixmaps(true);
+        for (pixmaps, expect_bright) in [(light, false), (dark, true)] {
+            assert_eq!(pixmaps.len(), 2);
+            for ((w, h, bytes), expected) in pixmaps.iter().zip([32i32, 64i32]) {
+                assert_eq!((*w, *h), (expected, expected));
+                assert_eq!(bytes.len(), (*w * *h * 4) as usize);
+                // Outer corner pixel and hollow center pixel are transparent; stroke pixels are drawn.
+                assert_eq!(bytes[0], 0);
+                let center_off = (((*h / 2) * *w + (*w / 2)) * 4) as usize;
+                assert_eq!(bytes[center_off], 0);
+                let (sum, count) = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .fold((0u64, 0u64), |acc, px| {
+                        if px[0] > 200 {
+                            (
+                                acc.0 + px[1] as u64 + px[2] as u64 + px[3] as u64,
+                                acc.1 + 3,
+                            )
+                        } else {
+                            acc
+                        }
+                    });
+                assert!(count > 0);
+                let avg_luma = sum / count;
+                if expect_bright {
+                    assert!(
+                        avg_luma > 180,
+                        "dark-bar icon should be bright, got {avg_luma}"
+                    );
+                } else {
+                    assert!(
+                        avg_luma < 120,
+                        "light-bar icon should be dark, got {avg_luma}"
+                    );
+                }
+            }
         }
     }
 

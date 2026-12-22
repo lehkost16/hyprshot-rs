@@ -23,7 +23,9 @@ chmod 755 "$APP_DIR/Contents/MacOS/hyshot"
 sed "s|<string>0\.1\.9</string>|<string>${VERSION}</string>|g" \
   "$ROOT/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
 
-if command -v rsvg-convert >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+if [[ -f "$ROOT/resources/hyshot.icns" ]]; then
+  cp "$ROOT/resources/hyshot.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+elif command -v rsvg-convert >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET="$OUT_DIR/AppIcon.iconset"
   rm -rf "$ICONSET"
   mkdir -p "$ICONSET"

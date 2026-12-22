@@ -1999,66 +1999,168 @@ pub fn beautify_image(source: &RgbaImage, preset: BeautifyPreset) -> RgbaImage {
     beautify_image_with_config(source, BeautifyConfig::from_preset(preset))
 }
 
-/// Renders the hand-drawn Hyshot viewfinder mark (`crates/editor/assets/icons/hyshot-mark.svg`)
-/// into straight ARGB32 big-endian bytes as `IconPixmap` fallback for StatusNotifierItem hosts.
-pub fn render_app_icon_argb32(size: u32) -> (i32, i32, Vec<u8>) {
+/// Renders the refined Hyshot viewfinder mark (`hyshot-mark.svg`) into straight RGBA8 bytes
+/// with independent colors for the corner frame and center aperture ring.
+pub fn render_app_mark_rgba(size: u32, frame_rgba: [u8; 4], ring_rgba: [u8; 4]) -> Vec<u8> {
     let px_size = size.max(16);
     let s = px_size as f32 / 24.0;
     let Some(mut pixmap) = Pixmap::new(px_size, px_size) else {
-        return (
-            px_size as i32,
-            px_size as i32,
-            vec![0u8; (px_size * px_size * 4) as usize],
-        );
+        return vec![0u8; (px_size * px_size * 4) as usize];
     };
 
-    // Exact cubic Bezier strokes from `hyshot-mark.svg` (matching installed desktop `hyshot.svg`).
-    let mut pb = PathBuilder::new();
-    // Top-left corner
-    pb.move_to(4.2 * s, 9.2 * s);
-    pb.cubic_to(4.1 * s, 7.1 * s, 4.3 * s, 5.2 * s, 5.2 * s, 4.5 * s);
-    pb.cubic_to(6.2 * s, 4.0 * s, 7.7 * s, 4.1 * s, 9.4 * s, 4.2 * s);
-    // Top-right corner
-    pb.move_to(19.8 * s, 9.2 * s);
-    pb.cubic_to(19.9 * s, 7.1 * s, 19.7 * s, 5.2 * s, 18.8 * s, 4.5 * s);
-    pb.cubic_to(17.8 * s, 4.0 * s, 16.3 * s, 4.1 * s, 14.6 * s, 4.2 * s);
-    // Bottom-left corner
-    pb.move_to(4.2 * s, 14.8 * s);
-    pb.cubic_to(4.1 * s, 16.9 * s, 4.3 * s, 18.8 * s, 5.2 * s, 19.5 * s);
-    pb.cubic_to(6.2 * s, 20.0 * s, 7.7 * s, 19.9 * s, 9.4 * s, 19.8 * s);
-    // Bottom-right corner
-    pb.move_to(19.8 * s, 14.8 * s);
-    pb.cubic_to(19.9 * s, 16.9 * s, 19.7 * s, 18.8 * s, 18.8 * s, 19.5 * s);
-    pb.cubic_to(17.8 * s, 20.0 * s, 16.3 * s, 19.9 * s, 14.6 * s, 19.8 * s);
-    // Center hand-drawn ring
-    pb.move_to(12.3 * s, 9.4 * s);
-    pb.cubic_to(14.0 * s, 9.4 * s, 14.9 * s, 10.6 * s, 14.7 * s, 12.2 * s);
-    pb.cubic_to(14.5 * s, 13.8 * s, 13.4 * s, 14.7 * s, 11.8 * s, 14.6 * s);
-    pb.cubic_to(10.2 * s, 14.5 * s, 9.3 * s, 13.4 * s, 9.4 * s, 11.8 * s);
-    pb.cubic_to(9.5 * s, 10.2 * s, 10.8 * s, 9.3 * s, 12.6 * s, 9.5 * s);
+    // Exact symmetrical geometry matching `crates/editor/assets/icons/hyshot-mark.svg`
+    // and `resources/hyshot-symbolic.svg`.
+    let k = 0.552_284_8_f32;
+    let r = 2.75_f32;
+    let mut frame = PathBuilder::new();
+    // Top-left bracket: (4.25, 8.8) -> (4.25, 7) -> arc -> (7, 4.25) -> (8.8, 4.25)
+    frame.move_to(4.25 * s, 8.8 * s);
+    frame.line_to(4.25 * s, 7.0 * s);
+    frame.cubic_to(
+        4.25 * s,
+        (7.0 - k * r) * s,
+        (7.0 - k * r) * s,
+        4.25 * s,
+        7.0 * s,
+        4.25 * s,
+    );
+    frame.line_to(8.8 * s, 4.25 * s);
+    // Top-right bracket
+    frame.move_to(15.2 * s, 4.25 * s);
+    frame.line_to(17.0 * s, 4.25 * s);
+    frame.cubic_to(
+        (17.0 + k * r) * s,
+        4.25 * s,
+        19.75 * s,
+        (7.0 - k * r) * s,
+        19.75 * s,
+        7.0 * s,
+    );
+    frame.line_to(19.75 * s, 8.8 * s);
+    // Bottom-left bracket
+    frame.move_to(4.25 * s, 15.2 * s);
+    frame.line_to(4.25 * s, 17.0 * s);
+    frame.cubic_to(
+        4.25 * s,
+        (17.0 + k * r) * s,
+        (7.0 - k * r) * s,
+        19.75 * s,
+        7.0 * s,
+        19.75 * s,
+    );
+    frame.line_to(8.8 * s, 19.75 * s);
+    // Bottom-right bracket
+    frame.move_to(15.2 * s, 19.75 * s);
+    frame.line_to(17.0 * s, 19.75 * s);
+    frame.cubic_to(
+        (17.0 + k * r) * s,
+        19.75 * s,
+        19.75 * s,
+        (17.0 + k * r) * s,
+        19.75 * s,
+        17.0 * s,
+    );
+    frame.line_to(19.75 * s, 15.2 * s);
 
-    if let Some(mark) = pb.finish() {
+    let stroke = Stroke {
+        width: 2.0 * s,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+
+    if let Some(path) = frame.finish() {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(0x1D, 0x21, 0x2A, 255));
+        paint.set_color(Color::from_rgba8(
+            frame_rgba[0],
+            frame_rgba[1],
+            frame_rgba[2],
+            frame_rgba[3],
+        ));
         paint.anti_alias = true;
-        let stroke = Stroke {
-            width: 2.1 * s,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&mark, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 
-    let rgba = pixmap_to_rgba_image(&pixmap);
-    let mut argb = Vec::with_capacity(rgba.as_raw().len());
-    for px in rgba.as_raw().as_chunks::<4>().0 {
+    let mut ring = PathBuilder::new();
+    let cx = 12.0_f32;
+    let cy = 12.0_f32;
+    let cr = 2.9_f32;
+    ring.move_to((cx + cr) * s, cy * s);
+    ring.cubic_to(
+        (cx + cr) * s,
+        (cy + k * cr) * s,
+        (cx + k * cr) * s,
+        (cy + cr) * s,
+        cx * s,
+        (cy + cr) * s,
+    );
+    ring.cubic_to(
+        (cx - k * cr) * s,
+        (cy + cr) * s,
+        (cx - cr) * s,
+        (cy + k * cr) * s,
+        (cx - cr) * s,
+        cy * s,
+    );
+    ring.cubic_to(
+        (cx - cr) * s,
+        (cy - k * cr) * s,
+        (cx - k * cr) * s,
+        (cy - cr) * s,
+        cx * s,
+        (cy - cr) * s,
+    );
+    ring.cubic_to(
+        (cx + k * cr) * s,
+        (cy - cr) * s,
+        (cx + cr) * s,
+        (cy - k * cr) * s,
+        (cx + cr) * s,
+        cy * s,
+    );
+    ring.close();
+
+    if let Some(path) = ring.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            ring_rgba[0],
+            ring_rgba[1],
+            ring_rgba[2],
+            ring_rgba[3],
+        ));
+        paint.anti_alias = true;
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    pixmap_to_rgba_image(&pixmap).into_raw()
+}
+
+/// Renders the adaptive Hyshot tray mark into straight RGBA8 bytes tuned for light or dark bars.
+pub fn render_app_icon_rgba_for_theme(size: u32, is_dark_bg: bool) -> Vec<u8> {
+    if is_dark_bg {
+        render_app_mark_rgba(size, [0xF2, 0xF4, 0xF7, 255], [0x5B, 0xB2, 0xFF, 255])
+    } else {
+        render_app_mark_rgba(size, [0x1C, 0x21, 0x29, 255], [0x1D, 0x63, 0xB8, 255])
+    }
+}
+
+/// Renders the adaptive Hyshot tray mark into straight ARGB32 big-endian bytes for StatusNotifierItem.
+pub fn render_app_icon_argb32_for_theme(size: u32, is_dark_bg: bool) -> (i32, i32, Vec<u8>) {
+    let px_size = size.max(16);
+    let rgba = render_app_icon_rgba_for_theme(px_size, is_dark_bg);
+    let mut argb = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
         argb.push(px[3]);
         argb.push(px[0]);
         argb.push(px[1]);
         argb.push(px[2]);
     }
     (px_size as i32, px_size as i32, argb)
+}
+
+/// Renders the light-panel Hyshot viewfinder mark into straight ARGB32 big-endian bytes.
+pub fn render_app_icon_argb32(size: u32) -> (i32, i32, Vec<u8>) {
+    render_app_icon_argb32_for_theme(size, false)
 }
 
 #[cfg(test)]

@@ -1,16 +1,50 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <title>Hyshot</title>
   <defs>
-    <linearGradient id="bg3" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1D212A"/><stop offset="1" stop-color="#12151B"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22324A"/>
+      <stop offset="48%" stop-color="#141C2A"/>
+      <stop offset="100%" stop-color="#0D121B"/>
+    </linearGradient>
+    <radialGradient id="topSheen" cx="50%" cy="14%" r="72%">
+      <stop offset="0%" stop-color="#6BB5FF" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#1D63B8" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0D121B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="centerGlow" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#4FA4FF" stop-opacity="0.30"/>
+      <stop offset="58%" stop-color="#1D63B8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0D121B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="outerRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C8E1FF" stop-opacity="0.30"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="glassPane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="bracket" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCE4F0"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#96D4FF"/>
+      <stop offset="52%" stop-color="#459BFF"/>
+      <stop offset="100%" stop-color="#1E6FD9"/>
     </linearGradient>
   </defs>
-  <rect width="1024" height="1024" rx="236" fill="url(#bg3)"/>
-  <g fill="none" stroke="#F5F6F8" stroke-width="70" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M256 396V256H396"/>
-    <path d="M768 396V256H628"/>
-    <path d="M256 628V768H396"/>
-    <path d="M768 628V768H628"/>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#topSheen)"/>
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#centerGlow)"/>
+  <rect x="35" y="35" width="954" height="954" rx="221" fill="none" stroke="url(#outerRim)" stroke-width="6"/>
+  <rect x="256" y="256" width="512" height="512" rx="88" fill="url(#glassPane)" stroke="#C5DFFF" stroke-opacity="0.16" stroke-width="3"/>
+  <g fill="none" stroke="url(#bracket)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M256 388 V342 A86 86 0 0 1 342 256 H388"/>
+    <path d="M636 256 H682 A86 86 0 0 1 768 342 V388"/>
+    <path d="M256 636 V682 A86 86 0 0 0 342 768 H388"/>
+    <path d="M636 768 H682 A86 86 0 0 0 768 682 V636"/>
   </g>
-  <circle cx="512" cy="512" r="84" fill="#49A8FF"/>
+  <circle cx="512" cy="512" r="98" fill="none" stroke="url(#ring)" stroke-width="40"/>
 </svg>

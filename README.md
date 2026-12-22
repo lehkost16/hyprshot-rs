@@ -60,7 +60,8 @@ Zero external `wl-screenrec`, `ffmpeg`, `ffprobe`, `grim`, `slurp`, `hyprpicker`
 cargo build --release
 install -Dm755 target/release/hyshot ~/.local/bin/hyshot
 install -Dm644 resources/hyshot.desktop ~/.local/share/applications/hyshot.desktop
-install -Dm644 crates/editor/assets/icons/hyshot-mark.svg ~/.local/share/icons/hicolor/scalable/apps/hyshot.svg
+install -Dm644 resources/hyshot.svg ~/.local/share/icons/hicolor/scalable/apps/hyshot.svg
+install -Dm644 resources/hyshot-symbolic.svg ~/.local/share/icons/hicolor/symbolic/apps/hyshot-symbolic.svg
 ```
 
 ## Usage & Shortcuts

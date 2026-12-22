@@ -88,26 +88,10 @@ fn spawn_action(subcmd: &str) {
 }
 
 fn build_tray_icon() -> Result<Icon> {
-    // 32x32 crisp monochrome aperture mark suitable for macOS menu bar.
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let c = 15.5f32;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - c;
-            let dy = y as f32 - c;
-            let r = (dx * dx + dy * dy).sqrt();
-            let on_ring = (10.0..=13.5).contains(&r);
-            let on_dot = r <= 4.0;
-            let alpha = if on_ring || on_dot { 255u8 } else { 0u8 };
-            let off = (y * size + x) * 4;
-            rgba[off] = 255;
-            rgba[off + 1] = 255;
-            rgba[off + 2] = 255;
-            rgba[off + 3] = alpha;
-        }
-    }
-    Ok(Icon::from_rgba(rgba, size as u32, size as u32)?)
+    // 44x44 monochrome alpha mask (2x Retina for 22pt menu bar); macOS tints template images for light/dark bars.
+    let size = 44u32;
+    let rgba = hyshot_editor::renderer::render_app_mark_rgba(size, [0, 0, 0, 255], [0, 0, 0, 255]);
+    Ok(Icon::from_rgba(rgba, size, size)?)
 }
 
 fn register_hotkey(mgr: &GlobalHotKeyManager, spec: &str) -> Option<u32> {
@@ -168,7 +152,7 @@ pub fn run_tray(debug: bool) -> Result<()> {
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_icon(build_tray_icon()?)
+        .with_icon_templated(build_tray_icon()?)
         .with_tooltip("Hyshot")
         .build()?;
 

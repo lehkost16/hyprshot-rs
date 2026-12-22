@@ -66,6 +66,7 @@ package() {
   install -Dm755 "$target_dir/release/hyshot" "$pkgdir/usr/bin/hyshot"
   install -Dm644 resources/hyshot.desktop "$pkgdir/usr/share/applications/hyshot.desktop"
   install -Dm644 resources/hyshot.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/hyshot.svg"
+  install -Dm644 resources/hyshot-symbolic.svg "$pkgdir/usr/share/icons/hicolor/symbolic/apps/hyshot-symbolic.svg"
   install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/$pkgname/LICENSE.md"

@@ -1201,6 +1201,16 @@ impl Render for EditorView {
         if !is_text_typing && !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window);
         }
+        let pointer_in_window = window.is_window_hovered();
+        let show_top_hud = self.click_through_locked
+            || self.toolbar_visible
+            || pointer_in_window
+            || self.resize_drag.is_some()
+            || self.context_menu_pos.is_some();
+        let show_info_pill = !self.toolbar_visible
+            && !self.click_through_locked
+            && self.source_path.is_some()
+            && pointer_in_window;
 
         div()
             .when(!is_text_typing, |d| d.track_focus(&self.focus_handle))
@@ -2979,158 +2989,159 @@ impl Render for EditorView {
                         ),
                 )
             })
-            // Top-right Floating HUD Capsule (collapses to 28x28 unlock badge during click-through lock)
-            .child(if self.click_through_locked {
-                div()
-                    .block_mouse_except_scroll()
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(8.0))
-                    .size(px(28.0))
-                    .rounded(px(8.0))
-                    .bg(t.primary_pill_bg())
-                    .shadow(t.accent_cta_shadows())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_click_through(window);
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        svg()
-                            .path("lock.svg")
-                            .size(px(14.0))
-                            .text_color(rgb(0xffffff)),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .block_mouse_except_scroll()
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(8.0))
-                    .h(px(28.0))
-                    .px(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(t.float_surface())
-                    .border_1()
-                    .border_color(t.float_border())
-                    .shadow(t.float_shadows())
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(rgb(t.text_primary))
-                            .cursor_pointer()
-                            .hover(move |s| s.text_color(rgb(accent)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.zoom = this.initial_zoom;
-                                    this.pin_opacity = 1.0;
-                                    this.sync_window_size(window);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if opacity_pct < 100 {
-                                format!("{zoom_pct}% · {opacity_pct}%")
-                            } else {
-                                format!("{zoom_pct}%")
+            // Top-right Floating HUD Capsule (auto-hides in pure Pin mode until hovered; stays faintly visible when click-through locked)
+            .when(show_top_hud, |parent| {
+                parent.child(if self.click_through_locked {
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(8.0))
+                        .size(px(28.0))
+                        .rounded(px(8.0))
+                        .opacity(if pointer_in_window { 1.0 } else { 0.65 })
+                        .bg(t.primary_pill_bg())
+                        .shadow(t.accent_cta_shadows())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_click_through(window);
+                                cx.notify();
                             }),
-                    )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(t.hairline()))
-                    .child(
-                        div()
-                            .size(px(20.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_grab()
-                            .hover(move |s| s.bg(hover_fill))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_drag_out(window, cx);
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .path("drag-file.svg")
-                                    .size(px(13.0))
-                                    .text_color(rgb(t.text_secondary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .size(px(20.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_fill))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_click_through(window);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                svg()
-                                    .path("unlock.svg")
-                                    .size(px(13.0))
-                                    .text_color(rgb(t.text_secondary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .size(px(20.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .bg(if !self.toolbar_visible {
-                                theme::with_alpha(t.accent, 0.14)
-                            } else {
-                                rgba(0x00000000).into()
-                            })
-                            .hover(move |s| s.bg(hover_fill))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toolbar_visible = !this.toolbar_visible;
-                                    this.sync_window_size(window);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(svg().path("sticky.svg").size(px(13.0)).text_color(
-                                if !self.toolbar_visible {
-                                    rgb(t.accent)
+                        )
+                        .child(
+                            svg()
+                                .path("lock.svg")
+                                .size(px(14.0))
+                                .text_color(rgb(0xffffff)),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(8.0))
+                        .h(px(28.0))
+                        .px(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(t.float_surface())
+                        .border_1()
+                        .border_color(t.float_border())
+                        .shadow(t.float_shadows())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(t.text_primary))
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(rgb(accent)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.zoom = this.initial_zoom;
+                                        this.pin_opacity = 1.0;
+                                        this.sync_window_size(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if opacity_pct < 100 {
+                                    format!("{zoom_pct}% · {opacity_pct}%")
                                 } else {
-                                    rgb(t.text_secondary)
-                                },
-                            )),
-                    )
-                    .into_any_element()
+                                    format!("{zoom_pct}%")
+                                }),
+                        )
+                        .child(div().w(px(1.0)).h(px(12.0)).bg(t.hairline()))
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_grab()
+                                .hover(move |s| s.bg(hover_fill))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_drag_out(window, cx);
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("drag-file.svg")
+                                        .size(px(13.0))
+                                        .text_color(rgb(t.text_secondary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_fill))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_click_through(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    svg()
+                                        .path("unlock.svg")
+                                        .size(px(13.0))
+                                        .text_color(rgb(t.text_secondary)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .bg(if !self.toolbar_visible {
+                                    theme::with_alpha(t.accent, 0.14)
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .hover(move |s| s.bg(hover_fill))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.toolbar_visible = !this.toolbar_visible;
+                                        this.sync_window_size(window);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(svg().path("sticky.svg").size(px(13.0)).text_color(
+                                    if !self.toolbar_visible {
+                                        rgb(t.accent)
+                                    } else {
+                                        rgb(t.text_secondary)
+                                    },
+                                )),
+                        )
+                        .into_any_element()
+                })
             })
-            // Bottom-left Image Viewer Info Pill when opened as file viewer
-            .when(
-                !self.toolbar_visible && self.source_path.is_some(),
-                |parent| {
+            // Bottom-left Image Viewer Info Pill when opened as file viewer (auto-hides until hovered)
+            .when(show_info_pill, |parent| {
                     let path = self.source_path.as_ref().unwrap();
                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("image");
                     let w = self.base_image.width();

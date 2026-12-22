@@ -115,7 +115,7 @@ fn register_hotkey(mgr: &GlobalHotKeyManager, label: &str, spec: &str) -> Option
         return None;
     }
     let Some((mods, key)) = hyshot_editor::parse_hotkey_spec(trimmed) else {
-        log::warn!("Invalid hotkey spec for {label}: {trimmed:?}");
+        eprintln!("Warning: invalid hotkey spec for {label}: {trimmed:?}");
         return None;
     };
     let mut normalized = mods.join("+");
@@ -126,12 +126,12 @@ fn register_hotkey(mgr: &GlobalHotKeyManager, label: &str, spec: &str) -> Option
     let hk = match HotKey::from_str(&normalized) {
         Ok(hk) => hk,
         Err(err) => {
-            log::warn!("Failed to parse hotkey {label} ({normalized:?}): {err}");
+            eprintln!("Warning: failed to parse hotkey {label} ({normalized:?}): {err}");
             return None;
         }
     };
     if let Err(err) = mgr.register(hk) {
-        log::warn!("Failed to register hotkey {label} ({normalized:?}): {err}");
+        eprintln!("Warning: failed to register hotkey {label} ({normalized:?}): {err}");
         return None;
     }
     Some(hk)
@@ -210,7 +210,7 @@ pub fn run_tray(debug: bool) -> Result<()> {
     let hotkey_mgr = match GlobalHotKeyManager::new() {
         Ok(mgr) => Some(mgr),
         Err(err) => {
-            log::warn!("Failed to initialize global hotkey manager: {err}");
+            eprintln!("Warning: failed to initialize global hotkey manager: {err}");
             None
         }
     };

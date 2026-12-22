@@ -586,7 +586,9 @@ fn new_tool_subcommands_parse_cleanly() {
         other => panic!("expected Ocr, got {other:?}"),
     }
 
-    assert!(crate::cli::Args::try_parse_from(["hyshot", "ocr", "--window", "--no-window"]).is_err());
+    assert!(
+        crate::cli::Args::try_parse_from(["hyshot", "ocr", "--window", "--no-window"]).is_err()
+    );
 
     let notify_ocr = crate::cli::Args::try_parse_from([
         "hyshot",

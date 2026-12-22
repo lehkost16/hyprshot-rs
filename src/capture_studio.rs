@@ -154,7 +154,9 @@ pub fn run_smart_capture_with_options(
                         let preview = hyshot_editor::ocr::truncate_preview(&joined, 120);
                         let (summary, body) = match &copy_res {
                             Ok(()) => (format!("已复制 {} 行文字", lines.len()), preview),
-                            Err(err) => ("复制识别结果失败".to_string(), format!("{err} · {preview}")),
+                            Err(err) => {
+                                ("复制识别结果失败".to_string(), format!("{err} · {preview}"))
+                            }
                         };
                         match hyshot_editor::ocr::write_temp_text_file(&joined) {
                             Ok(tmp_path) => {
@@ -713,7 +715,17 @@ mod tests {
         assert!(resolve_ocr_open_window(false, Some(true), false, None));
         assert!(!resolve_ocr_open_window(true, Some(false), false, None));
         // Capture overlay Shift+O override always wins.
-        assert!(resolve_ocr_open_window(false, Some(false), true, Some(true)));
-        assert!(!resolve_ocr_open_window(true, Some(true), false, Some(false)));
+        assert!(resolve_ocr_open_window(
+            false,
+            Some(false),
+            true,
+            Some(true)
+        ));
+        assert!(!resolve_ocr_open_window(
+            true,
+            Some(true),
+            false,
+            Some(false)
+        ));
     }
 }

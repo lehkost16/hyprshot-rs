@@ -1,7 +1,7 @@
 # Maintainer: shiyuqi <shiyuqi@xiaoyingai.com>
 
 pkgname=hyshot
-pkgver=0.1.10
+pkgver=0.1.11
 pkgrel=1
 pkgdesc='Standalone Wayland screenshot, annotation, pin, longshot, and screen recording studio'
 arch=('x86_64')

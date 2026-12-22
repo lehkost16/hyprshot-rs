@@ -1,7 +1,6 @@
 use crate::annotations::{
-    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolGroupState,
-    ToolKind, normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
-    tool_size_spec,
+    Annotation, AnnotationHandle, ArrowStyle, PALETTE, ToolGroupState, ToolKind,
+    resolve_tool_defaults, tool_display_label, tool_shows_size_picker, tool_size_spec,
 };
 use crate::clipboard::{
     copy_file_uri_to_clipboard, copy_png_bytes_to_clipboard, copy_to_clipboard,
@@ -77,7 +76,6 @@ pub struct EditorView {
     combine_bar_open: bool,
     current_color: [u8; 4],
     stroke_width: f32,
-    is_filled: bool,
     marker_straight_mode: bool,
 
     text_editor: Entity<TextEditor>,
@@ -90,6 +88,8 @@ pub struct EditorView {
     pin_opacity: f32,
     click_through_locked: bool,
     hover_resize_edge: Option<PinResizeEdge>,
+    hover_annotation: bool,
+    hover_handle: bool,
     resize_drag: Option<PinResizeState>,
     display_scale: f32,
     has_initial_compositor_scale: bool,
@@ -152,13 +152,12 @@ impl EditorView {
             .map(discover_sibling_images)
             .unwrap_or_default();
 
-        let configured_tool =
-            ToolKind::from_config_value(&preferences.active_tool).map(normalize_ui_tool);
-        let default_tool = configured_tool.unwrap_or(ToolKind::Rectangle);
+        let default_tool =
+            ToolKind::from_config_value(&preferences.active_tool).unwrap_or(ToolKind::Rectangle);
         let tool_groups = ToolGroupState::from_default_tool(default_tool);
         let marker_straight_mode = preferences.marker_pen_straight_mode;
 
-        let (initial_width, initial_color, _) = resolve_tool_defaults(default_tool, &tool_state);
+        let (initial_width, initial_color) = resolve_tool_defaults(default_tool, &tool_state);
 
         let text_editor = cx.new(TextEditor::new);
         cx.subscribe(
@@ -185,7 +184,8 @@ impl EditorView {
             current_drawing: None,
 
             theme: StudioTheme::detect(),
-            active_tool: configured_tool,
+            // Default to drag/move mode on open; keep `tool_groups` initialized from preferences.
+            active_tool: None,
             tool_groups,
             selected_annotation: None,
             dragging_handle: None,
@@ -199,7 +199,6 @@ impl EditorView {
             combine_bar_open: false,
             current_color: initial_color,
             stroke_width: initial_width,
-            is_filled: false,
             marker_straight_mode,
 
             text_editor,
@@ -211,6 +210,8 @@ impl EditorView {
             pin_opacity: 1.0,
             click_through_locked: false,
             hover_resize_edge: None,
+            hover_annotation: false,
+            hover_handle: false,
             resize_drag: None,
             display_scale: if display_scale.is_finite() && display_scale > 0.25 {
                 display_scale
@@ -294,12 +295,6 @@ impl EditorView {
                 ToolSettings {
                     stroke_width: Some(self.stroke_width),
                     stroke_color_rgba: Some(self.current_color),
-                    fill_color_rgba: if self.is_filled {
-                        Some(self.current_color)
-                    } else {
-                        Some([0, 0, 0, 0])
-                    },
-                    font_color_rgba: Some(self.current_color),
                 },
             );
         }
@@ -311,10 +306,9 @@ impl EditorView {
     }
 
     pub fn apply_tool_settings(&mut self, tool: ToolKind) {
-        let (width, color, _) = resolve_tool_defaults(tool, &self.tool_state);
+        let (width, color) = resolve_tool_defaults(tool, &self.tool_state);
         self.stroke_width = width;
         self.current_color = color;
-        self.is_filled = false;
     }
 
     pub fn toggle_tool(&mut self, tool: ToolKind, window: &mut Window) {
@@ -342,7 +336,6 @@ impl EditorView {
     }
 
     pub fn switch_tool_variant(&mut self, tool: ToolKind, window: &mut Window) {
-        let tool = normalize_ui_tool(tool);
         self.save_active_tool_settings();
         self.tool_groups.record_tool(tool);
         self.active_tool = Some(tool);
@@ -380,15 +373,14 @@ impl EditorView {
     }
 
     pub fn set_active_tool(&mut self, new_tool: Option<ToolKind>, window: &mut Window) {
-        let new_tool = new_tool.map(normalize_ui_tool);
         self.save_active_tool_settings();
         self.active_tool = new_tool;
         self.context_menu_pos = None;
         if new_tool.is_some() {
             self.hover_resize_edge = None;
+            self.hover_annotation = false;
+            self.hover_handle = false;
             self.resize_drag = None;
-        }
-        if new_tool != Some(ToolKind::Select) {
             self.selected_annotation = None;
             self.dragging_handle = None;
             self.dragging_annotation = None;
@@ -408,7 +400,7 @@ impl EditorView {
         let tool_w = crate::ui::layout::secondary_toolbar_width_for_tool(self.active_tool);
         if tool_w > 0.0 {
             tool_w
-        } else if self.active_tool == Some(ToolKind::Select) && self.selected_annotation.is_some() {
+        } else if self.active_tool.is_none() && self.selected_annotation.is_some() {
             420.0
         } else if self.combine_bar_open {
             392.0
@@ -452,15 +444,16 @@ impl EditorView {
     }
 
     fn apply_click_through_region(&self, window: &mut Window) {
+        #[cfg(not(target_os = "windows"))]
         crate::window_ext::set_click_through(window, self.click_through_locked);
         if self.click_through_locked {
             let dock = self.current_dock();
             // Keep only the top-right 28x28 unlock badge interactive; the entire image passes clicks through.
             let rx = (dock.window_width - 36.0).max(0.0);
             let unlock_rect = Bounds::new(point(px(rx), px(8.0)), size(px(28.0), px(28.0)));
-            window.set_input_region(Some(&[unlock_rect]));
+            crate::window_ext::set_input_region(window, Some(&[unlock_rect]));
         } else {
-            window.set_input_region(None);
+            crate::window_ext::set_input_region(window, None);
         }
     }
 
@@ -470,6 +463,8 @@ impl EditorView {
         if self.click_through_locked {
             self.active_tool = None;
             self.hover_resize_edge = None;
+            self.hover_annotation = false;
+            self.hover_handle = false;
             self.resize_drag = None;
         }
         self.sync_window_size(window);
@@ -568,18 +563,27 @@ impl EditorView {
         .detach();
     }
 
+    fn dragging_annotation_index(&self) -> Option<usize> {
+        (self.dragging_annotation.is_some() || self.dragging_handle.is_some())
+            .then_some(self.selected_annotation)
+            .flatten()
+    }
+
     fn update_committed(&mut self) {
         let width = self.base_image.width();
         let height = self.base_image.height();
-        let mut pixmap = Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
-        fast_copy_rgba_to_pixmap(&self.base_image, &mut pixmap);
+        if self.committed_pixmap.width() != width || self.committed_pixmap.height() != height {
+            self.committed_pixmap =
+                Pixmap::new(width, height).expect("Failed to create tiny-skia pixmap");
+        }
+        fast_copy_rgba_to_pixmap(&self.base_image, &mut self.committed_pixmap);
+        let dragging_idx = self.dragging_annotation_index();
         for (idx, ann) in self.annotations.iter().enumerate() {
-            if self.editing_text_index == Some(idx) {
+            if self.editing_text_index == Some(idx) || dragging_idx == Some(idx) {
                 continue;
             }
-            render_annotation(&mut pixmap, &self.base_image, ann);
+            render_annotation(&mut self.committed_pixmap, &self.base_image, ann);
         }
-        self.committed_pixmap = pixmap;
         self.cache_dirty = true;
     }
 
@@ -594,18 +598,18 @@ impl EditorView {
         {
             anim.clone()
         } else {
-            let mut pixmap = self.committed_pixmap.clone();
-            if let Some(cur) = &self.current_drawing {
-                render_annotation(&mut pixmap, &self.base_image, cur);
-            }
-            if let Some(idx) = self.selected_annotation
-                && self.editing_text_index != Some(idx)
-                && let Some(ann) = self.annotations.get(idx)
-            {
-                render_annotation_selection(&mut pixmap, ann, self.display_scale);
-            }
-            if self.beautify_enabled {
-                let composed = pixmap_to_rgba_image(&pixmap);
+            let active_drag = self
+                .dragging_annotation_index()
+                .filter(|&idx| self.editing_text_index != Some(idx))
+                .and_then(|idx| self.annotations.get(idx));
+            let active_sel = self
+                .selected_annotation
+                .filter(|&idx| self.editing_text_index != Some(idx))
+                .and_then(|idx| self.annotations.get(idx));
+            let has_overlay =
+                active_drag.is_some() || self.current_drawing.is_some() || active_sel.is_some();
+            if self.beautify_enabled && !has_overlay {
+                let composed = pixmap_to_rgba_image(&self.committed_pixmap);
                 let key = (composed.width(), composed.height(), self.beautify_config);
                 if self
                     .beautify_backdrop
@@ -622,8 +626,39 @@ impl EditorView {
                     rgba_to_render_image(&beautified)
                 }
             } else {
-                self.beautify_backdrop = None;
-                pixmap_to_render_image(pixmap)
+                let mut pixmap = self.committed_pixmap.clone();
+                if let Some(ann) = active_drag {
+                    // Draw only the active dragged annotation over the cached static layer for smooth 1:1 dragging.
+                    render_annotation(&mut pixmap, &self.base_image, ann);
+                }
+                if let Some(cur) = &self.current_drawing {
+                    render_annotation(&mut pixmap, &self.base_image, cur);
+                }
+                if let Some(ann) = active_sel {
+                    render_annotation_selection(&mut pixmap, ann, self.display_scale);
+                }
+                if self.beautify_enabled {
+                    let composed = pixmap_to_rgba_image(&pixmap);
+                    let key = (composed.width(), composed.height(), self.beautify_config);
+                    if self
+                        .beautify_backdrop
+                        .as_ref()
+                        .is_none_or(|(k, _)| *k != key)
+                    {
+                        self.beautify_backdrop =
+                            BeautifyBackdrop::prepare(key.0, key.1, key.2).map(|b| (key, b));
+                    }
+                    if let Some((_, backdrop)) = &self.beautify_backdrop {
+                        pixmap_to_render_image(backdrop.compose_pixmap(&composed))
+                    } else {
+                        let beautified =
+                            beautify_image_with_config(&composed, self.beautify_config);
+                        rgba_to_render_image(&beautified)
+                    }
+                } else {
+                    self.beautify_backdrop = None;
+                    pixmap_to_render_image(pixmap)
+                }
             }
         };
         let old = std::mem::replace(&mut self.cached_render_image, next_image);
@@ -948,7 +983,6 @@ impl EditorView {
                         text,
                         color,
                         font_size: font_sz * self.display_scale,
-                        style: TextStyle::Plain,
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
@@ -961,7 +995,6 @@ impl EditorView {
                 text,
                 color,
                 font_size: font_sz * self.display_scale,
-                style: TextStyle::Plain,
             });
             self.update_committed();
         }
@@ -981,15 +1014,12 @@ impl EditorView {
         cx.notify();
     }
 
-    fn to_image_coords(&self, pos: Point<Pixels>, image_x: f32) -> Point<f32> {
+    fn to_image_coords(&self, pos: Point<Pixels>) -> Point<f32> {
         let pos_x: f32 = pos.x.into();
         let pos_y: f32 = pos.y.into();
         let eff = self.effective_scale();
         let (_, _, card_x, card_y) = self.display_pixel_metrics();
-        Point::new(
-            (pos_x - image_x) / eff - card_x as f32,
-            pos_y / eff - card_y as f32,
-        )
+        Point::new(pos_x / eff - card_x as f32, pos_y / eff - card_y as f32)
     }
 
     pub fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1145,7 +1175,6 @@ impl Render for EditorView {
         let (disp_w, disp_h, card_x, card_y) = self.display_pixel_metrics();
         let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.display_scale);
         let dock = self.current_dock();
-        let image_x = dock.image_x;
 
         let active_tool = self.active_tool;
         let cur_color = self.current_color;
@@ -1176,7 +1205,15 @@ impl Render for EditorView {
             CursorStyle::Crosshair
         } else if self.dragging_annotation.is_some() {
             CursorStyle::ClosedHand
-        } else if self.active_tool == Some(ToolKind::Select) {
+        } else if !self.click_through_locked
+            && self.active_tool != Some(ToolKind::Eraser)
+            && self.hover_handle
+        {
+            CursorStyle::Crosshair
+        } else if !self.click_through_locked
+            && self.active_tool != Some(ToolKind::Eraser)
+            && self.hover_annotation
+        {
             CursorStyle::PointingHand
         } else if self.active_tool.is_none() && !self.click_through_locked {
             self.resize_drag
@@ -1193,8 +1230,7 @@ impl Render for EditorView {
         };
         let opacity_pct = (self.pin_opacity * 100.0).round() as i32;
         let has_tool_attrs = crate::ui::layout::secondary_toolbar_width_for_tool(active_tool) > 0.0;
-        let show_select_bar =
-            active_tool == Some(ToolKind::Select) && self.selected_annotation.is_some();
+        let show_select_bar = active_tool.is_none() && self.selected_annotation.is_some();
         let show_combine_bar = !has_tool_attrs && !show_select_bar && self.combine_bar_open;
 
         let is_text_typing = self.is_text_typing;
@@ -1203,7 +1239,7 @@ impl Render for EditorView {
         }
         let pointer_in_window = window.is_window_hovered();
         let show_top_hud = self.click_through_locked
-            || self.toolbar_visible
+            || dock.primary_visible
             || pointer_in_window
             || self.resize_drag.is_some()
             || self.context_menu_pos.is_some();
@@ -1265,7 +1301,105 @@ impl Render for EditorView {
                         cx.notify();
                         return;
                     }
-                    // Double-clicking a pinned image toggles the inline annotation toolbar.
+                    if !ev.modifiers.alt
+                        && !this.click_through_locked
+                        && this.active_tool != Some(ToolKind::Eraser)
+                    {
+                        let p = this.to_image_coords(ev.position);
+                        let hit_margin = (10.0 / eff).max(8.0);
+                        let prev_sel = this.selected_annotation;
+                        // Allow selecting, moving, resizing, and editing annotations directly even with a drawing tool active.
+                        if let Some(sel_idx) = this.selected_annotation
+                            && let Some(ann) = this.annotations.get(sel_idx)
+                            && let Some(handle) = ann.hit_handle(p, (10.0 / eff).max(10.0))
+                        {
+                            if this.is_text_typing {
+                                this.commit_text(cx);
+                            }
+                            this.dragging_handle = Some(handle);
+                            this.dragging_annotation = None;
+                            this.drag_annotation_snapshot_taken = false;
+                            this.last_nudge_at = None;
+                            // Bake static annotations once without the dragged one so mouse moves stay fast.
+                            this.update_committed();
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(idx) = Annotation::hit_index_for_mode(
+                            &this.annotations,
+                            p,
+                            hit_margin,
+                            this.active_tool.is_some(),
+                        ) {
+                            let idx = if this.is_text_typing {
+                                this.commit_text(cx);
+                                let Some(refreshed) = Annotation::hit_index_for_mode(
+                                    &this.annotations,
+                                    p,
+                                    hit_margin,
+                                    this.active_tool.is_some(),
+                                ) else {
+                                    return;
+                                };
+                                refreshed
+                            } else {
+                                idx
+                            };
+                            if ev.click_count >= 2
+                                && let Some(Annotation::Text {
+                                    pos,
+                                    text,
+                                    color,
+                                    font_size,
+                                    ..
+                                }) = this.annotations.get(idx).cloned()
+                            {
+                                let logical_sz =
+                                    (font_size / this.display_scale.max(0.25)).max(12.0);
+                                let zm = this.zoom;
+                                this.selected_annotation = Some(idx);
+                                this.dragging_handle = None;
+                                this.dragging_annotation = None;
+                                this.editing_text_index = Some(idx);
+                                this.is_text_typing = true;
+                                this.text_origin = pos;
+                                this.current_color = color;
+                                this.stroke_width = logical_sz;
+                                this.update_committed();
+                                this.text_editor.update(cx, |ed, _| {
+                                    ed.reset(&text);
+                                    ed.color = color;
+                                    ed.font_size = logical_sz * zm;
+                                });
+                                this.text_editor.read(cx).focus_handle.focus(window);
+                                window.prevent_default();
+                                window.invalidate_character_coordinates();
+                            } else {
+                                this.selected_annotation = Some(idx);
+                                this.dragging_handle = None;
+                                this.dragging_annotation = Some(p);
+                                this.drag_annotation_snapshot_taken = false;
+                                this.last_nudge_at = None;
+                                this.update_committed();
+                            }
+                            if this.active_tool.is_none() && prev_sel != this.selected_annotation {
+                                this.sync_window_size(window);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if this.selected_annotation.take().is_some() {
+                            this.dragging_handle = None;
+                            this.dragging_annotation = None;
+                            this.last_nudge_at = None;
+                            this.cache_dirty = true;
+                            if this.active_tool.is_none() {
+                                this.sync_window_size(window);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    // Double-clicking empty canvas in drag mode toggles the inline annotation toolbar.
                     if ev.click_count >= 2 && this.active_tool.is_none() {
                         this.toolbar_visible = !this.toolbar_visible;
                         this.sync_window_size(window);
@@ -1278,7 +1412,6 @@ impl Render for EditorView {
                             && let Some(edge) = hit_test_pin_resize_edge(
                                 f32::from(ev.position.x),
                                 f32::from(ev.position.y),
-                                image_x,
                                 img_w,
                                 img_h,
                             )
@@ -1299,74 +1432,13 @@ impl Render for EditorView {
                         return;
                     }
 
-                    let p = this.to_image_coords(ev.position, image_x);
+                    let p = this.to_image_coords(ev.position);
 
                     if this.is_text_typing && this.active_tool != Some(ToolKind::Text) {
                         this.commit_text(cx);
                     }
 
                     match this.active_tool {
-                        Some(ToolKind::Select) => {
-                            let hit_margin = (10.0 / eff).max(8.0);
-                            // Check active selection handles first so corner/endpoint drags win cleanly.
-                            if let Some(sel_idx) = this.selected_annotation
-                                && let Some(ann) = this.annotations.get(sel_idx)
-                                && let Some(handle) = ann.hit_handle(p, (10.0 / eff).max(10.0))
-                            {
-                                this.dragging_handle = Some(handle);
-                                this.dragging_annotation = None;
-                                this.drag_annotation_snapshot_taken = false;
-                                this.last_nudge_at = None;
-                            } else if let Some(idx) =
-                                Annotation::hit_index(&this.annotations, p, hit_margin)
-                            {
-                                if ev.click_count >= 2
-                                    && let Annotation::Text {
-                                        pos,
-                                        text,
-                                        color,
-                                        font_size,
-                                        ..
-                                    } = this.annotations[idx].clone()
-                                {
-                                    let logical_sz =
-                                        (font_size / this.display_scale.max(0.25)).max(12.0);
-                                    let zm = this.zoom;
-                                    this.selected_annotation = Some(idx);
-                                    this.dragging_handle = None;
-                                    this.dragging_annotation = None;
-                                    this.editing_text_index = Some(idx);
-                                    this.is_text_typing = true;
-                                    this.text_origin = pos;
-                                    this.current_color = color;
-                                    this.stroke_width = logical_sz;
-                                    this.update_committed();
-                                    this.text_editor.update(cx, |ed, _| {
-                                        ed.reset(&text);
-                                        ed.color = color;
-                                        ed.font_size = logical_sz * zm;
-                                    });
-                                    this.text_editor.read(cx).focus_handle.focus(window);
-                                    window.prevent_default();
-                                    window.invalidate_character_coordinates();
-                                } else {
-                                    this.selected_annotation = Some(idx);
-                                    this.dragging_handle = None;
-                                    this.dragging_annotation = Some(p);
-                                    this.drag_annotation_snapshot_taken = false;
-                                    this.last_nudge_at = None;
-                                }
-                                this.cache_dirty = true;
-                                this.sync_window_size(window);
-                            } else {
-                                this.selected_annotation = None;
-                                this.dragging_handle = None;
-                                this.dragging_annotation = None;
-                                this.last_nudge_at = None;
-                                this.cache_dirty = true;
-                                this.sync_window_size(window);
-                            }
-                        }
                         Some(ToolKind::Badge) => {
                             this.push_undo_snapshot();
                             let number = Annotation::next_badge_number(&this.annotations);
@@ -1409,10 +1481,8 @@ impl Render for EditorView {
                                 p,
                                 this.current_color,
                                 this.stroke_width,
-                                this.is_filled,
                                 this.marker_straight_mode,
                                 this.tool_groups.arrow_style,
-                                SpotlightShape::RoundedRect,
                                 this.display_scale,
                             );
                         }
@@ -1445,35 +1515,17 @@ impl Render for EditorView {
                     }
                     return;
                 }
-                if this.active_tool.is_none()
-                    && !this.click_through_locked
-                    && this.context_menu_pos.is_none()
-                {
-                    let next_hover = hit_test_pin_resize_edge(
-                        f32::from(ev.position.x),
-                        f32::from(ev.position.y),
-                        image_x,
-                        img_w,
-                        img_h,
-                    );
-                    if next_hover != this.hover_resize_edge {
-                        this.hover_resize_edge = next_hover;
-                        cx.notify();
-                    }
-                } else if this.hover_resize_edge.take().is_some() {
-                    cx.notify();
-                }
                 if let Some(handle) = this.dragging_handle
                     && let Some(idx) = this.selected_annotation
                     && idx < this.annotations.len()
                 {
-                    let p = this.to_image_coords(ev.position, image_x);
+                    let p = this.to_image_coords(ev.position);
                     if !this.drag_annotation_snapshot_taken {
                         this.push_undo_snapshot();
                         this.drag_annotation_snapshot_taken = true;
                     }
                     this.annotations[idx].drag_handle(handle, p, ev.modifiers.shift);
-                    this.update_committed();
+                    this.cache_dirty = true;
                     cx.notify();
                     return;
                 }
@@ -1481,7 +1533,7 @@ impl Render for EditorView {
                     && let Some(idx) = this.selected_annotation
                     && idx < this.annotations.len()
                 {
-                    let p = this.to_image_coords(ev.position, image_x);
+                    let p = this.to_image_coords(ev.position);
                     let dx = p.x - last_p.x;
                     let dy = p.y - last_p.y;
                     if dx.abs() > 0.1 || dy.abs() > 0.1 {
@@ -1491,13 +1543,59 @@ impl Render for EditorView {
                         }
                         this.annotations[idx].translate_in_place(dx, dy);
                         this.dragging_annotation = Some(p);
-                        this.update_committed();
+                        this.cache_dirty = true;
                         cx.notify();
                     }
                     return;
                 }
+                if !this.click_through_locked
+                    && this.context_menu_pos.is_none()
+                    && this.active_tool != Some(ToolKind::Eraser)
+                    && this.current_drawing.is_none()
+                {
+                    let p = this.to_image_coords(ev.position);
+                    let next_hover_handle = this
+                        .selected_annotation
+                        .and_then(|idx| this.annotations.get(idx))
+                        .is_some_and(|ann| ann.hit_handle(p, (10.0 / eff).max(10.0)).is_some());
+                    let next_hover_ann = !next_hover_handle
+                        && Annotation::hit_index_for_mode(
+                            &this.annotations,
+                            p,
+                            (10.0 / eff).max(8.0),
+                            this.active_tool.is_some(),
+                        )
+                        .is_some();
+                    let next_hover_edge = if this.active_tool.is_some()
+                        || next_hover_handle
+                        || next_hover_ann
+                    {
+                        None
+                    } else {
+                        hit_test_pin_resize_edge(
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            img_w,
+                            img_h,
+                        )
+                    };
+                    if next_hover_handle != this.hover_handle
+                        || next_hover_ann != this.hover_annotation
+                        || next_hover_edge != this.hover_resize_edge
+                    {
+                        this.hover_handle = next_hover_handle;
+                        this.hover_annotation = next_hover_ann;
+                        this.hover_resize_edge = next_hover_edge;
+                        cx.notify();
+                    }
+                } else if this.hover_resize_edge.take().is_some()
+                    || std::mem::take(&mut this.hover_annotation)
+                    || std::mem::take(&mut this.hover_handle)
+                {
+                    cx.notify();
+                }
                 if this.current_drawing.is_some() {
-                    let p = this.to_image_coords(ev.position, image_x);
+                    let p = this.to_image_coords(ev.position);
                     if let Some(drawing) = &mut this.current_drawing {
                         drawing.update_drawing_constrained(p, ev.modifiers.shift);
                     }
@@ -1516,6 +1614,8 @@ impl Render for EditorView {
                         this.dragging_handle = None;
                         this.dragging_annotation = None;
                         this.drag_annotation_snapshot_taken = false;
+                        // Bake the moved/resized annotation back into `committed_pixmap` in exact z-order.
+                        this.update_committed();
                         cx.notify();
                         return;
                     }
@@ -1527,7 +1627,7 @@ impl Render for EditorView {
                         if this.preferences.auto_deactivate_tool_after_draw
                             && !matches!(
                                 this.active_tool,
-                                Some(ToolKind::Badge | ToolKind::Eraser | ToolKind::Select)
+                                Some(ToolKind::Badge | ToolKind::Eraser)
                             )
                         {
                             this.set_active_tool(None, window);
@@ -1726,6 +1826,11 @@ impl Render for EditorView {
                 }
 
                 match key {
+                    "v" | "V" => {
+                        this.set_active_tool(None, window);
+                        cx.notify();
+                        return;
+                    }
                     "e" | "E" => {
                         this.toolbar_visible = !this.toolbar_visible;
                         this.sync_window_size(window);
@@ -1778,7 +1883,6 @@ impl Render for EditorView {
                 }
 
                 let tool_toggle = match key {
-                    "v" | "V" => Some(ToolKind::Select),
                     "r" | "R" => Some(ToolKind::Rectangle),
                     "o" | "O" => Some(ToolKind::Ellipse),
                     "a" | "A" => Some(ToolKind::Arrow),
@@ -1800,7 +1904,7 @@ impl Render for EditorView {
             .child(
                 div()
                     .absolute()
-                    .left(px(image_x))
+                    .left(px(0.0))
                     .top(px(0.0))
                     .w(px(img_w))
                     .h(px(img_h))
@@ -1835,7 +1939,7 @@ impl Render for EditorView {
                 parent.child(
                     div()
                         .absolute()
-                        .left(px(image_x + 10.0))
+                        .left(px(10.0))
                         .top(px(10.0))
                         .max_w(px((img_w - 130.0).max(160.0)))
                         .px(px(10.0))
@@ -1853,7 +1957,7 @@ impl Render for EditorView {
             })
             // Live inline text input overlay (WYSIWYG transparent frame over canvas)
             .when(self.is_text_typing, |parent| {
-                let x = image_x + (self.text_origin.x + card_x as f32) * eff;
+                let x = (self.text_origin.x + card_x as f32) * eff;
                 let y = (self.text_origin.y + card_y as f32) * eff;
                 // Offset by border (1px) + padding (4px / 2px) so text stays pixel-locked on Enter.
                 parent.child(
@@ -2799,18 +2903,6 @@ impl Render for EditorView {
                         .border_color(t.float_border())
                         .rounded(px(12.0))
                         .shadow(t.card_shadows())
-                        // Select / Move annotations
-                        .child(toolbar_button(
-                            t,
-                            "cursor-move.svg",
-                            active_tool == Some(ToolKind::Select),
-                            false,
-                            ButtonTone::Default,
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_tool(ToolKind::Select, window);
-                                cx.notify();
-                            }),
-                        ))
                         // Group 1: Merged Shapes (Rect/Ellipse/Spotlight) & Connectors
                         .child(toolbar_button(
                             t,
@@ -3549,23 +3641,16 @@ struct PinResizeState {
     start_y: f32,
 }
 
-fn hit_test_pin_resize_edge(
-    x: f32,
-    y: f32,
-    img_x: f32,
-    img_w: f32,
-    img_h: f32,
-) -> Option<PinResizeEdge> {
+fn hit_test_pin_resize_edge(x: f32, y: f32, img_w: f32, img_h: f32) -> Option<PinResizeEdge> {
     if img_w < 16.0 || img_h < 16.0 {
         return None;
     }
-    let rx = x - img_x;
-    if rx < 0.0 || rx > img_w || y < 0.0 || y > img_h {
+    if x < 0.0 || x > img_w || y < 0.0 || y > img_h {
         return None;
     }
     let margin = 8.0_f32.min(img_w * 0.25).min(img_h * 0.25);
-    let on_left = rx <= margin;
-    let on_right = rx >= img_w - margin;
+    let on_left = x <= margin;
+    let on_right = x >= img_w - margin;
     let on_top = y <= margin;
     let on_bottom = y >= img_h - margin;
     match (on_left, on_right, on_top, on_bottom) {
@@ -3640,7 +3725,7 @@ fn is_supported_image_ext(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
             )
         })
 }
@@ -3720,8 +3805,6 @@ mod tests {
                 ToolSettings {
                     stroke_width: Some(stale_width),
                     stroke_color_rgba: Some(PALETTE[4]),
-                    fill_color_rgba: Some(PALETTE[4]),
-                    font_color_rgba: None,
                 },
             );
         }
@@ -3730,7 +3813,6 @@ mod tests {
             ToolSettings {
                 stroke_width: Some(40.0),
                 stroke_color_rgba: Some(PALETTE[2]),
-                ..Default::default()
             },
         );
 
@@ -3742,40 +3824,34 @@ mod tests {
             ToolKind::Line,
             ToolKind::Freehand,
         ] {
-            let (w, c, _) = resolve_tool_defaults(tool, &state);
+            let (w, c) = resolve_tool_defaults(tool, &state);
             assert_eq!(w, expected, "{tool:?} must use unified stroke width");
             assert_eq!(c, PALETTE[4]);
         }
-        let (text_w, text_c, _) = resolve_tool_defaults(ToolKind::Text, &state);
+        let (text_w, text_c) = resolve_tool_defaults(ToolKind::Text, &state);
         assert_eq!(text_w, 40.0);
         assert_eq!(text_c, PALETTE[2]);
     }
 
     #[test]
     fn pin_edge_hit_test_and_proportional_resize_zoom() {
-        // Inside image rect with margin=8 on 200x100 shifted by img_x=50.
+        // Inside 200x100 image rect with margin=8.
+        assert_eq!(hit_test_pin_resize_edge(100.0, 50.0, 200.0, 100.0), None);
+        assert_eq!(hit_test_pin_resize_edge(-10.0, 50.0, 200.0, 100.0), None);
         assert_eq!(
-            hit_test_pin_resize_edge(150.0, 50.0, 50.0, 200.0, 100.0),
-            None
-        );
-        assert_eq!(
-            hit_test_pin_resize_edge(20.0, 50.0, 50.0, 200.0, 100.0),
-            None
-        );
-        assert_eq!(
-            hit_test_pin_resize_edge(52.0, 2.0, 50.0, 200.0, 100.0),
+            hit_test_pin_resize_edge(2.0, 2.0, 200.0, 100.0),
             Some(PinResizeEdge::TopLeft)
         );
         assert_eq!(
-            hit_test_pin_resize_edge(248.0, 98.0, 50.0, 200.0, 100.0),
+            hit_test_pin_resize_edge(198.0, 98.0, 200.0, 100.0),
             Some(PinResizeEdge::BottomRight)
         );
         assert_eq!(
-            hit_test_pin_resize_edge(248.0, 50.0, 50.0, 200.0, 100.0),
+            hit_test_pin_resize_edge(198.0, 50.0, 200.0, 100.0),
             Some(PinResizeEdge::Right)
         );
         assert_eq!(
-            hit_test_pin_resize_edge(150.0, 98.0, 50.0, 200.0, 100.0),
+            hit_test_pin_resize_edge(100.0, 98.0, 200.0, 100.0),
             Some(PinResizeEdge::Bottom)
         );
 

@@ -20,6 +20,7 @@ pub fn pin_document_with_gif(
     edit(
         EditorInput::Document(document),
         None,
+        None,
         debug,
         config,
         true,
@@ -28,16 +29,33 @@ pub fn pin_document_with_gif(
 }
 
 pub fn edit_files(paths: Vec<PathBuf>, debug: bool, config: &Config) -> Result<()> {
-    edit(EditorInput::Files(paths), None, debug, config, false, None)
+    edit(
+        EditorInput::Files(paths),
+        None,
+        None,
+        debug,
+        config,
+        false,
+        None,
+    )
 }
 
 pub fn view_files(paths: Vec<PathBuf>, debug: bool, config: &Config) -> Result<()> {
-    edit(EditorInput::Files(paths), None, debug, config, true, None)
+    edit(
+        EditorInput::Files(paths),
+        None,
+        None,
+        debug,
+        config,
+        true,
+        None,
+    )
 }
 
 pub fn edit_document(document: ImageDocument, debug: bool, config: &Config) -> Result<()> {
     edit(
         EditorInput::Document(document),
+        None,
         None,
         debug,
         config,
@@ -49,12 +67,14 @@ pub fn edit_document(document: ImageDocument, debug: bool, config: &Config) -> R
 pub fn pin_file(
     path: PathBuf,
     target_monitor: Option<&str>,
+    target_pos: Option<(i32, i32)>,
     debug: bool,
     config: &Config,
 ) -> Result<()> {
     edit(
         EditorInput::Files(vec![path]),
         target_monitor,
+        target_pos,
         debug,
         config,
         true,
@@ -65,6 +85,7 @@ pub fn pin_file(
 fn edit(
     input: EditorInput,
     target_monitor: Option<&str>,
+    target_pos: Option<(i32, i32)>,
     debug: bool,
     config: &Config,
     start_pinned: bool,
@@ -79,6 +100,26 @@ fn edit(
                 .and_then(|list| list.into_iter().find(|m| m.name == name))
         })
         .or_else(|| crate::compositor::focused_monitor().ok());
+    #[cfg(target_os = "windows")]
+    let initial_physical_pos = target_pos.and_then(|(lx, ly)| {
+        let m = monitor.as_ref()?;
+        let (phys_x, phys_y, _, _) = crate::windows::display::physical_monitor_rect(&m.name)?;
+        let scale = m.scale.max(0.25);
+        Some((
+            phys_x + (lx as f64 * scale).round() as i32,
+            phys_y + (ly as f64 * scale).round() as i32,
+        ))
+    });
+    #[cfg(not(target_os = "windows"))]
+    let initial_physical_pos = {
+        let _ = target_pos;
+        None
+    };
+    let initial_monitor_logical_origin = if cfg!(target_os = "windows") {
+        monitor.as_ref().map(|m| (m.x as f32, m.y as f32))
+    } else {
+        None
+    };
     let state = hyshot_editor::run(
         input,
         EditorOptions {
@@ -97,6 +138,8 @@ fn edit(
             start_pinned,
             display_scale: monitor.as_ref().map(|m| m.scale as f32),
             screen_size: monitor.as_ref().map(|m| (m.width as f32, m.height as f32)),
+            initial_physical_pos,
+            initial_monitor_logical_origin,
             animated_gif_bytes,
         },
     )?;

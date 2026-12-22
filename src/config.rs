@@ -133,9 +133,10 @@ pub struct RecordConfig {
 
 impl RecordConfig {
     pub fn sanitize(&mut self) {
-        self.format = normalize_record_format(&self.format);
-        self.quality = normalize_record_quality(&self.quality);
-        self.after_save = normalize_record_after_save(&self.after_save);
+        self.format = hyshot_editor::normalize_record_format_key(&self.format).to_string();
+        self.quality = hyshot_editor::normalize_record_quality_key(&self.quality).to_string();
+        self.after_save =
+            hyshot_editor::normalize_record_after_save_key(&self.after_save).to_string();
         self.keys_position =
             hyshot_editor::normalize_record_keys_position_key(&self.keys_position).to_string();
     }
@@ -147,26 +148,6 @@ impl RecordConfig {
             _ => "5 MB",
         }
     }
-}
-
-pub fn normalize_record_format(value: &str) -> String {
-    hyshot_editor::normalize_record_format_key(value).to_string()
-}
-
-pub fn normalize_record_quality(value: &str) -> String {
-    hyshot_editor::normalize_record_quality_key(value).to_string()
-}
-
-pub fn normalize_record_after_save(value: &str) -> String {
-    hyshot_editor::normalize_record_after_save_key(value).to_string()
-}
-
-pub fn normalize_longshot_after_save(value: &str) -> String {
-    hyshot_editor::normalize_longshot_after_save_key(value).to_string()
-}
-
-pub fn normalize_longshot_direction(value: &str) -> String {
-    hyshot_editor::normalize_longshot_direction_key(value).to_string()
 }
 
 impl Default for CaptureConfig {
@@ -422,8 +403,11 @@ impl Config {
             toml::from_str(&content).context("Failed to parse config file. Check TOML syntax.")?;
         config.record.sanitize();
         config.ocr.sanitize();
-        config.longshot.after_save = normalize_longshot_after_save(&config.longshot.after_save);
-        config.longshot.direction = normalize_longshot_direction(&config.longshot.direction);
+        config.longshot.after_save =
+            hyshot_editor::normalize_longshot_after_save_key(&config.longshot.after_save)
+                .to_string();
+        config.longshot.direction =
+            hyshot_editor::normalize_longshot_direction_key(&config.longshot.direction).to_string();
         // Clamp longshot thresholds on load so invalid user edits never fail post-scroll.
         let ls_defaults = LongshotConfig::default();
         config.longshot.fps = config.longshot.fps.clamp(2, 60);

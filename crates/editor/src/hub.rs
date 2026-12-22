@@ -65,10 +65,7 @@ pub struct HubConfig {
     /// "studio" opens this window on plain launch; "tray" keeps Hyshot tray-only.
     pub launch: String,
     pub notification: bool,
-    pub notification_timeout: u32,
     pub file_type: String,
-    pub jpeg_quality: u32,
-    pub png_level: u32,
     pub filename_template: String,
     pub self_timer_seconds: u32,
     pub editor: EditorPreferences,
@@ -141,6 +138,23 @@ pub enum HubAction {
     EditFile(PathBuf),
     PinFile(PathBuf),
     OpenPath(PathBuf),
+}
+
+impl HubAction {
+    /// Actions that run in a detached child or system handler while keeping Studio Hub open.
+    pub fn is_detached(&self) -> bool {
+        matches!(
+            self,
+            Self::EditFile(_)
+                | Self::PinFile(_)
+                | Self::PinClipboard
+                | Self::PinText(_)
+                | Self::GenerateQr(_)
+                | Self::OcrFile(_)
+                | Self::AbortSession(_)
+                | Self::OpenPath(_)
+        )
+    }
 }
 
 pub type SaveConfigCallback = Arc<dyn Fn(&HubConfig) -> Result<()> + Send + Sync>;

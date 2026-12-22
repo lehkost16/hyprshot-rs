@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 pub struct ToolSettings {
     pub stroke_width: Option<f32>,
     pub stroke_color_rgba: Option<[u8; 4]>,
-    pub fill_color_rgba: Option<[u8; 4]>,
-    pub font_color_rgba: Option<[u8; 4]>,
 }
 
 /// Explicit startup preferences, never changed by remembered tool selection.
@@ -131,8 +129,8 @@ pub fn video_poster_path(video_path: &std::path::Path) -> Option<std::path::Path
 
 pub fn normalize_record_quality_key(value: &str) -> &'static str {
     match value.trim().to_ascii_lowercase().as_str() {
-        "low" | "small" | "compact" => "compact",
-        "hi" | "best" | "high" => "high",
+        "compact" => "compact",
+        "high" => "high",
         _ => "balanced",
     }
 }
@@ -160,8 +158,8 @@ pub fn normalize_longshot_after_save_key(value: &str) -> &'static str {
 
 pub fn normalize_longshot_direction_key(value: &str) -> &'static str {
     match value.trim().to_ascii_lowercase().as_str() {
-        "vertical" | "v" => "vertical",
-        "horizontal" | "h" => "horizontal",
+        "vertical" => "vertical",
+        "horizontal" => "horizontal",
         _ => "auto",
     }
 }

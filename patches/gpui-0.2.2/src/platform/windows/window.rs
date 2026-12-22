@@ -68,6 +68,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
+    pub(crate) is_popup: bool,
     pub(crate) is_movable: bool,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) windows_version: WindowsVersion,
@@ -225,6 +226,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            is_popup: context.is_popup,
             is_movable: context.is_movable,
             executor: context.executor.clone(),
             windows_version: context.windows_version,
@@ -343,6 +345,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    is_popup: bool,
     display: WindowsDisplay,
     is_movable: bool,
     min_size: Option<Size<Pixels>>,
@@ -391,8 +394,9 @@ impl WindowsWindow {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW, WINDOW_STYLE(0x0))
+        let is_popup = params.kind == WindowKind::PopUp;
+        let (mut dwexstyle, dwstyle) = if is_popup {
+            (WS_EX_TOOLWINDOW, WS_POPUP)
         } else {
             let mut dwstyle = WS_SYSMENU;
 
@@ -422,6 +426,7 @@ impl WindowsWindow {
             inner: None,
             handle,
             hide_title_bar,
+            is_popup,
             display,
             is_movable: params.is_movable,
             min_size: params.window_min_size,
@@ -553,7 +558,7 @@ impl PlatformWindow for WindowsWindow {
                         bounds.origin.y.0,
                         rect.right - rect.left,
                         rect.bottom - rect.top,
-                        SWP_NOMOVE,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -799,6 +804,25 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.0.state.borrow().is_fullscreen()
+    }
+
+    fn start_window_move(&self) {
+        let hwnd = self.0.hwnd;
+        self.0
+            .executor
+            .spawn(async move {
+                unsafe {
+                    if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                        return;
+                    }
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let lparam = LPARAM(((pt.y as u16 as u32) << 16 | (pt.x as u16 as u32)) as isize);
+                    let _ = ReleaseCapture();
+                    DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), lparam);
+                }
+            })
+            .detach();
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {

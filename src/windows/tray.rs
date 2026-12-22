@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture_session::{self, SessionLock};
 use crate::config::Config;
+use crate::windows::process::CREATE_NO_WINDOW;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HOTKEY_RELOAD_EVENT: &str = "Local\\hyshot-reload-hotkeys\0";
 
 struct EventGuard(HANDLE);

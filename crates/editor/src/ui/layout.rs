@@ -5,8 +5,8 @@ pub const FLOATING_GAP: f32 = 4.0;
 pub const INSPECTOR_GAP: f32 = 8.0;
 pub const TOOLBAR_HEIGHT: f32 = 46.0;
 pub const SECONDARY_TOOLBAR_HEIGHT: f32 = 40.0;
-// Compact bar: 7 grouped tools (Select/Shapes/Connectors/Pen/Mosaic/Text/Badge) + history + Save/Copy CTAs
-pub const PRIMARY_TOOLBAR_WIDTH: f32 = 538.0;
+// Compact bar: 6 grouped tools (Shapes/Connectors/Pen/Mosaic/Text/Badge) + history + Save/Copy CTAs
+pub const PRIMARY_TOOLBAR_WIDTH: f32 = 500.0;
 pub const BEAUTIFY_INSPECTOR_WIDTH: f32 = 264.0;
 pub const BEAUTIFY_INSPECTOR_MIN_HEIGHT: f32 = 444.0;
 
@@ -14,7 +14,6 @@ pub const BEAUTIFY_INSPECTOR_MIN_HEIGHT: f32 = 444.0;
 pub struct DockLayout {
     pub window_width: f32,
     pub window_height: f32,
-    pub image_x: f32,
     pub primary_width: f32,
     pub primary_height: f32,
     pub primary_x: f32,
@@ -102,16 +101,14 @@ pub fn dock_layout_with_inspector(
 ) -> DockLayout {
     let primary_width = PRIMARY_TOOLBAR_WIDTH;
     let max_toolbar_width = primary_width.max(secondary_width);
-    let primary_visible = expanded;
+    // Automatic size constraints hide the bottom bars without altering the user's expanded preference.
+    let fits = img_w >= max_toolbar_width + FLOATING_MARGIN * 2.0
+        && img_h >= TOOLBAR_HEIGHT + FLOATING_MARGIN * 2.0;
+    let primary_visible = expanded && fits;
     let secondary_visible = primary_visible && secondary_width > 0.0;
     let inspector_visible = primary_visible && inspector_width > 0.0;
 
-    let stage_width = if primary_visible {
-        img_w.max(max_toolbar_width + FLOATING_MARGIN * 2.0)
-    } else {
-        img_w
-    };
-    let image_x = ((stage_width - img_w) * 0.5).floor().max(0.0);
+    let stage_width = img_w;
     let primary_y = img_h + FLOATING_MARGIN;
     let secondary_y = primary_y + TOOLBAR_HEIGHT + FLOATING_GAP;
 
@@ -139,17 +136,9 @@ pub fn dock_layout_with_inspector(
         stage_height
     };
 
-    // Align toolbars centered when image is narrow, or bottom-right of the stage on wider captures.
-    let primary_x = if img_w < max_toolbar_width + FLOATING_MARGIN * 2.0 {
-        ((stage_width - primary_width) * 0.5).floor().max(0.0)
-    } else {
-        (stage_width - (FLOATING_MARGIN + primary_width)).max(0.0)
-    };
-    let secondary_x = if img_w < max_toolbar_width + FLOATING_MARGIN * 2.0 {
-        ((stage_width - secondary_width) * 0.5).floor().max(0.0)
-    } else {
-        (stage_width - (FLOATING_MARGIN + secondary_width)).max(0.0)
-    };
+    // When visible, `fits` guarantees `img_w` accommodates both toolbars, so always align bottom-right.
+    let primary_x = (stage_width - (FLOATING_MARGIN + primary_width)).max(0.0);
+    let secondary_x = (stage_width - (FLOATING_MARGIN + secondary_width)).max(0.0);
 
     let inspector_x = stage_width + INSPECTOR_GAP;
     let inspector_y = FLOATING_MARGIN;
@@ -162,7 +151,6 @@ pub fn dock_layout_with_inspector(
     DockLayout {
         window_width,
         window_height,
-        image_x,
         primary_width,
         primary_height: TOOLBAR_HEIGHT,
         primary_x,
@@ -226,7 +214,6 @@ mod tests {
     fn dock_aligns_to_bottom_right_on_wide_images() {
         let dock = dock_layout(900.0, 500.0, 420.0, true);
         assert_eq!(dock.window_width, 900.0);
-        assert_eq!(dock.image_x, 0.0);
         assert_eq!(
             dock.primary_x + dock.primary_width,
             dock.window_width - FLOATING_MARGIN
@@ -239,12 +226,36 @@ mod tests {
     }
 
     #[test]
-    fn dock_keeps_toolbar_visible_and_centers_small_images() {
-        let dock = dock_layout(200.0, 120.0, 300.0, true);
-        assert!(dock.primary_visible);
-        assert!(dock.secondary_visible);
-        assert!(dock.window_width >= PRIMARY_TOOLBAR_WIDTH + FLOATING_MARGIN * 2.0);
-        assert!(dock.image_x > 0.0);
+    fn small_windows_hide_every_bottom_control_and_restore_by_preference() {
+        let min_w = PRIMARY_TOOLBAR_WIDTH + FLOATING_MARGIN * 2.0;
+        let min_h = TOOLBAR_HEIGHT + FLOATING_MARGIN * 2.0;
+        for (w, h) in [
+            (1.0, 1.0),
+            (200.0, 120.0),
+            (min_w - 1.0, 500.0),
+            (900.0, min_h - 1.0),
+        ] {
+            let dock = dock_layout_with_inspector(w, h, 300.0, BEAUTIFY_INSPECTOR_WIDTH, true);
+            assert!(!dock.primary_visible, "{w}x{h} should hide primary toolbar");
+            assert!(
+                !dock.secondary_visible,
+                "{w}x{h} should hide secondary toolbar"
+            );
+            assert!(!dock.inspector_visible, "{w}x{h} should hide inspector");
+            assert_eq!((dock.window_width, dock.window_height), (w, h));
+        }
+
+        let fit = dock_layout(min_w, min_h, 300.0, true);
+        assert!(fit.primary_visible);
+        assert!(fit.secondary_visible);
+
+        let collapsed = dock_layout(min_w, min_h, 300.0, false);
+        assert!(!collapsed.primary_visible);
+        assert!(!collapsed.secondary_visible);
+        assert_eq!(
+            (collapsed.window_width, collapsed.window_height),
+            (min_w, min_h)
+        );
     }
 
     #[test]
@@ -265,7 +276,6 @@ mod tests {
     fn dock_layout_places_beautify_inspector_right_of_stage() {
         let dock = dock_layout_with_inspector(800.0, 320.0, 0.0, BEAUTIFY_INSPECTOR_WIDTH, true);
         assert!(dock.inspector_visible);
-        assert_eq!(dock.image_x, 0.0);
         assert!(dock.inspector_x >= 800.0);
         assert!(dock.window_width > 800.0 + BEAUTIFY_INSPECTOR_WIDTH);
         assert!(dock.window_height >= BEAUTIFY_INSPECTOR_MIN_HEIGHT);

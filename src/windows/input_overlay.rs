@@ -104,6 +104,16 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
     let phys_h = ((logical_h as f32) * scale).round().max(1.0) as u32;
     let origin_x = options.x as f32;
     let origin_y = options.y as f32;
+    let phys_origin = crate::windows::display::physical_monitor_rect(&options.monitor).map(
+        |(px_x, px_y, _, _)| {
+            (
+                px_x,
+                px_y,
+                options.x - options.output_x,
+                options.y - options.output_y,
+            )
+        },
+    );
 
     let tracker = Arc::new(Mutex::new(InputStateTracker::new_with_bounds(
         options.position,
@@ -132,8 +142,17 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
             let has_pt = unsafe { GetCursorPos(&raw mut pt) } != 0;
             if let Ok(mut tr) = poll_tracker.lock() {
                 if has_pt {
-                    let lx = (pt.x as f32 / scale) - origin_x;
-                    let ly = (pt.y as f32 / scale) - origin_y;
+                    let (lx, ly) = if let Some((mon_px, mon_py, local_x, local_y)) = phys_origin {
+                        (
+                            (pt.x - mon_px) as f32 / scale - local_x as f32,
+                            (pt.y - mon_py) as f32 / scale - local_y as f32,
+                        )
+                    } else {
+                        (
+                            (pt.x as f32 / scale) - origin_x,
+                            (pt.y as f32 / scale) - origin_y,
+                        )
+                    };
                     tr.handle(InputSignal::CursorMove { x: lx, y: ly }, now);
                 }
                 for (idx, &(vk, evdev)) in VK_TO_EVDEV.iter().enumerate() {
@@ -176,8 +195,22 @@ pub fn run_input_overlay(options: InputOverlayOptions) -> Result<()> {
             point(px(options.x as f32), px(options.y as f32)),
             size(px(logical_w as f32), px(logical_h as f32)),
         );
+        let display_id = cx
+            .displays()
+            .into_iter()
+            .find(|d| {
+                let b = d.bounds();
+                let cx_pt = options.x as f32 + logical_w as f32 * 0.5;
+                let cy_pt = options.y as f32 + logical_h as f32 * 0.5;
+                cx_pt >= f32::from(b.origin.x)
+                    && cx_pt < f32::from(b.origin.x + b.size.width)
+                    && cy_pt >= f32::from(b.origin.y)
+                    && cy_pt < f32::from(b.origin.y + b.size.height)
+            })
+            .map(|d| d.id());
         let _ = cx.open_window(
             WindowOptions {
+                display_id,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(logical_w as f32), px(logical_h as f32))),
                 app_id: Some("hyshot".into()),

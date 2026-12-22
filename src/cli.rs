@@ -48,6 +48,10 @@ pub enum Subcommands {
         text: Option<String>,
         #[arg(long, hide = true)]
         monitor: Option<String>,
+        #[arg(long, hide = true, allow_negative_numbers = true)]
+        x: Option<i32>,
+        #[arg(long, hide = true, allow_negative_numbers = true)]
+        y: Option<i32>,
     },
     #[command(about = "Open images in the built-in annotation window")]
     Edit {

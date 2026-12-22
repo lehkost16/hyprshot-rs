@@ -15,8 +15,10 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::compositor::MonitorInfo;
@@ -194,11 +196,61 @@ pub(crate) fn focused_monitor(monitors: &[MonitorInfo]) -> Option<MonitorInfo> {
     monitors.first().cloned()
 }
 
-pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+#[derive(Clone, Debug)]
+pub(crate) struct WindowHwndInfo {
+    pub hwnd: isize,
+    pub phys_rect: (i32, i32, i32, i32),
+    pub class_name: String,
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn is_ignored_shell_or_overlay_window(hwnd: HWND, class_name: &str) -> bool {
+    if matches!(
+        class_name,
+        "Progman" | "WorkerW" | "EdgeUiInputTopWndClass" | "Shell_InputSwitchTopLevelWindow"
+    ) || class_name.starts_with("komoborder")
+    {
+        return true;
+    }
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    // Non-activatable tool windows (e.g. tiling WM focus borders, HUD overlays) must not
+    // occlude the real application window behind them.
+    if (ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_TOOLWINDOW) != 0 {
+        return true;
+    }
+    if (ex & WS_EX_LAYERED) != 0 {
+        // Click-through layered overlays (e.g. HUDs, borders) never block underlying app windows.
+        if (ex & WS_EX_TRANSPARENT) != 0 {
+            return true;
+        }
+        let mut alpha: u8 = 255;
+        let mut flags: u32 = 0;
+        let ok = unsafe {
+            GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &raw mut alpha, &raw mut flags)
+        };
+        if ok != 0 && (flags & LWA_ALPHA) != 0 && alpha == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn enumerate_visible_windows(
+    monitors: &[MonitorInfo],
+) -> (HashMap<String, Vec<WindowCandidate>>, Vec<WindowHwndInfo>) {
     struct Ctx<'a> {
         monitors: &'a [MonitorInfo],
         self_pid: u32,
-        out: HashMap<String, Vec<WindowCandidate>>,
+        candidates: HashMap<String, Vec<WindowCandidate>>,
+        hwnds: Vec<WindowHwndInfo>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -221,6 +273,10 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
             )
         };
         if cloaked_ok == 0 && cloaked != 0 {
+            return 1;
+        }
+        let class_name = window_class_name(hwnd);
+        if is_ignored_shell_or_overlay_window(hwnd, &class_name) {
             return 1;
         }
         let mut rect = RECT {
@@ -257,7 +313,12 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
             return 1;
         };
         let title = window_title(hwnd);
-        ctx.out
+        ctx.hwnds.push(WindowHwndInfo {
+            hwnd: hwnd as isize,
+            phys_rect: (rect.left, rect.top, rect.right, rect.bottom),
+            class_name,
+        });
+        ctx.candidates
             .entry(mon.name.clone())
             .or_default()
             .push(WindowCandidate {
@@ -278,12 +339,103 @@ pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec
     let mut ctx = Ctx {
         monitors,
         self_pid: std::process::id(),
-        out: HashMap::new(),
+        candidates: HashMap::new(),
+        hwnds: Vec::new(),
     };
     unsafe {
         EnumWindows(Some(enum_cb), (&raw mut ctx) as LPARAM);
     }
+    (ctx.candidates, ctx.hwnds)
+}
+
+pub(crate) fn window_candidates(monitors: &[MonitorInfo]) -> HashMap<String, Vec<WindowCandidate>> {
+    enumerate_visible_windows(monitors).0
+}
+
+pub(crate) fn top_level_window_hwnds(monitors: &[MonitorInfo]) -> Vec<WindowHwndInfo> {
+    enumerate_visible_windows(monitors).1
+}
+
+/// Finds Chromium/Electron/Helium render host child HWNDs inside a top-level window.
+pub(crate) fn find_chromium_render_hwnds(parent: isize) -> Vec<isize> {
+    struct Ctx {
+        out: Vec<isize>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let cls = window_class_name(hwnd);
+        if cls == "Chrome_RenderWidgetHostHWND" || cls == "LegacyRenderWidgetHostHWND" {
+            ctx.out.push(hwnd as isize);
+        }
+        1
+    }
+    let mut ctx = Ctx { out: Vec::new() };
+    unsafe {
+        EnumChildWindows(parent as HWND, Some(cb), (&raw mut ctx) as LPARAM);
+    }
     ctx.out
+}
+
+/// Finds the best visible child HWND inside `parent` containing physical screen point `(px, py)`.
+/// Explicitly skips Chromium's GPU-only `Intermediate D3D Window` so web-content hit-tests land
+/// directly on `Chrome_RenderWidgetHostHWND`.
+pub(crate) fn find_deepest_child_hwnd_at(parent: isize, px: i32, py: i32) -> Option<isize> {
+    struct Ctx {
+        px: i32,
+        py: i32,
+        best_chromium: Option<(i64, isize)>,
+        best_other: Option<(i64, isize)>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+            return 1;
+        }
+        if ctx.px < rect.left || ctx.px >= rect.right || ctx.py < rect.top || ctx.py >= rect.bottom
+        {
+            return 1;
+        }
+        let w = (rect.right - rect.left).max(0) as i64;
+        let h = (rect.bottom - rect.top).max(0) as i64;
+        if w < 12 || h < 12 {
+            return 1;
+        }
+        let cls = window_class_name(hwnd);
+        if cls == "Intermediate D3D Window" {
+            return 1;
+        }
+        let area = w * h;
+        if cls == "Chrome_RenderWidgetHostHWND" || cls == "LegacyRenderWidgetHostHWND" {
+            if ctx.best_chromium.is_none_or(|(ba, _)| area <= ba) {
+                ctx.best_chromium = Some((area, hwnd as isize));
+            }
+        } else if ctx.best_other.is_none_or(|(ba, _)| area <= ba) {
+            ctx.best_other = Some((area, hwnd as isize));
+        }
+        1
+    }
+    let mut ctx = Ctx {
+        px,
+        py,
+        best_chromium: None,
+        best_other: None,
+    };
+    unsafe {
+        EnumChildWindows(parent as HWND, Some(cb), (&raw mut ctx) as LPARAM);
+    }
+    ctx.best_chromium.or(ctx.best_other).map(|(_, hwnd)| hwnd)
 }
 
 fn window_title(hwnd: HWND) -> String {

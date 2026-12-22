@@ -362,8 +362,10 @@ fn apply_and_persist_capture_prefs(
     cfg.record.after_save = updated.record_after_save.clone();
     cfg.record.sanitize();
     cfg.longshot.fps = hyshot_editor::effective_longshot_fps(updated.longshot_fps);
-    cfg.longshot.after_save = config::normalize_longshot_after_save(&updated.longshot_after_save);
-    cfg.longshot.direction = config::normalize_longshot_direction(&updated.longshot_direction);
+    cfg.longshot.after_save =
+        hyshot_editor::normalize_longshot_after_save_key(&updated.longshot_after_save).to_string();
+    cfg.longshot.direction =
+        hyshot_editor::normalize_longshot_direction_key(&updated.longshot_direction).to_string();
     if let Err(err) = cfg.save() {
         eprintln!("Warning: failed to persist inline capture preferences: {err:#}");
     }
@@ -374,11 +376,12 @@ pub fn run_pin(
     image_path: Option<PathBuf>,
     text: Option<String>,
     target_monitor: Option<&str>,
+    target_pos: Option<(i32, i32)>,
     debug: bool,
     config: &Config,
 ) -> Result<()> {
     if let Some(path) = image_path {
-        return workflow::pin_file(path, target_monitor, debug, config);
+        return workflow::pin_file(path, target_monitor, target_pos, debug, config);
     }
 
     if let Some(text) = text {
@@ -536,6 +539,10 @@ fn capture_session_monitors() -> Result<(
             continue;
         };
         let monitor_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
+        #[cfg(target_os = "windows")]
+        let physical_bounds = crate::windows::display::physical_monitor_rect(&monitor.name);
+        #[cfg(not(target_os = "windows"))]
+        let physical_bounds = None;
         overlays.push(CaptureMonitorOverlay {
             name: monitor.name.clone(),
             background: Arc::new(background),
@@ -543,6 +550,7 @@ fn capture_session_monitors() -> Result<(
             monitor_y: monitor.y,
             logical_width: monitor.width as f32,
             logical_height: monitor.height as f32,
+            physical_bounds,
             window_candidates: monitor_candidates,
         });
     }

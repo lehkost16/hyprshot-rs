@@ -46,15 +46,6 @@ pub fn profile_error(prev: &[Profile], cur: &[Profile], step: usize) -> f32 {
     total as f32 / (count as f32 * PROFILE_BINS as f32)
 }
 
-/// Maximum per-bin absolute difference between two line profiles.
-pub fn line_profile_max_diff(a: &Profile, b: &Profile) -> u8 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| x.abs_diff(y))
-        .max()
-        .unwrap_or(0)
-}
-
 fn hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut hash = bytes.len() as u64;

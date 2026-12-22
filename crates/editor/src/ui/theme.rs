@@ -9,36 +9,16 @@ use std::path::PathBuf;
 pub const BG_CANVAS: u32 = 0xF7F6F2;
 pub const BG_SIDEBAR: u32 = 0xF1EFEA;
 pub const BG_SURFACE: u32 = 0xFFFFFF;
-pub const BG_FLOAT: u32 = 0xFFFFFF;
-pub const BG_SURFACE_ELEVATED: u32 = 0xEFECE6;
-pub const BG_SURFACE_HOVER: u32 = 0xE6E3DC;
 pub const BG_INPUT: u32 = 0xEBE9E2;
-pub const BG_MAT: u32 = 0xECE8DF;
-
-pub const BORDER_SUBTLE: u32 = 0xE4E2DC;
-pub const BORDER_DEFAULT: u32 = 0xD5D2CA;
-pub const BORDER_STRONG: u32 = 0xBBB8AE;
-pub const BORDER_FLOAT: u32 = 0xD3D0C8;
 
 pub const TEXT_PRIMARY: u32 = 0x18191C;
 pub const TEXT_SECONDARY: u32 = 0x4E5056;
 pub const TEXT_MUTED: u32 = 0x76787E;
-pub const ICON_DISABLED: u32 = 0x9CA3AFAA;
 
 pub const ACCENT_BLUE: u32 = 0x1D63B8;
-pub const ACCENT_BLUE_BG: u32 = 0xECF2FA;
-pub const ACCENT_BLUE_BORDER: u32 = 0xBED3EE;
-
 pub const ACCENT_TEAL: u32 = 0x168A7B;
-pub const ACCENT_TEAL_BG: u32 = 0xE9F6F3;
-
 pub const ACCENT_ROSE: u32 = 0xC94A4A;
-pub const ACCENT_ROSE_BG: u32 = 0xFCF0F0;
-pub const ACCENT_ROSE_BORDER: u32 = 0xF2C6C6;
-
 pub const ACCENT_EMERALD: u32 = 0x2A8C64;
-pub const ACCENT_EMERALD_BG: u32 = 0xECF7F2;
-pub const ACCENT_EMERALD_BORDER: u32 = 0xB8E0CE;
 
 /// Desktop-adaptive palette loaded from GTK CSS (`noctalia.css` / `gtk.css`) with
 /// automatic light/dark luminance derivation so Studio and OCR windows match
@@ -50,13 +30,7 @@ pub struct StudioTheme {
     pub bg_canvas: u32,
     pub bg_sidebar: u32,
     pub bg_surface: u32,
-    pub bg_surface_elevated: u32,
-    pub bg_surface_hover: u32,
     pub bg_input: u32,
-    pub bg_mat: u32,
-    pub border_subtle: u32,
-    pub border_default: u32,
-    pub border_strong: u32,
     pub text_primary: u32,
     pub text_secondary: u32,
     pub text_muted: u32,
@@ -64,7 +38,6 @@ pub struct StudioTheme {
     pub accent_fg: u32,
     pub accent_bg: u32,
     pub accent_border: u32,
-    pub accent_hover_bg: u32,
     pub danger: u32,
     pub danger_bg: u32,
     pub danger_border: u32,
@@ -72,14 +45,8 @@ pub struct StudioTheme {
     pub success_bg: u32,
     pub success_border: u32,
     pub teal: u32,
-    pub teal_bg: u32,
-    pub teal_border: u32,
     pub violet: u32,
-    pub violet_bg: u32,
-    pub violet_border: u32,
     pub amber: u32,
-    pub amber_bg: u32,
-    pub amber_border: u32,
     /// Desktop UI scale in percent (`100..=130`) derived from GTK `gtk-font-name` / DPI.
     pub ui_scale_pct: u16,
 }
@@ -276,13 +243,7 @@ impl StudioTheme {
             bg_canvas: canvas,
             bg_sidebar: sidebar,
             bg_surface: surface,
-            bg_surface_elevated: mix_rgb(canvas, text_primary, 0.03),
-            bg_surface_hover: mix_rgb(canvas, text_primary, 0.08),
             bg_input: mix_rgb(canvas, text_primary, 0.055),
-            bg_mat: mix_rgb(canvas, text_primary, 0.045),
-            border_subtle: mix_rgb(canvas, text_primary, 0.09),
-            border_default: mix_rgb(canvas, text_primary, 0.16),
-            border_strong: mix_rgb(canvas, text_primary, 0.28),
             text_primary,
             text_secondary: mix_rgb(text_primary, canvas, 0.24),
             text_muted: mix_rgb(text_primary, canvas, 0.48),
@@ -290,7 +251,6 @@ impl StudioTheme {
             accent_fg,
             accent_bg: mix_rgb(surface, accent, 0.09),
             accent_border: mix_rgb(surface, accent, 0.30),
-            accent_hover_bg: mix_rgb(surface, accent, 0.16),
             danger,
             danger_bg: mix_rgb(surface, danger, 0.09),
             danger_border: mix_rgb(surface, danger, 0.30),
@@ -298,14 +258,8 @@ impl StudioTheme {
             success_bg: mix_rgb(surface, success, 0.10),
             success_border: mix_rgb(surface, success, 0.30),
             teal,
-            teal_bg: mix_rgb(surface, teal, 0.10),
-            teal_border: mix_rgb(surface, teal, 0.30),
             violet,
-            violet_bg: mix_rgb(surface, violet, 0.09),
-            violet_border: mix_rgb(surface, violet, 0.28),
             amber,
-            amber_bg: mix_rgb(surface, amber, 0.10),
-            amber_border: mix_rgb(surface, amber, 0.30),
             ui_scale_pct: 100,
         }
     }
@@ -331,13 +285,7 @@ impl StudioTheme {
             bg_canvas: canvas,
             bg_sidebar: sidebar,
             bg_surface: surface,
-            bg_surface_elevated: mix_rgb(canvas, 0xFFFFFF, 0.10),
-            bg_surface_hover: mix_rgb(canvas, 0xFFFFFF, 0.13),
             bg_input: mix_rgb(canvas, 0x000000, 0.22),
-            bg_mat: mix_rgb(canvas, 0x000000, 0.28),
-            border_subtle: mix_rgb(canvas, 0xFFFFFF, 0.10),
-            border_default: mix_rgb(canvas, 0xFFFFFF, 0.18),
-            border_strong: mix_rgb(canvas, 0xFFFFFF, 0.32),
             text_primary,
             text_secondary: mix_rgb(text_primary, canvas, 0.22),
             text_muted: mix_rgb(text_primary, canvas, 0.45),
@@ -345,7 +293,6 @@ impl StudioTheme {
             accent_fg,
             accent_bg: mix_rgb(surface, accent, 0.16),
             accent_border: mix_rgb(surface, accent, 0.42),
-            accent_hover_bg: mix_rgb(surface, accent, 0.24),
             danger,
             danger_bg: mix_rgb(surface, danger, 0.16),
             danger_border: mix_rgb(surface, danger, 0.42),
@@ -353,14 +300,8 @@ impl StudioTheme {
             success_bg: mix_rgb(surface, success, 0.15),
             success_border: mix_rgb(surface, success, 0.40),
             teal,
-            teal_bg: mix_rgb(surface, teal, 0.15),
-            teal_border: mix_rgb(surface, teal, 0.40),
             violet,
-            violet_bg: mix_rgb(surface, violet, 0.15),
-            violet_border: mix_rgb(surface, violet, 0.40),
             amber,
-            amber_bg: mix_rgb(surface, amber, 0.15),
-            amber_border: mix_rgb(surface, amber, 0.40),
             ui_scale_pct: 100,
         }
     }
@@ -405,10 +346,6 @@ impl StudioTheme {
         }
     }
 
-    pub fn nav_selected_bg(&self) -> Hsla {
-        with_alpha(self.accent, if self.is_dark { 0.22 } else { 0.12 })
-    }
-
     pub fn segmented_pill_bg(&self) -> Hsla {
         if self.is_dark {
             hsla(0.0, 0.0, 1.0, 0.15)
@@ -446,14 +383,6 @@ impl StudioTheme {
             hsla(0.0, 0.0, 1.0, 0.14)
         } else {
             hsla(0.0, 0.0, 0.0, 0.12)
-        }
-    }
-
-    pub fn capsule_fill(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 0.10, 0.82)
-        } else {
-            hsla(0.0, 0.0, 1.0, 0.88)
         }
     }
 
@@ -678,15 +607,6 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-pub fn card_shadow() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: hsla(0.61, 0.30, 0.12, 0.05),
-        offset: point(px(0.0), px(1.0)),
-        blur_radius: px(3.0),
-        spread_radius: px(0.0),
-    }]
-}
-
 // Layered soft shadow lifts white floating bars off both light and dark screens without harsh outlines.
 pub fn float_shadows() -> Vec<BoxShadow> {
     vec![
@@ -703,10 +623,6 @@ pub fn float_shadows() -> Vec<BoxShadow> {
             spread_radius: px(-2.0),
         },
     ]
-}
-
-pub fn color_alpha(hex_rgba: u32) -> Rgba {
-    rgba(hex_rgba)
 }
 
 pub fn rgba_u8(c: [u8; 4]) -> Rgba {

@@ -95,7 +95,7 @@ pub fn run(mut args: Args) -> Result<()> {
                     #[cfg(target_os = "windows")]
                     {
                         use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
+                        cmd.creation_flags(crate::windows::process::CREATE_NO_WINDOW);
                     }
                     let _ = cmd.spawn();
                 }
@@ -110,7 +110,7 @@ pub fn run(mut args: Args) -> Result<()> {
                     #[cfg(target_os = "windows")]
                     {
                         use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
+                        cmd.creation_flags(crate::windows::process::CREATE_NO_WINDOW);
                     }
                     let _ = cmd.spawn();
                 }
@@ -279,7 +279,9 @@ pub fn run(mut args: Args) -> Result<()> {
             image,
             text,
             monitor,
-        } => capture_studio::run_pin(image, text, monitor.as_deref(), debug, &config),
+            x,
+            y,
+        } => capture_studio::run_pin(image, text, monitor.as_deref(), x.zip(y), debug, &config),
         Subcommands::Edit { images } => workflow::edit_files(images, debug, &config),
         Subcommands::Color => {
             capture_studio::run_smart_capture(CaptureMode::ColorPicker, debug, &config)
@@ -318,7 +320,8 @@ pub fn run(mut args: Args) -> Result<()> {
                 .transpose()?;
             let mut effective_cfg = config.clone();
             if let Some(dir) = direction.as_deref() {
-                effective_cfg.longshot.direction = config::normalize_longshot_direction(dir);
+                effective_cfg.longshot.direction =
+                    hyshot_editor::normalize_longshot_direction_key(dir).to_string();
             }
             longshot::handle_longshot(debug, &effective_cfg, preselected)
         }

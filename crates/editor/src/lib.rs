@@ -35,6 +35,22 @@ pub mod window_ext {
         crate::windows::window_ext::configure_capture_overlay(_window);
     }
 
+    pub fn position_capture_overlay_cloaked(
+        _window: &Window,
+        _physical_bounds: Option<(i32, i32, i32, i32)>,
+    ) {
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::position_capture_overlay_cloaked(_window, _physical_bounds);
+    }
+
+    pub fn reveal_capture_overlay(
+        _window: &Window,
+        _physical_bounds: Option<(i32, i32, i32, i32)>,
+    ) {
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::reveal_capture_overlay(_window, _physical_bounds);
+    }
+
     pub fn configure_floating_window(_window: &Window) {
         #[cfg(target_os = "macos")]
         crate::macos::window_ext::configure_floating_window(_window);
@@ -42,11 +58,23 @@ pub mod window_ext {
         crate::windows::window_ext::configure_floating_window(_window);
     }
 
+    pub fn position_floating_window_physical(_window: &Window, _x: i32, _y: i32, _w: i32, _h: i32) {
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::position_floating_window_physical(_window, _x, _y, _w, _h);
+    }
+
     pub fn set_click_through(_window: &Window, _ignore: bool) {
         #[cfg(target_os = "macos")]
         crate::macos::window_ext::set_click_through(_window, _ignore);
         #[cfg(target_os = "windows")]
         crate::windows::window_ext::set_click_through(_window, _ignore);
+    }
+
+    pub fn set_input_region(_window: &Window, _rects: Option<&[gpui::Bounds<gpui::Pixels>]>) {
+        #[cfg(target_os = "windows")]
+        crate::windows::window_ext::set_input_region(_window, _rects);
+        #[cfg(not(target_os = "windows"))]
+        _window.set_input_region(_rects);
     }
 }
 
@@ -105,6 +133,8 @@ pub struct EditorOptions {
     pub start_pinned: bool,
     pub display_scale: Option<f32>,
     pub screen_size: Option<(f32, f32)>,
+    pub initial_physical_pos: Option<(i32, i32)>,
+    pub initial_monitor_logical_origin: Option<(f32, f32)>,
     pub animated_gif_bytes: Option<Vec<u8>>,
 }
 
@@ -132,7 +162,11 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
 
     let source_path = match doc.source() {
         hyshot_core::ImageSource::File(p) | hyshot_core::ImageSource::Stitched(p)
-            if p.is_file() && !p.to_string_lossy().contains("/hyshot/handoff/") =>
+            if p.is_file()
+                && !p
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/hyshot/handoff/") =>
         {
             Some(p.clone())
         }
@@ -186,24 +220,48 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
 
         let (fitted_w, fitted_h, fit_scale) =
             fit_image_to_screen(logical_img_w, logical_img_h, screen_size.0, screen_size.1);
-        let initial_tool = if start_pinned {
-            None
-        } else {
-            annotations::ToolKind::from_config_value(&preferences.active_tool)
-                .map(annotations::normalize_ui_tool)
-        };
+        // Match EditorView defaulting to drag/move mode until the user picks an annotation tool.
+        let initial_tool = None;
         let initial_sec_w = ui::layout::secondary_toolbar_width_for_tool(initial_tool);
         let dock = dock_layout(fitted_w, fitted_h, initial_sec_w, !start_pinned);
 
-        let screen_bounds = Bounds::centered(
-            None,
-            size(px(dock.window_width), px(dock.window_height)),
-            cx,
+        let initial_physical_pos = options.initial_physical_pos;
+        let initial_monitor_origin = options.initial_monitor_logical_origin;
+        let display_id = initial_monitor_origin.and_then(|(ox, oy)| {
+            capture_ui::resolve_display_id(
+                &cx.displays(),
+                "",
+                Some((ox, oy, screen_size.0, screen_size.1)),
+            )
+        });
+        let screen_bounds = if let Some((ox, oy)) = initial_monitor_origin {
+            Bounds::new(
+                gpui::point(
+                    px(ox + ((screen_size.0 - dock.window_width) * 0.5).max(0.0)),
+                    px(oy + ((screen_size.1 - dock.window_height) * 0.5).max(0.0)),
+                ),
+                size(px(dock.window_width), px(dock.window_height)),
+            )
+        } else {
+            Bounds::centered(
+                display_id,
+                size(px(dock.window_width), px(dock.window_height)),
+                cx,
+            )
+        };
+        let initial_phys_size = (
+            (dock.window_width as f64 * display_scale as f64)
+                .round()
+                .max(1.0) as i32,
+            (dock.window_height as f64 * display_scale as f64)
+                .round()
+                .max(1.0) as i32,
         );
 
         let final_tool_state_ref = final_tool_state.clone();
         let _ = cx.open_window(
             WindowOptions {
+                display_id,
                 window_bounds: Some(WindowBounds::Windowed(screen_bounds)),
                 // Local GPUI Wayland patch uses window_min_size for initial toplevel size.
                 window_min_size: Some(size(px(dock.window_width), px(dock.window_height))),
@@ -218,6 +276,17 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
             |window, cx| {
                 if start_pinned {
                     window_ext::configure_floating_window(window);
+                    if let Some((px_x, px_y)) = initial_physical_pos {
+                        window_ext::position_floating_window_physical(
+                            window,
+                            px_x,
+                            px_y,
+                            initial_phys_size.0,
+                            initial_phys_size.1,
+                        );
+                    }
+                    #[cfg(target_os = "windows")]
+                    window.activate_window();
                 }
                 cx.new(|cx| {
                     let mut view = EditorView::new(

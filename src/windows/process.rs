@@ -10,6 +10,8 @@ use windows_sys::Win32::System::Threading::{
     SetEvent, TerminateProcess, WaitForSingleObject,
 };
 
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pid: u32,

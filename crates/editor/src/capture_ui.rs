@@ -1,7 +1,6 @@
 use crate::annotations::{
-    Annotation, AnnotationHandle, ArrowStyle, PALETTE, SpotlightShape, TextStyle, ToolGroupState,
-    ToolKind, normalize_ui_tool, resolve_tool_defaults, tool_display_label, tool_shows_size_picker,
-    tool_size_spec,
+    Annotation, AnnotationHandle, ArrowStyle, PALETTE, ToolGroupState, ToolKind,
+    resolve_tool_defaults, tool_display_label, tool_shows_size_picker, tool_size_spec,
 };
 use crate::assets::EditorAssets;
 use crate::config::{
@@ -191,6 +190,8 @@ pub struct CaptureMonitorOverlay {
     pub monitor_y: i32,
     pub logical_width: f32,
     pub logical_height: f32,
+    /// Exact physical Win32 virtual-screen rect `(x, y, w, h)` for zero-rounding 1:1 overlay sizing.
+    pub physical_bounds: Option<(i32, i32, i32, i32)>,
     pub window_candidates: Vec<WindowCandidate>,
 }
 
@@ -440,7 +441,18 @@ pub fn run_capture_overlay(
             let tool_state = options.tool_state.clone();
             let prefs = options.prefs.clone();
             let snap_hit_provider = options.snap_hit_provider.clone();
+            let physical_bounds = monitor.physical_bounds;
             let session_for_view = session.clone();
+
+            let (kind, show) = if cfg!(target_os = "windows") {
+                // On Windows, keep `WindowBounds::Fullscreen` so GPUI's `WM_NCCALCSIZE` sees
+                // `is_fullscreen() == true` and applies zero frame insets (exact 1:1 client rect),
+                // while opening hidden (`show: false`, `PopUp`) + cloaked so the fullscreen
+                // transition and Frame 1 draw happen off-screen before revealing in one VSync.
+                (WindowKind::PopUp, false)
+            } else {
+                (WindowKind::Normal, true)
+            };
 
             if let Ok(handle) = cx.open_window(
                 WindowOptions {
@@ -450,9 +462,10 @@ pub fn run_capture_overlay(
                     app_id: Some("hyshot-capture".into()),
                     window_background: WindowBackgroundAppearance::Opaque,
                     window_decorations: Some(WindowDecorations::Client),
-                    kind: WindowKind::Normal,
+                    kind,
                     is_resizable: false,
                     focus: is_initial,
+                    show,
                     layer_shell: Some(LayerShellOptions {
                         namespace: "hyshot-capture".into(),
                         layer: LayerShellLayer::Overlay,
@@ -487,9 +500,88 @@ pub fn run_capture_overlay(
                         )
                     })
                 },
-            ) && let Ok(mut guard) = session.lock()
-            {
-                guard.windows.push(handle.into());
+            ) {
+                #[cfg(target_os = "windows")]
+                {
+                    fn schedule_reveal_after_fullscreen(
+                        window: &mut Window,
+                        physical_bounds: Option<(i32, i32, i32, i32)>,
+                        revealed: Arc<std::sync::atomic::AtomicBool>,
+                        remaining_polls: u8,
+                    ) {
+                        window.on_next_frame(move |window, _| {
+                            if revealed.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            if window.is_fullscreen() || remaining_polls == 0 {
+                                // Wait one extra frame so the full-size `is_fullscreen` scene is
+                                // drawn and presented before uncloaking.
+                                let r = revealed.clone();
+                                window.on_next_frame(move |window, _| {
+                                    if !r.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                        crate::window_ext::reveal_capture_overlay(
+                                            window,
+                                            physical_bounds,
+                                        );
+                                    }
+                                });
+                                window.refresh();
+                            } else {
+                                schedule_reveal_after_fullscreen(
+                                    window,
+                                    physical_bounds,
+                                    revealed,
+                                    remaining_polls - 1,
+                                );
+                                window.refresh();
+                            }
+                        });
+                        window.refresh();
+                    }
+
+                    let revealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let revealed_frame = revealed.clone();
+                    let revealed_fallback = revealed.clone();
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if is_initial {
+                            // `activate_window()` consumes `initial_placement` (Fullscreen) and
+                            // enters fullscreen + foreground focus while the window stays cloaked.
+                            window.activate_window();
+                        } else {
+                            crate::window_ext::position_capture_overlay_cloaked(
+                                window,
+                                physical_bounds,
+                            );
+                            window.toggle_fullscreen();
+                        }
+                        schedule_reveal_after_fullscreen(
+                            window,
+                            physical_bounds,
+                            revealed_frame,
+                            8,
+                        );
+                        let handle_for_timer = handle;
+                        cx.spawn(async move |_this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(200))
+                                .await;
+                            if !revealed_fallback.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                let _ = handle_for_timer.update(cx, |_, window, _| {
+                                    crate::window_ext::reveal_capture_overlay(
+                                        window,
+                                        physical_bounds,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    });
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = physical_bounds;
+                if let Ok(mut guard) = session.lock() {
+                    guard.windows.push(handle.into());
+                }
             }
         }
         cx.activate(true);
@@ -628,11 +720,13 @@ fn crop_rect_in_pixels(
 
     let px_x = (rect.x * scale_x).round().clamp(0.0, (bg_w - 1) as f32) as u32;
     let px_y = (rect.y * scale_y).round().clamp(0.0, (bg_h - 1) as f32) as u32;
-    let px_w = (rect.w * scale_x).round().max(1.0) as u32;
-    let px_h = (rect.h * scale_y).round().max(1.0) as u32;
-    let clamped_w = px_w.min(bg_w.saturating_sub(px_x)).max(1);
-    let clamped_h = px_h.min(bg_h.saturating_sub(px_y)).max(1);
-    (px_x, px_y, clamped_w, clamped_h)
+    let px_x1 = ((rect.x + rect.w) * scale_x)
+        .round()
+        .clamp((px_x + 1) as f32, bg_w as f32) as u32;
+    let px_y1 = ((rect.y + rect.h) * scale_y)
+        .round()
+        .clamp((px_y + 1) as f32, bg_h as f32) as u32;
+    (px_x, px_y, px_x1 - px_x, px_y1 - px_y)
 }
 
 fn compose_cropped_selection(
@@ -713,13 +807,14 @@ struct CaptureOverlayView {
     selected_annotation: Option<usize>,
     dragging_handle: Option<AnnotationHandle>,
     dragging_annotation: Option<Point<f32>>,
+    hover_annotation: bool,
+    hover_handle: bool,
     drag_annotation_snapshot_taken: bool,
     last_nudge_at: Option<(usize, Instant)>,
     editing_text_index: Option<usize>,
     beautify_preset: Option<BeautifyPreset>,
     current_color: [u8; 4],
     stroke_width: f32,
-    is_filled: bool,
     marker_straight_mode: bool,
     auto_deactivate_tool_after_draw: bool,
 
@@ -762,10 +857,9 @@ impl CaptureOverlayView {
         let render_bg = rgba_to_render_image(&monitor.background);
 
         let default_tool = ToolKind::from_config_value(&editor_preferences.active_tool)
-            .map(normalize_ui_tool)
             .unwrap_or(ToolKind::Rectangle);
         let tool_groups = ToolGroupState::from_default_tool(default_tool);
-        let (initial_width, initial_color, _) = resolve_tool_defaults(default_tool, &tool_state);
+        let (initial_width, initial_color) = resolve_tool_defaults(default_tool, &tool_state);
         let marker_straight_mode = editor_preferences.marker_pen_straight_mode;
         let auto_deactivate_tool_after_draw = editor_preferences.auto_deactivate_tool_after_draw;
 
@@ -826,13 +920,14 @@ impl CaptureOverlayView {
             selected_annotation: None,
             dragging_handle: None,
             dragging_annotation: None,
+            hover_annotation: false,
+            hover_handle: false,
             drag_annotation_snapshot_taken: false,
             last_nudge_at: None,
             editing_text_index: None,
             beautify_preset: None,
             current_color: initial_color,
             stroke_width: initial_width,
-            is_filled: false,
             marker_straight_mode,
             auto_deactivate_tool_after_draw,
 
@@ -902,12 +997,6 @@ impl CaptureOverlayView {
                 ToolSettings {
                     stroke_width: Some(self.stroke_width),
                     stroke_color_rgba: Some(self.current_color),
-                    fill_color_rgba: if self.is_filled {
-                        Some(self.current_color)
-                    } else {
-                        Some([0, 0, 0, 0])
-                    },
-                    font_color_rgba: Some(self.current_color),
                 },
             );
         }
@@ -954,13 +1043,14 @@ impl CaptureOverlayView {
     }
 
     fn set_active_tool(&mut self, new_tool: Option<ToolKind>, cx: &mut Context<Self>) {
-        let new_tool = new_tool.map(normalize_ui_tool);
         if self.is_text_typing && new_tool != Some(ToolKind::Text) {
             self.commit_text(cx);
         }
         self.save_active_tool_settings();
         self.active_tool = new_tool;
-        if new_tool != Some(ToolKind::Select) {
+        if new_tool.is_some() {
+            self.hover_annotation = false;
+            self.hover_handle = false;
             self.selected_annotation = None;
             self.dragging_handle = None;
             self.dragging_annotation = None;
@@ -976,10 +1066,9 @@ impl CaptureOverlayView {
                 prewarm_fonts();
             }
             self.tool_groups.record_tool(tool);
-            let (width, color, _) = resolve_tool_defaults(tool, &self.tool_state);
+            let (width, color) = resolve_tool_defaults(tool, &self.tool_state);
             self.stroke_width = width;
             self.current_color = color;
-            self.is_filled = false;
         }
     }
 
@@ -1008,7 +1097,6 @@ impl CaptureOverlayView {
     }
 
     fn switch_tool_variant(&mut self, tool: ToolKind) {
-        let tool = normalize_ui_tool(tool);
         self.save_active_tool_settings();
         self.tool_groups.record_tool(tool);
         self.active_tool = Some(tool);
@@ -1165,7 +1253,6 @@ impl CaptureOverlayView {
                         text,
                         color,
                         font_size: logical_font * sy,
-                        style: TextStyle::Plain,
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
@@ -1179,7 +1266,6 @@ impl CaptureOverlayView {
                 text,
                 color,
                 font_size: logical_font * sy,
-                style: TextStyle::Plain,
             });
             self.committed_dirty = true;
             self.preview_dirty = true;
@@ -1264,43 +1350,71 @@ impl CaptureOverlayView {
         };
         let dx = -(rect.0 as f32);
         let dy = -(rect.1 as f32);
-        if (self.committed_dirty || self.committed_sel_pixmap.is_none())
-            && let Some(mut pixmap) = Pixmap::new(rect.2, rect.3)
-        {
-            fast_copy_rgba_to_pixmap(base, &mut pixmap);
-            for (idx, ann) in self.annotations.iter().enumerate() {
-                if self.editing_text_index == Some(idx) {
-                    continue;
-                }
-                let shifted = ann.translated(dx, dy);
-                render_annotation(&mut pixmap, base, &shifted);
+        let dragging_idx = (self.dragging_annotation.is_some() || self.dragging_handle.is_some())
+            .then_some(self.selected_annotation)
+            .flatten();
+        if self.committed_dirty || self.committed_sel_pixmap.is_none() {
+            let needs_alloc = self
+                .committed_sel_pixmap
+                .as_ref()
+                .is_none_or(|p| p.width() != rect.2 || p.height() != rect.3);
+            if needs_alloc {
+                self.committed_sel_pixmap = Pixmap::new(rect.2, rect.3);
             }
-            self.committed_sel_pixmap = Some(pixmap);
-            self.committed_dirty = false;
-            self.preview_dirty = true;
+            if let Some(pixmap) = self.committed_sel_pixmap.as_mut() {
+                fast_copy_rgba_to_pixmap(base, pixmap);
+                for (idx, ann) in self.annotations.iter().enumerate() {
+                    if self.editing_text_index == Some(idx) || dragging_idx == Some(idx) {
+                        continue;
+                    }
+                    let shifted = ann.translated(dx, dy);
+                    render_annotation(pixmap, base, &shifted);
+                }
+                self.committed_dirty = false;
+                self.preview_dirty = true;
+            }
         }
         if (self.preview_dirty || self.selection_preview.is_none())
             && let Some(committed) = &self.committed_sel_pixmap
         {
-            let mut pixmap = committed.clone();
-            if let Some(cur) = &self.current_drawing {
-                let shifted = cur.translated(dx, dy);
-                render_annotation(&mut pixmap, base, &shifted);
-            }
-            if let Some(idx) = self.selected_annotation
-                && self.editing_text_index != Some(idx)
-                && let Some(ann) = self.annotations.get(idx)
+            let active_drag = dragging_idx
+                .filter(|&idx| self.editing_text_index != Some(idx))
+                .and_then(|idx| self.annotations.get(idx));
+            let active_sel = self
+                .selected_annotation
+                .filter(|&idx| self.editing_text_index != Some(idx))
+                .and_then(|idx| self.annotations.get(idx));
+            let has_overlay =
+                active_drag.is_some() || self.current_drawing.is_some() || active_sel.is_some();
+            let next = if show_beautify_preview
+                && !has_overlay
+                && let Some(preset) = self.beautify_preset
             {
-                let (sx, _) = self.scale_xy();
-                let shifted_ann = ann.translated(dx, dy);
-                render_annotation_selection(&mut pixmap, &shifted_ann, sx);
-            }
-            let next = if show_beautify_preview && let Some(preset) = self.beautify_preset {
-                let composed = pixmap_to_rgba_image(&pixmap);
+                let composed = pixmap_to_rgba_image(committed);
                 let beautified = beautify_image(&composed, preset);
                 rgba_to_render_image(&beautified)
             } else {
-                pixmap_to_render_image(pixmap)
+                let mut pixmap = committed.clone();
+                if let Some(ann) = active_drag {
+                    let shifted = ann.translated(dx, dy);
+                    render_annotation(&mut pixmap, base, &shifted);
+                }
+                if let Some(cur) = &self.current_drawing {
+                    let shifted = cur.translated(dx, dy);
+                    render_annotation(&mut pixmap, base, &shifted);
+                }
+                if let Some(ann) = active_sel {
+                    let (sx, _) = self.scale_xy();
+                    let shifted_ann = ann.translated(dx, dy);
+                    render_annotation_selection(&mut pixmap, &shifted_ann, sx);
+                }
+                if show_beautify_preview && let Some(preset) = self.beautify_preset {
+                    let composed = pixmap_to_rgba_image(&pixmap);
+                    let beautified = beautify_image(&composed, preset);
+                    rgba_to_render_image(&beautified)
+                } else {
+                    pixmap_to_render_image(pixmap)
+                }
             };
             if let Some(old) = self.selection_preview.replace(next) {
                 let _ = window.drop_image(old);
@@ -1800,7 +1914,7 @@ impl CaptureOverlayView {
         let has_tool_attrs =
             stage == InlineStage::Default && secondary_toolbar_width_for_tool(active_tool) > 0.0;
         let show_select_bar = stage == InlineStage::Default
-            && active_tool == Some(ToolKind::Select)
+            && active_tool.is_none()
             && self.selected_annotation.is_some();
         let show_beautify_bar = stage == InlineStage::Default
             && !has_tool_attrs
@@ -1831,7 +1945,7 @@ impl CaptureOverlayView {
             }
             InlineStage::Longshot => 436.0 + back_extra,
             InlineStage::Default => match &self.mode {
-                CaptureMode::Full => 674.0 + extra_actions as f32 * 38.0,
+                CaptureMode::Full => 636.0 + extra_actions as f32 * 38.0,
                 CaptureMode::Ocr | CaptureMode::ScanQr | CaptureMode::External(_) => 196.0,
                 CaptureMode::Record | CaptureMode::Longshot | CaptureMode::ColorPicker => 0.0,
             },
@@ -2235,17 +2349,6 @@ impl CaptureOverlayView {
                 ];
 
                 container
-                    .child(tool_icon_btn(
-                        t,
-                        "cursor-move.svg",
-                        active_tool == Some(ToolKind::Select),
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_tool(ToolKind::Select, cx);
-                            cx.notify();
-                        }),
-                    ))
                     .child(tool_icon_btn(
                         t,
                         shape_icon,
@@ -3078,12 +3181,27 @@ impl Render for CaptureOverlayView {
                     HandleHit::NE | HandleHit::SW => CursorStyle::ResizeUpRightDownLeft,
                     HandleHit::N | HandleHit::S => CursorStyle::ResizeUpDown,
                     HandleHit::W | HandleHit::E => CursorStyle::ResizeLeftRight,
-                    HandleHit::Inside => match self.active_tool {
-                        Some(ToolKind::Text) => CursorStyle::IBeam,
-                        Some(ToolKind::Select) => CursorStyle::PointingHand,
-                        Some(_) => CursorStyle::Crosshair,
-                        None => CursorStyle::OpenHand,
-                    },
+                    HandleHit::Inside => {
+                        if self.mode == CaptureMode::Full
+                            && self.inline_stage == InlineStage::Default
+                            && self.active_tool != Some(ToolKind::Eraser)
+                            && self.hover_handle
+                        {
+                            CursorStyle::Crosshair
+                        } else if self.mode == CaptureMode::Full
+                            && self.inline_stage == InlineStage::Default
+                            && self.active_tool != Some(ToolKind::Eraser)
+                            && self.hover_annotation
+                        {
+                            CursorStyle::PointingHand
+                        } else {
+                            match self.active_tool {
+                                Some(ToolKind::Text) => CursorStyle::IBeam,
+                                Some(_) => CursorStyle::Crosshair,
+                                None => CursorStyle::OpenHand,
+                            }
+                        }
+                    }
                     HandleHit::Outside => CursorStyle::Crosshair,
                 }
             }
@@ -3160,6 +3278,100 @@ impl Render for CaptureOverlayView {
                     if let Some(sel) = this.selection {
                         let hit = hit_test_selection(sel, p);
 
+                        // Direct hover/click/drag on annotations even while a drawing tool is active (except Eraser).
+                        if this.mode == CaptureMode::Full
+                            && this.inline_stage == InlineStage::Default
+                            && this.active_tool != Some(ToolKind::Eraser)
+                            && hit == HandleHit::Inside
+                        {
+                            let bg_p = this.logical_to_bg_px(p);
+                            let (sx, _) = this.scale_xy();
+                            let hit_margin = 10.0 * sx;
+                            if let Some(sel_idx) = this.selected_annotation
+                                && let Some(ann) = this.annotations.get(sel_idx)
+                                && let Some(handle) = ann.hit_handle(bg_p, (10.0 * sx).max(10.0))
+                            {
+                                if this.is_text_typing {
+                                    this.commit_text(cx);
+                                }
+                                this.dragging_handle = Some(handle);
+                                this.dragging_annotation = None;
+                                this.drag_annotation_snapshot_taken = false;
+                                this.last_nudge_at = None;
+                                this.committed_dirty = true;
+                                this.preview_dirty = true;
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(idx) = Annotation::hit_index_for_mode(
+                                &this.annotations,
+                                bg_p,
+                                hit_margin,
+                                this.active_tool.is_some(),
+                            ) {
+                                let idx = if this.is_text_typing {
+                                    this.commit_text(cx);
+                                    let Some(refreshed) = Annotation::hit_index_for_mode(
+                                        &this.annotations,
+                                        bg_p,
+                                        hit_margin,
+                                        this.active_tool.is_some(),
+                                    ) else {
+                                        return;
+                                    };
+                                    refreshed
+                                } else {
+                                    idx
+                                };
+                                if ev.click_count >= 2
+                                    && let Some(Annotation::Text {
+                                        pos,
+                                        text,
+                                        color,
+                                        font_size,
+                                        ..
+                                    }) = this.annotations.get(idx).cloned()
+                                {
+                                    let (_, sy) = this.scale_xy();
+                                    let logical_sz = (font_size / sy.max(0.1)).max(12.0);
+                                    this.selected_annotation = Some(idx);
+                                    this.dragging_handle = None;
+                                    this.dragging_annotation = None;
+                                    this.editing_text_index = Some(idx);
+                                    this.is_text_typing = true;
+                                    this.text_origin_px = pos;
+                                    this.current_color = color;
+                                    this.stroke_width = logical_sz;
+                                    this.committed_dirty = true;
+                                    this.preview_dirty = true;
+                                    this.text_editor.update(cx, |ed, _| {
+                                        ed.reset(&text);
+                                        ed.color = color;
+                                        ed.font_size = logical_sz;
+                                    });
+                                    this.text_editor.read(cx).focus_handle.focus(window);
+                                    window.prevent_default();
+                                    window.invalidate_character_coordinates();
+                                } else {
+                                    this.selected_annotation = Some(idx);
+                                    this.dragging_handle = None;
+                                    this.dragging_annotation = Some(bg_p);
+                                    this.drag_annotation_snapshot_taken = false;
+                                    this.last_nudge_at = None;
+                                    this.committed_dirty = true;
+                                    this.preview_dirty = true;
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            if this.selected_annotation.take().is_some() {
+                                this.dragging_handle = None;
+                                this.dragging_annotation = None;
+                                this.last_nudge_at = None;
+                                this.preview_dirty = true;
+                            }
+                        }
+
                         // Inline annotation mode inside selection
                         if this.mode == CaptureMode::Full
                             && this.inline_stage == InlineStage::Default
@@ -3172,66 +3384,6 @@ impl Render for CaptureOverlayView {
                                 this.commit_text(cx);
                             }
                             match tool {
-                                ToolKind::Select => {
-                                    let hit_margin = 10.0 * sx;
-                                    // Check active annotation handles first for smooth corner/endpoint resizing.
-                                    if let Some(sel_idx) = this.selected_annotation
-                                        && let Some(ann) = this.annotations.get(sel_idx)
-                                        && let Some(handle) =
-                                            ann.hit_handle(bg_p, (10.0 * sx).max(10.0))
-                                    {
-                                        this.dragging_handle = Some(handle);
-                                        this.dragging_annotation = None;
-                                        this.drag_annotation_snapshot_taken = false;
-                                        this.last_nudge_at = None;
-                                    } else if let Some(idx) =
-                                        Annotation::hit_index(&this.annotations, bg_p, hit_margin)
-                                    {
-                                        if ev.click_count >= 2
-                                            && let Annotation::Text {
-                                                pos,
-                                                text,
-                                                color,
-                                                font_size,
-                                                ..
-                                            } = this.annotations[idx].clone()
-                                        {
-                                            let (_, sy) = this.scale_xy();
-                                            let logical_sz = (font_size / sy.max(0.1)).max(12.0);
-                                            this.selected_annotation = Some(idx);
-                                            this.dragging_handle = None;
-                                            this.dragging_annotation = None;
-                                            this.editing_text_index = Some(idx);
-                                            this.is_text_typing = true;
-                                            this.text_origin_px = pos;
-                                            this.current_color = color;
-                                            this.stroke_width = logical_sz;
-                                            this.committed_dirty = true;
-                                            this.preview_dirty = true;
-                                            this.text_editor.update(cx, |ed, _| {
-                                                ed.reset(&text);
-                                                ed.color = color;
-                                                ed.font_size = logical_sz;
-                                            });
-                                            this.text_editor.read(cx).focus_handle.focus(window);
-                                            window.prevent_default();
-                                            window.invalidate_character_coordinates();
-                                        } else {
-                                            this.selected_annotation = Some(idx);
-                                            this.dragging_handle = None;
-                                            this.dragging_annotation = Some(bg_p);
-                                            this.drag_annotation_snapshot_taken = false;
-                                            this.last_nudge_at = None;
-                                            this.preview_dirty = true;
-                                        }
-                                    } else {
-                                        this.selected_annotation = None;
-                                        this.dragging_handle = None;
-                                        this.dragging_annotation = None;
-                                        this.last_nudge_at = None;
-                                        this.preview_dirty = true;
-                                    }
-                                }
                                 ToolKind::Badge => {
                                     this.push_undo_snapshot();
                                     let number = Annotation::next_badge_number(&this.annotations);
@@ -3272,10 +3424,8 @@ impl Render for CaptureOverlayView {
                                         bg_p,
                                         this.current_color,
                                         this.stroke_width,
-                                        this.is_filled,
                                         this.marker_straight_mode,
                                         this.tool_groups.arrow_style,
-                                        SpotlightShape::RoundedRect,
                                         sx,
                                     );
                                     this.preview_dirty = true;
@@ -3367,7 +3517,6 @@ impl Render for CaptureOverlayView {
                         this.drag_annotation_snapshot_taken = true;
                     }
                     this.annotations[idx].drag_handle(handle, bg_p, ev.modifiers.shift);
-                    this.committed_dirty = true;
                     this.preview_dirty = true;
                     cx.notify();
                     return;
@@ -3387,7 +3536,6 @@ impl Render for CaptureOverlayView {
                         }
                         this.annotations[idx].translate_in_place(dx, dy);
                         this.dragging_annotation = Some(bg_p);
-                        this.committed_dirty = true;
                         this.preview_dirty = true;
                         cx.notify();
                     }
@@ -3467,8 +3615,38 @@ impl Render for CaptureOverlayView {
                     cx.notify();
                 } else if let Some(sel) = this.selection {
                     let hit = hit_test_selection(sel, p);
-                    if this.last_hover_hit != Some(hit) {
+                    let (next_hover_handle, next_hover_ann) = if this.mode == CaptureMode::Full
+                        && this.inline_stage == InlineStage::Default
+                        && this.active_tool != Some(ToolKind::Eraser)
+                        && hit == HandleHit::Inside
+                    {
+                        let bg_p = this.logical_to_bg_px(p);
+                        let (sx, _) = this.scale_xy();
+                        let h = this
+                            .selected_annotation
+                            .and_then(|idx| this.annotations.get(idx))
+                            .is_some_and(|ann| {
+                                ann.hit_handle(bg_p, (10.0 * sx).max(10.0)).is_some()
+                            });
+                        let a = !h
+                            && Annotation::hit_index_for_mode(
+                                &this.annotations,
+                                bg_p,
+                                10.0 * sx,
+                                this.active_tool.is_some(),
+                            )
+                            .is_some();
+                        (h, a)
+                    } else {
+                        (false, false)
+                    };
+                    if this.last_hover_hit != Some(hit)
+                        || this.hover_handle != next_hover_handle
+                        || this.hover_annotation != next_hover_ann
+                    {
                         this.last_hover_hit = Some(hit);
+                        this.hover_handle = next_hover_handle;
+                        this.hover_annotation = next_hover_ann;
                         cx.notify();
                     }
                 } else {
@@ -3486,6 +3664,8 @@ impl Render for CaptureOverlayView {
                         this.dragging_handle = None;
                         this.dragging_annotation = None;
                         this.drag_annotation_snapshot_taken = false;
+                        this.committed_dirty = true;
+                        this.preview_dirty = true;
                         cx.notify();
                         return;
                     }
@@ -3496,10 +3676,7 @@ impl Render for CaptureOverlayView {
                         this.committed_dirty = true;
                         this.preview_dirty = true;
                         if this.auto_deactivate_tool_after_draw
-                            && !matches!(
-                                this.active_tool,
-                                Some(ToolKind::Badge | ToolKind::Eraser | ToolKind::Select)
-                            )
+                            && !matches!(this.active_tool, Some(ToolKind::Badge | ToolKind::Eraser))
                         {
                             this.set_active_tool(None, cx);
                         }
@@ -3756,7 +3933,7 @@ impl Render for CaptureOverlayView {
                         cx.notify();
                     }
                     "v" | "V" if this.selection.is_some() && this.mode == CaptureMode::Full => {
-                        this.toggle_tool(ToolKind::Select, cx);
+                        this.set_active_tool(None, cx);
                         cx.notify();
                     }
                     "o" | "O"
@@ -4698,8 +4875,6 @@ mod tests {
             end: Point::new(210.0, 180.0),
             color: [255, 0, 0, 255],
             width: 4.0,
-            stroke_type: crate::annotations::StrokeType::SolidLine,
-            fill_color: Some([255, 0, 0, 255]),
         };
         let sel_a = SelectionRect {
             x: 100.0,
@@ -4708,11 +4883,11 @@ mod tests {
             h: 150.0,
         };
         let out_a = compose_cropped_selection(&bg, sel_a, 400.0, 300.0, std::slice::from_ref(&ann));
-        // Annotation center (180, 150) lands at (80, 50) in sel_a.
-        assert_eq!(out_a.get_pixel(80, 50).0[0], 255);
+        // Top-edge midpoint (180, 120) lands at (80, 20) in sel_a.
+        assert_eq!(out_a.get_pixel(80, 20).0[0], 255);
 
         // Expand selection leftward by 40px and upward by 20px: annotation shifts in crop
-        // to (120, 70), staying locked to desktop pixel (180, 150).
+        // to (120, 40), staying locked to desktop pixel (180, 120).
         let sel_b = SelectionRect {
             x: 60.0,
             y: 80.0,
@@ -4720,8 +4895,8 @@ mod tests {
             h: 170.0,
         };
         let out_b = compose_cropped_selection(&bg, sel_b, 400.0, 300.0, &[ann]);
-        assert_eq!(out_b.get_pixel(120, 70).0[0], 255);
-        assert_eq!(out_b.get_pixel(80, 50).0[0], 20);
+        assert_eq!(out_b.get_pixel(120, 40).0[0], 255);
+        assert_eq!(out_b.get_pixel(80, 20).0[0], 20);
     }
 
     #[test]

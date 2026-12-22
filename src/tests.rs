@@ -75,15 +75,18 @@ fn test_default_config() {
 
 #[test]
 fn record_config_normalizes_simple_options() {
-    assert_eq!(crate::config::normalize_record_quality("small"), "compact");
-    assert_eq!(crate::config::normalize_record_quality("best"), "high");
     assert_eq!(
-        crate::config::normalize_record_quality("whatever"),
+        hyshot_editor::normalize_record_quality_key("COMPACT"),
+        "compact"
+    );
+    assert_eq!(hyshot_editor::normalize_record_quality_key("high"), "high");
+    assert_eq!(
+        hyshot_editor::normalize_record_quality_key("whatever"),
         "balanced"
     );
-    assert_eq!(crate::config::normalize_record_format("GIF"), "gif");
-    assert_eq!(crate::config::normalize_record_format("webm"), "mp4");
-    assert_eq!(crate::config::normalize_record_format("strange"), "mp4");
+    assert_eq!(hyshot_editor::normalize_record_format_key("GIF"), "gif");
+    assert_eq!(hyshot_editor::normalize_record_format_key("webm"), "mp4");
+    assert_eq!(hyshot_editor::normalize_record_format_key("strange"), "mp4");
 }
 
 #[test]
@@ -417,7 +420,9 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
         Some(crate::cli::Subcommands::Pin {
             image: None,
             text: None,
-            monitor: None
+            monitor: None,
+            x: None,
+            y: None,
         })
     ));
 

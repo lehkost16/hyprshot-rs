@@ -1077,16 +1077,38 @@ mod macos {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
-    use ::windows::Win32::Foundation::POINT;
+    use crate::windows::display::{
+        WindowHwndInfo, find_chromium_render_hwnds, find_deepest_child_hwnd_at,
+        top_level_window_hwnds,
+    };
+    use ::windows::Win32::Foundation::{HWND, POINT};
     use ::windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
     use ::windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+        IUIAutomationElement, TreeScope_Children, TreeScope_Element,
+        UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_IsOffscreenPropertyId,
     };
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
-    const MAX_PARENT_STEPS: usize = 40;
+    const MAX_DRILL_DEPTH: usize = 28;
+    const MAX_UIA_CALLS: usize = 48;
+    const MAX_SIBLING_BACKTRACK: usize = 3;
+    const MAX_ZERO_RECT_PROBES: usize = 4;
+    const HIT_BUDGET: Duration = Duration::from_millis(120);
+    const MAX_PREWARM_WINDOWS: usize = 4;
+
+    type PhysRect = (i32, i32, i32, i32);
+
+    struct UiaChildHit {
+        area: i64,
+        idx: i32,
+        rect: PhysRect,
+        elem: IUIAutomationElement,
+    }
 
     struct ComGuard(bool);
 
@@ -1098,9 +1120,18 @@ mod windows {
         }
     }
 
+    struct HitRequest {
+        target_hwnd: isize,
+        is_chromium: bool,
+        pt: POINT,
+        reply: mpsc::SyncSender<Vec<(i32, i32, i32, i32)>>,
+    }
+
     pub(super) struct UiaHitSession {
         monitors: Vec<MonitorInfo>,
         phys_monitors: Vec<(String, i32, i32, i32, i32, f64)>,
+        windows: Vec<WindowHwndInfo>,
+        tx: mpsc::Sender<HitRequest>,
     }
 
     impl UiaHitSession {
@@ -1112,9 +1143,24 @@ mod windows {
                     Some((m.name.clone(), px, py, pw, ph, m.scale.max(0.5)))
                 })
                 .collect();
+            let windows = top_level_window_hwnds(monitors);
+            let prewarm_hwnds: Vec<isize> = windows
+                .iter()
+                .filter(|w| w.class_name.starts_with("Chrome_WidgetWin"))
+                .take(MAX_PREWARM_WINDOWS)
+                .map(|w| w.hwnd)
+                .collect();
+
+            let (tx, rx) = mpsc::channel::<HitRequest>();
+            let _ = std::thread::Builder::new()
+                .name("hyshot-uia".into())
+                .spawn(move || uia_worker_loop(rx, prewarm_hwnds));
+
             Self {
                 monitors: monitors.to_vec(),
                 phys_monitors,
+                windows,
+                tx,
             }
         }
 
@@ -1136,44 +1182,38 @@ mod windows {
                 y: mon_py + (local_y as f64 * scale).round() as i32,
             };
 
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            let _com = ComGuard(com_ok);
-
-            let Ok(automation): ::windows::core::Result<IUIAutomation> =
-                (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
-            else {
-                return Vec::new();
-            };
-            let Ok(walker): ::windows::core::Result<IUIAutomationTreeWalker> =
-                (unsafe { automation.ControlViewWalker() })
-            else {
-                return Vec::new();
-            };
-            let Ok(mut cur): ::windows::core::Result<IUIAutomationElement> =
-                (unsafe { automation.ElementFromPoint(pt) })
-            else {
+            // Pick the frontmost z-ordered non-hyshot window containing `pt` so the fullscreen
+            // capture overlay never occludes UIA hit-testing.
+            let Some(win) = self.windows.iter().find(|w| {
+                let (l, t, r, b) = w.phys_rect;
+                pt.x >= l && pt.x < r && pt.y >= t && pt.y < b
+            }) else {
                 return Vec::new();
             };
 
-            let mut raw = Vec::new();
-            for _ in 0..MAX_PARENT_STEPS {
-                if unsafe { cur.CurrentIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
-                    break;
-                }
-                if let Ok(r) = unsafe { cur.CurrentBoundingRectangle() } {
-                    raw.push((r.left, r.top, r.right, r.bottom));
-                }
-                let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
-                    break;
-                };
-                cur = parent;
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if self
+                .tx
+                .send(HitRequest {
+                    target_hwnd: win.hwnd,
+                    is_chromium: win.class_name.starts_with("Chrome_WidgetWin"),
+                    pt,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return Vec::new();
             }
+            let Ok(raw) = reply_rx.recv_timeout(Duration::from_millis(250)) else {
+                return Vec::new();
+            };
             if raw.is_empty() {
                 return Vec::new();
             }
-            let &(wl, wt, wr, wb) = raw.last().unwrap();
-            let win_pw = wr - wl;
-            let win_ph = wb - wt;
+
+            let (wl, wt, wr, wb) = win.phys_rect;
+            let win_pw = (wr - wl).max(1);
+            let win_ph = (wb - wt).max(1);
             raw.into_iter()
                 .filter_map(|(l, t, r, b)| {
                     let (name, cand) = map_physical_rect_to_monitor(
@@ -1190,6 +1230,252 @@ mod windows {
                 })
                 .collect()
         }
+    }
+
+    fn uia_worker_loop(rx: mpsc::Receiver<HitRequest>, prewarm_hwnds: Vec<isize>) {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let _com = ComGuard(com_ok);
+
+        let Ok(automation): ::windows::core::Result<IUIAutomation> =
+            (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+        else {
+            return;
+        };
+        let Ok(control_cond) = (unsafe { automation.ControlViewCondition() }) else {
+            return;
+        };
+        let Ok(cache_req) = (unsafe { automation.CreateCacheRequest() }) else {
+            return;
+        };
+        unsafe {
+            let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
+            let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
+            let _ = cache_req.AddProperty(UIA_ClassNamePropertyId);
+            let _ = cache_req.SetTreeScope(TreeScope_Element);
+        }
+
+        // Proactively nudge Chromium/Electron/Helium top-level and render host HWNDs so both
+        // native-UIA and legacy render trees hydrate before the user hovers over web content.
+        for hwnd in prewarm_hwnds {
+            if let Ok(top) = unsafe { automation.ElementFromHandle(HWND(hwnd as *mut _)) } {
+                let _ = unsafe {
+                    top.FindFirstBuildCache(TreeScope_Children, &control_cond, &cache_req)
+                };
+            }
+            for render_hwnd in find_chromium_render_hwnds(hwnd) {
+                if let Ok(elem) =
+                    unsafe { automation.ElementFromHandle(HWND(render_hwnd as *mut _)) }
+                {
+                    let _ = unsafe {
+                        elem.FindFirstBuildCache(TreeScope_Children, &control_cond, &cache_req)
+                    };
+                }
+            }
+        }
+
+        while let Ok(req) = rx.recv() {
+            let deadline = Instant::now() + HIT_BUDGET;
+            let mut calls = 0usize;
+            let mut rects = Vec::new();
+            // Modern Chromium/Helium hosts its native UIA tree under the top-level
+            // `Chrome_WidgetWin_1` (`BrowserRootView -> ... -> Document`), whereas
+            // `Chrome_RenderWidgetHostHWND` is an empty legacy stub. For non-Chromium Win32
+            // apps, starting at a visible child HWND speeds up deep native control panels.
+            if !req.is_chromium
+                && let Some(child_hwnd) =
+                    find_deepest_child_hwnd_at(req.target_hwnd, req.pt.x, req.pt.y)
+                && let Ok(root) =
+                    unsafe { automation.ElementFromHandle(HWND(child_hwnd as *mut _)) }
+            {
+                rects = drill_uia_tree(
+                    &root,
+                    &control_cond,
+                    &cache_req,
+                    req.pt,
+                    deadline,
+                    &mut calls,
+                );
+            }
+            if rects.is_empty()
+                && let Ok(root) =
+                    unsafe { automation.ElementFromHandle(HWND(req.target_hwnd as *mut _)) }
+            {
+                rects = drill_uia_tree(
+                    &root,
+                    &control_cond,
+                    &cache_req,
+                    req.pt,
+                    deadline,
+                    &mut calls,
+                );
+            }
+            let _ = req.reply.send(rects);
+        }
+    }
+
+    fn push_unique_rect(out: &mut Vec<(i32, i32, i32, i32)>, rect: (i32, i32, i32, i32)) {
+        if out.last().copied() != Some(rect) {
+            out.push(rect);
+        }
+    }
+
+    fn rect_contains_point(r: (i32, i32, i32, i32), pt: POINT) -> bool {
+        let (l, t, ri, b) = r;
+        ri - l >= 8 && b - t >= 8 && pt.x >= l && pt.x < ri && pt.y >= t && pt.y < b
+    }
+
+    fn rect_area(r: (i32, i32, i32, i32)) -> i64 {
+        (r.2 - r.0).max(0) as i64 * (r.3 - r.1).max(0) as i64
+    }
+
+    fn is_ignored_uia_class(elem: &IUIAutomationElement) -> bool {
+        unsafe { elem.CachedClassName() }.is_ok_and(|cls| {
+            let s = cls.to_string();
+            s == "Intermediate D3D Window" || s == "MultiContentsBackgroundView"
+        })
+    }
+
+    fn drill_uia_tree(
+        root: &IUIAutomationElement,
+        control_cond: &IUIAutomationCondition,
+        cache_req: &IUIAutomationCacheRequest,
+        pt: POINT,
+        deadline: Instant,
+        calls: &mut usize,
+    ) -> Vec<(i32, i32, i32, i32)> {
+        let mut path = Vec::new();
+        if let Ok(r) = unsafe { root.CurrentBoundingRectangle() } {
+            let tuple = (r.left, r.top, r.right, r.bottom);
+            if rect_contains_point(tuple, pt) {
+                push_unique_rect(&mut path, tuple);
+            }
+        }
+        let child_chain = drill_node(root, control_cond, cache_req, pt, deadline, 0, calls);
+        for rect in child_chain {
+            push_unique_rect(&mut path, rect);
+        }
+        path
+    }
+
+    /// Bounded top-down UIA drill with sibling backtracking so full-size backdrop panes
+    /// (e.g. `BrowserRootView` siblings or Chromium background views) never shadow real subtrees.
+    fn drill_node(
+        node: &IUIAutomationElement,
+        control_cond: &IUIAutomationCondition,
+        cache_req: &IUIAutomationCacheRequest,
+        pt: POINT,
+        deadline: Instant,
+        depth: usize,
+        calls: &mut usize,
+    ) -> Vec<(i32, i32, i32, i32)> {
+        if depth >= MAX_DRILL_DEPTH || *calls >= MAX_UIA_CALLS || Instant::now() >= deadline {
+            return Vec::new();
+        }
+        *calls += 1;
+        let Ok(children) =
+            (unsafe { node.FindAllBuildCache(TreeScope_Children, control_cond, cache_req) })
+        else {
+            return Vec::new();
+        };
+        let len = unsafe { children.Length() }.unwrap_or(0);
+        if len <= 0 {
+            return Vec::new();
+        }
+
+        let mut hits: Vec<UiaChildHit> = Vec::new();
+        let mut zero_rect_fallbacks: Vec<IUIAutomationElement> = Vec::new();
+        for idx in 0..len {
+            let Ok(child) = (unsafe { children.GetElement(idx) }) else {
+                continue;
+            };
+            if unsafe { child.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+                continue;
+            }
+            if is_ignored_uia_class(&child) {
+                continue;
+            }
+            let Ok(r) = (unsafe { child.CachedBoundingRectangle() }) else {
+                continue;
+            };
+            let tuple = (r.left, r.top, r.right, r.bottom);
+            if rect_contains_point(tuple, pt) {
+                hits.push(UiaChildHit {
+                    area: rect_area(tuple),
+                    idx,
+                    rect: tuple,
+                    elem: child,
+                });
+            } else if r.right - r.left <= 0
+                && r.bottom - r.top <= 0
+                && zero_rect_fallbacks.len() < MAX_ZERO_RECT_PROBES
+            {
+                zero_rect_fallbacks.push(child);
+            }
+        }
+
+        // Prefer tightest bounding area; break ties by later UIA order (painted on top).
+        hits.sort_by(|a, b| a.area.cmp(&b.area).then_with(|| b.idx.cmp(&a.idx)));
+
+        if !hits.is_empty() {
+            let mut best_chain: Vec<PhysRect> = Vec::new();
+            for hit in hits.into_iter().take(MAX_SIBLING_BACKTRACK) {
+                if *calls >= MAX_UIA_CALLS || Instant::now() >= deadline {
+                    if best_chain.is_empty() {
+                        best_chain.push(hit.rect);
+                    }
+                    break;
+                }
+                let mut chain = vec![hit.rect];
+                let deeper = drill_node(
+                    &hit.elem,
+                    control_cond,
+                    cache_req,
+                    pt,
+                    deadline,
+                    depth + 1,
+                    calls,
+                );
+                for d in deeper {
+                    push_unique_rect(&mut chain, d);
+                }
+                let better = if best_chain.is_empty() {
+                    true
+                } else {
+                    let cur_leaf = rect_area(*chain.last().unwrap());
+                    let best_leaf = rect_area(*best_chain.last().unwrap());
+                    cur_leaf < best_leaf
+                        || (cur_leaf == best_leaf && chain.len() > best_chain.len())
+                };
+                if better {
+                    best_chain = chain;
+                    // Once we've drilled into a nested subtree (len > 1), no need to probe wider backdrops.
+                    if best_chain.len() > 1 {
+                        break;
+                    }
+                }
+            }
+            return best_chain;
+        }
+
+        // Unwrap transparent zero-rect container wrappers (seen in Chromium/WPF trees).
+        for wrapper in zero_rect_fallbacks {
+            if *calls >= MAX_UIA_CALLS || Instant::now() >= deadline {
+                break;
+            }
+            let chain = drill_node(
+                &wrapper,
+                control_cond,
+                cache_req,
+                pt,
+                deadline,
+                depth + 1,
+                calls,
+            );
+            if !chain.is_empty() {
+                return chain;
+            }
+        }
+        Vec::new()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1227,6 +1513,86 @@ mod windows {
         let gw = (pw as f64 / s) as f32;
         let gh = (ph as f64 / s) as f32;
         map_logical_rect_to_monitor(monitors, gx, gy, gw, gh, f32::MAX, f32::MAX)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn physical_rect_mapping_preserves_fractional_scale_and_filters_full_window() {
+            let monitors = vec![MonitorInfo {
+                name: "DISPLAY1".into(),
+                scale: 1.5,
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            }];
+            let phys = vec![("DISPLAY1".to_string(), 0, 0, 3840, 2160, 1.5)];
+            // Inner web video player rect inside a 1902x2001 Helium window @ 1.5x.
+            let (name, cand) =
+                map_physical_rect_to_monitor(&monitors, &phys, 87, 400, 1333, 1164, 1902, 2001)
+                    .unwrap();
+            assert_eq!(name, "DISPLAY1");
+            assert!((cand.x - 58.0).abs() < 0.5);
+            assert!((cand.y - 266.67).abs() < 0.5);
+            assert!((cand.w - 830.67).abs() < 0.5);
+            assert!((cand.h - 509.33).abs() < 0.5);
+
+            // Full window rect is filtered out so only inner sub-regions snap as elements.
+            assert!(
+                map_physical_rect_to_monitor(&monitors, &phys, 14, 73, 1916, 2074, 1902, 2001)
+                    .is_none()
+            );
+        }
+
+        #[test]
+        #[ignore = "Requires an interactive Windows desktop with visible application windows"]
+        fn live_uia_hit_test_smoke() {
+            let monitors = crate::windows::display::query_all_monitors().unwrap();
+            let session = UiaHitSession::new(&monitors);
+            println!("Enumerated {} top-level windows:", session.windows.len());
+            for w in &session.windows {
+                println!(
+                    "  hwnd={} cls={} rect={:?}",
+                    w.hwnd, w.class_name, w.phys_rect
+                );
+            }
+            if let Some(win) = session
+                .windows
+                .iter()
+                .find(|w| w.class_name.starts_with("Chrome_WidgetWin"))
+            {
+                let (l, t, r, b) = win.phys_rect;
+                let cx = (l + r) / 2;
+                let cy = (t + b) / 2;
+                let (mon_name, mpx, mpy, _, _, scale) = session
+                    .phys_monitors
+                    .iter()
+                    .find(|(_, px, py, pw, ph, _)| {
+                        cx >= *px && cx < px + pw && cy >= *py && cy < py + ph
+                    })
+                    .unwrap();
+                let local_x = ((cx - mpx) as f64 / scale) as f32;
+                let local_y = ((cy - mpy) as f64 / scale) as f32;
+                let t0 = Instant::now();
+                let hits = session.hit_test(mon_name, local_x, local_y);
+                println!(
+                    "Hit-test at ({local_x:.1}, {local_y:.1}) on {} returned {} elements in {:?}:",
+                    win.class_name,
+                    hits.len(),
+                    t0.elapsed()
+                );
+                for h in &hits {
+                    println!("  elem: ({:.1}, {:.1}) {:.1}x{:.1}", h.x, h.y, h.w, h.h);
+                }
+                assert!(
+                    !hits.is_empty(),
+                    "Expected UIA elements inside Chromium window"
+                );
+            }
+        }
     }
 }
 

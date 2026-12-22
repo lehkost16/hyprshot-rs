@@ -953,16 +953,6 @@ pub struct LiveStitcher {
 }
 
 impl LiveStitcher {
-    #[allow(dead_code)]
-    pub fn new(
-        width: usize,
-        height: usize,
-        config: &crate::config::Config,
-        debug: bool,
-    ) -> Result<Self> {
-        Self::new_with_direction(width, height, LongshotDirection::Vertical, config, debug)
-    }
-
     pub fn new_with_direction(
         width: usize,
         height: usize,
@@ -1640,7 +1630,9 @@ mod tests {
     #[test]
     fn live_stitcher_handles_vertical_sticky_borders_and_lost_recovery() {
         let config = crate::config::Config::default();
-        let mut live = LiveStitcher::new(64, 120, &config, false).unwrap();
+        let mut live =
+            LiveStitcher::new_with_direction(64, 120, LongshotDirection::Vertical, &config, false)
+                .unwrap();
         assert_eq!(
             live.push_rgb(synthetic_frame(64, 120, 0, 12)).unwrap(),
             StitchUpdate::FirstFrame
@@ -1784,7 +1776,9 @@ mod tests {
     #[test]
     fn live_stitcher_promotes_mid_scroll_sticky_header() {
         let config = crate::config::Config::default();
-        let mut live = LiveStitcher::new(64, 120, &config, false).unwrap();
+        let mut live =
+            LiveStitcher::new_with_direction(64, 120, LongshotDirection::Vertical, &config, false)
+                .unwrap();
         // Start scrolling with no sticky borders so top locks at 0 initially.
         live.push_rgb(synthetic_frame(64, 120, 0, 0)).unwrap();
         live.push_rgb(synthetic_frame(64, 120, 20, 0)).unwrap();

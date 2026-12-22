@@ -645,18 +645,7 @@ impl HubView {
     }
 
     fn dispatch_action(&mut self, action: HubAction, window: &mut Window, cx: &mut Context<Self>) {
-        let keep_hub_open = matches!(
-            action,
-            HubAction::EditFile(_)
-                | HubAction::PinFile(_)
-                | HubAction::PinClipboard
-                | HubAction::PinText(_)
-                | HubAction::GenerateQr(_)
-                | HubAction::OcrFile(_)
-                | HubAction::AbortSession(_)
-                | HubAction::OpenPath(_)
-        );
-        if keep_hub_open {
+        if action.is_detached() {
             self.dispatch_detached(action, cx);
             return;
         }

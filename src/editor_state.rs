@@ -70,7 +70,6 @@ mod tests {
             ToolSettings {
                 stroke_width: Some(5.0),
                 stroke_color_rgba: Some([10, 20, 30, 112]),
-                ..Default::default()
             },
         );
         save_changes(&path, &initial, &first).unwrap();

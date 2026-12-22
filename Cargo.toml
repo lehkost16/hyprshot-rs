@@ -30,7 +30,7 @@ libc = "0.2"
 dirs = "7.0"
 chrono = "0.4"
 tempfile = "3.27"
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "pnm", "ico"] }
 rayon = "1.12"
 gifski = { version = "1.34", default-features = false }
 

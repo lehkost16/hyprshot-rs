@@ -13,6 +13,9 @@ use std::process::{Command, Stdio};
 pub const DEFAULT_MODEL_BASE_URL: &str =
     "https://raw.githubusercontent.com/zibo-chen/ocr-rs/v2.4.1/models";
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OcrModelPreset {
     V6Medium,
@@ -69,9 +72,9 @@ impl OcrModelPreset {
 
     pub fn from_id(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "v6-medium" | "medium" | "high" | "large" => Some(Self::V6Medium),
-            "v6-small" | "small" | "balanced" => Some(Self::V6Small),
-            "v6-tiny" | "tiny" | "fast" | "lite" => Some(Self::V6Tiny),
+            "v6-medium" => Some(Self::V6Medium),
+            "v6-small" => Some(Self::V6Small),
+            "v6-tiny" => Some(Self::V6Tiny),
             _ => None,
         }
     }
@@ -354,7 +357,7 @@ pub(crate) fn download_preset_to_dir(
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let output = cmd
             .args([
@@ -789,14 +792,6 @@ impl TranslateDirection {
         }
     }
 
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动",
-            Self::ToZh => "→ 中文",
-            Self::ToEn => "→ 英文",
-        }
-    }
-
     pub fn next(self) -> Self {
         match self {
             Self::Auto => Self::ToZh,
@@ -865,10 +860,6 @@ pub fn resolve_translate_target(text: &str, direction: TranslateDirection) -> &'
     }
 }
 
-pub fn translate_text(text: &str) -> Result<String> {
-    translate_text_with_direction(text, TranslateDirection::Auto).map(|res| res.text)
-}
-
 pub fn translate_text_with_direction(
     text: &str,
     direction: TranslateDirection,
@@ -929,7 +920,7 @@ fn run_curl_post(url: &str, body: &[u8]) -> Result<String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd
         .args([
@@ -1016,7 +1007,7 @@ fn translate_via_mymemory(text: &str, target: &'static str) -> Result<TranslateR
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let output = cmd
             .args(["-fsSL", "--connect-timeout", "5", "--max-time", "12", &url])
@@ -1143,7 +1134,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discover_models_respects_configured_priority_and_aliases() {
+    fn discover_models_respects_configured_priority() {
         let dir = tempfile::tempdir().unwrap();
         let models_dir = dir.path().join("models");
         fs::create_dir_all(&models_dir).unwrap();
@@ -1167,8 +1158,8 @@ mod tests {
 
         let mut custom = OcrPreferences {
             model_priority: vec![
-                "small".into(),
-                "HIGH".into(),
+                "v6-small".into(),
+                "V6-MEDIUM".into(),
                 "unknown".into(),
                 "v6-small".into(),
             ],

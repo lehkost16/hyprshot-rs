@@ -702,7 +702,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.borrow().is_fullscreen() || wparam.0 == 0 {
+        if !self.hide_title_bar
+            || self.is_popup
+            || self.state.borrow().is_fullscreen()
+            || wparam.0 == 0
+        {
             return None;
         }
 
@@ -884,6 +888,10 @@ impl WindowsWindowInner {
         if !self.hide_title_bar {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return None;
+        }
+
+        if self.is_popup {
+            return Some(HTCLIENT as _);
         }
 
         // default handler for resize areas

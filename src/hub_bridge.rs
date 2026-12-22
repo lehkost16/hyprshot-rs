@@ -140,18 +140,7 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
         return Ok(());
     }
 
-    if wait_for_unmap
-        && !matches!(
-            action,
-            HubAction::EditFile(_)
-                | HubAction::PinFile(_)
-                | HubAction::PinClipboard
-                | HubAction::PinText(_)
-                | HubAction::GenerateQr(_)
-                | HubAction::OcrFile(_)
-                | HubAction::AbortSession(_)
-        )
-    {
+    if wait_for_unmap && !action.is_detached() {
         // Clear compositor `windowsOut` animations cleanly before grabbing frames.
         sleep(Duration::from_millis(380));
     }
@@ -326,10 +315,7 @@ pub(crate) fn to_hub_config(config: &Config) -> HubConfig {
     HubConfig {
         launch: config.app.launch.clone(),
         notification: config.capture.notification,
-        notification_timeout: config.capture.notification_timeout,
         file_type: config.capture.file_type.clone(),
-        jpeg_quality: config.capture.jpeg_quality,
-        png_level: config.capture.png_level,
         filename_template: config.capture.filename_template.clone(),
         self_timer_seconds: config.capture.self_timer_seconds,
         editor: config.editor.clone(),
@@ -356,10 +342,7 @@ pub(crate) fn to_hub_config(config: &Config) -> HubConfig {
 pub(crate) fn apply_hub_config(config: &mut Config, hub: &HubConfig) {
     config.app.launch = hub.launch.clone();
     config.capture.notification = hub.notification;
-    config.capture.notification_timeout = hub.notification_timeout;
     config.capture.file_type = hub.file_type.clone();
-    config.capture.jpeg_quality = hub.jpeg_quality;
-    config.capture.png_level = hub.png_level;
     config.capture.filename_template = hub.filename_template.clone();
     config.capture.self_timer_seconds = hub.self_timer_seconds;
     config.editor = hub.editor.clone();
@@ -378,8 +361,10 @@ pub(crate) fn apply_hub_config(config: &mut Config, hub: &HubConfig) {
         })
         .collect();
     config.longshot.fps = hub.longshot_fps;
-    config.longshot.after_save = config::normalize_longshot_after_save(&hub.longshot_after_save);
-    config.longshot.direction = config::normalize_longshot_direction(&hub.longshot_direction);
+    config.longshot.after_save =
+        hyshot_editor::normalize_longshot_after_save_key(&hub.longshot_after_save).to_string();
+    config.longshot.direction =
+        hyshot_editor::normalize_longshot_direction_key(&hub.longshot_direction).to_string();
     config.record.hide_cursor = hub.record_hide_cursor;
     config.record.fps = hub.record_fps;
     config.record.quality = hub.record_quality.clone();
@@ -388,7 +373,8 @@ pub(crate) fn apply_hub_config(config: &mut Config, hub: &HubConfig) {
     config.record.keys_position =
         hyshot_editor::normalize_record_keys_position_key(&hub.record_keys_position).to_string();
     config.record.format = hub.record_format.clone();
-    config.record.after_save = config::normalize_record_after_save(&hub.record_after_save);
+    config.record.after_save =
+        hyshot_editor::normalize_record_after_save_key(&hub.record_after_save).to_string();
     if hub.hotkeys_capture.trim().is_empty()
         || hyshot_editor::parse_hotkey_spec(&hub.hotkeys_capture).is_some()
     {
@@ -417,13 +403,14 @@ fn collect_recent_items(
     limit: usize,
 ) -> Vec<HubRecentItem> {
     let mut entries: Vec<(SystemTime, HubRecentItem)> = Vec::new();
-    let dirs: Vec<&Path> = if screenshots_dir == recordings_dir {
-        vec![screenshots_dir]
+    let same_dir = screenshots_dir == recordings_dir;
+    let dirs: Vec<(&Path, bool)> = if same_dir {
+        vec![(screenshots_dir, false)]
     } else {
-        vec![screenshots_dir, recordings_dir]
+        vec![(screenshots_dir, false), (recordings_dir, true)]
     };
 
-    for dir in dirs {
+    for (dir, is_recordings_dir) in dirs {
         let Ok(read_dir) = fs::read_dir(dir) else {
             continue;
         };
@@ -445,7 +432,7 @@ fn collect_recent_items(
             if !meta.is_file() {
                 continue;
             }
-            let Some(kind) = classify_media_extension(&path) else {
+            let Some(kind) = classify_media_item(&path, is_recordings_dir, same_dir) else {
                 continue;
             };
             #[cfg(target_os = "linux")]
@@ -508,9 +495,18 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn classify_media_extension(path: &Path) -> Option<RecentKind> {
+fn classify_media_item(path: &Path, is_recordings_dir: bool, same_dir: bool) -> Option<RecentKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
+        "gif"
+            if (is_recordings_dir && !same_dir)
+                || path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("record_")) =>
+        {
+            Some(RecentKind::Video)
+        }
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Some(RecentKind::Image),
         "mp4" | "webm" | "mkv" => Some(RecentKind::Video),
         _ => None,
@@ -544,7 +540,6 @@ mod tests {
         let mut hub = to_hub_config(&config);
         hub.launch = "tray".into();
         hub.file_type = "jpeg".into();
-        hub.jpeg_quality = 95;
         hub.record_fps = 60;
         hub.record_format = "mp4".into();
         hub.record_show_keys = true;
@@ -565,7 +560,6 @@ mod tests {
 
         assert!(config.app.launch_to_tray());
         assert_eq!(config.capture.file_type, "jpeg");
-        assert_eq!(config.capture.jpeg_quality, 95);
         assert_eq!(config.record.fps, 60);
         assert_eq!(config.record.format, "mp4");
         assert!(config.record.show_keys);
@@ -585,14 +579,17 @@ mod tests {
     #[test]
     fn recent_items_skip_hidden_temp_files_and_sort_newest_first() {
         let dir = tempfile::tempdir().unwrap();
+        let rec_dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".hidden.recording.mp4"), b"tmp").unwrap();
         fs::write(dir.path().join("notes.txt"), b"txt").unwrap();
         fs::write(dir.path().join("shot.png"), b"png").unwrap();
         fs::write(dir.path().join("anim.gif"), b"gif").unwrap();
+        fs::write(dir.path().join("record_same_dir.gif"), b"gif").unwrap();
         fs::write(dir.path().join("clip.mp4"), b"mp4").unwrap();
+        fs::write(rec_dir.path().join("capture.gif"), b"gif").unwrap();
 
         let items = collect_recent_items(dir.path(), dir.path(), 6);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert!(
             items
                 .iter()
@@ -606,7 +603,19 @@ mod tests {
         assert!(
             items
                 .iter()
+                .any(|i| i.name == "record_same_dir.gif" && i.kind == RecentKind::Video)
+        );
+        assert!(
+            items
+                .iter()
                 .any(|i| i.name == "clip.mp4" && i.kind == RecentKind::Video)
+        );
+
+        let split_items = collect_recent_items(dir.path(), rec_dir.path(), 8);
+        assert!(
+            split_items
+                .iter()
+                .any(|i| i.name == "capture.gif" && i.kind == RecentKind::Video)
         );
     }
 }

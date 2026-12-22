@@ -1084,7 +1084,7 @@ pub(super) const DEFAULT_FILENAME_PRESET: &str = "%Y-%m-%d-%H%M%S-%L_shot";
 
 pub(super) fn normalize_filename_preset(template: &str) -> &str {
     match template.trim() {
-        "" | "%Y-%m-%d-%H%M%S-%L_shot" | "%Y-%m-%d-%H%M%S-%L_hyshot" => DEFAULT_FILENAME_PRESET,
+        "" | "%Y-%m-%d-%H%M%S-%L_shot" => DEFAULT_FILENAME_PRESET,
         other => other,
     }
 }
@@ -1102,11 +1102,7 @@ pub(super) fn normalize_default_tool(value: &str) -> &'static str {
         "Arrow"
     } else if v.eq_ignore_ascii_case("Pencil") {
         "Pencil"
-    } else if v.eq_ignore_ascii_case("Mosaic")
-        || v.eq_ignore_ascii_case("SecureBlur")
-        || v.eq_ignore_ascii_case("Blur")
-        || v.eq_ignore_ascii_case("BlackOut")
-    {
+    } else if v.eq_ignore_ascii_case("Mosaic") {
         "Mosaic"
     } else {
         "None"
@@ -1144,17 +1140,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_normalizers_map_legacy_and_unknown_values_to_canonical_keys() {
+    fn settings_normalizers_map_unknown_values_to_canonical_keys() {
         assert_eq!(normalize_filename_preset(""), DEFAULT_FILENAME_PRESET);
         assert_eq!(
-            normalize_filename_preset("%Y-%m-%d-%H%M%S-%L_hyshot"),
+            normalize_filename_preset("%Y-%m-%d-%H%M%S-%L_shot"),
             DEFAULT_FILENAME_PRESET
         );
         assert_eq!(normalize_filename_preset("custom_name"), "custom_name");
 
         assert_eq!(normalize_default_tool("Ellipse"), "Rectangle");
         assert_eq!(normalize_default_tool("StraightLine"), "Arrow");
-        assert_eq!(normalize_default_tool("Blur"), "Mosaic");
+        assert_eq!(normalize_default_tool("Mosaic"), "Mosaic");
         assert_eq!(normalize_default_tool("invalid"), "None");
 
         assert_eq!(normalize_record_after_save_key("OPEN"), "open");

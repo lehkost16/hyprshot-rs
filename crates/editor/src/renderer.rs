@@ -1,14 +1,11 @@
-use crate::annotations::{
-    Annotation, AnnotationHandle, ArrowStyle, SpotlightShape, StrokeType, TextStyle,
-    curved_arrow_control,
-};
+use crate::annotations::{Annotation, AnnotationHandle, ArrowStyle, curved_arrow_control};
 use cosmic_text::{
     Attrs, AttrsList, Fallback, Family, FontSystem, LayoutLine, PlatformFallback, ShapeBuffer,
     ShapeLine, Shaping, SwashCache, SwashContent, SwashImage, Wrap, fontdb,
 };
 use image::{AnimationDecoder, Delay, RgbaImage};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::*;
@@ -540,8 +537,7 @@ pub fn decode_animated_render_image(path: &std::path::Path) -> Option<Arc<gpui::
     if file.read_exact(&mut header).is_err() || !is_gif_magic(&header) {
         return None;
     }
-    drop(file);
-    let file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
     decode_animated_gif_from_reader(BufReader::new(file), None)
 }
 
@@ -556,8 +552,7 @@ pub fn decode_scaled_animated_render_image(
     if file.read_exact(&mut header).is_err() || !is_gif_magic(&header) {
         return None;
     }
-    drop(file);
-    let file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
     decode_animated_gif_from_reader(BufReader::new(file), Some((max_w.max(1), max_h.max(1))))
 }
 
@@ -590,12 +585,7 @@ pub fn render_composed_image(base: &Arc<RgbaImage>, annotations: &[Annotation]) 
     for ann in annotations {
         if matches!(
             ann,
-            Annotation::Mosaic { .. }
-                | Annotation::SecureBlur { .. }
-                | Annotation::Blur { .. }
-                | Annotation::BlackOut { .. }
-                | Annotation::Spotlight { .. }
-                | Annotation::Eraser { .. }
+            Annotation::Mosaic { .. } | Annotation::Spotlight { .. } | Annotation::Eraser { .. }
         ) {
             continue;
         }
@@ -649,19 +639,6 @@ fn to_color(rgba: [u8; 4]) -> Color {
     Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
-fn apply_stroke_style(stroke: &mut Stroke, stroke_type: StrokeType) {
-    match stroke_type {
-        StrokeType::SolidLine => {}
-        StrokeType::DashedLine => {
-            stroke.dash = StrokeDash::new(vec![6.0, 3.0], 0.0);
-        }
-        StrokeType::DottedLine => {
-            stroke.dash = StrokeDash::new(vec![2.0, 4.0], 0.0);
-            stroke.line_cap = LineCap::Round;
-        }
-    }
-}
-
 /// Traces a smooth quadratic-Bezier spline through midpoints to eliminate polyline jaggedness.
 fn build_smooth_freehand_path(points: &[gpui::Point<f32>]) -> Option<tiny_skia::Path> {
     if points.len() < 2 {
@@ -690,8 +667,6 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             end,
             color,
             width,
-            stroke_type,
-            fill_color,
         } => {
             let x = start.x.min(end.x);
             let y = start.y.min(end.y);
@@ -702,30 +677,15 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             }
             let corner_r = (width * 1.5).clamp(4.0, 10.0).min(w * 0.2).min(h * 0.2);
             if let Some(path) = build_rounded_rect_path(x, y, w, h, corner_r) {
-                // Optional fill
-                if let Some(fill_c) = fill_color {
-                    let mut fill_paint = Paint::default();
-                    fill_paint.set_color(to_color(*fill_c));
-                    fill_paint.anti_alias = true;
-                    pixmap.fill_path(
-                        &path,
-                        &fill_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
-                // Smooth rounded-join stroke
                 let mut paint = Paint::default();
                 paint.set_color(to_color(*color));
                 paint.anti_alias = true;
-                let mut stroke = Stroke {
+                let stroke = Stroke {
                     width: *width,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Default::default()
                 };
-                apply_stroke_style(&mut stroke, *stroke_type);
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
         }
@@ -734,8 +694,6 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             end,
             color,
             width,
-            stroke_type,
-            fill_color,
         } => {
             let x = start.x.min(end.x);
             let y = start.y.min(end.y);
@@ -759,28 +717,15 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             pb.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
             pb.close();
             if let Some(path) = pb.finish() {
-                if let Some(fill_c) = fill_color {
-                    let mut fill_paint = Paint::default();
-                    fill_paint.set_color(to_color(*fill_c));
-                    fill_paint.anti_alias = true;
-                    pixmap.fill_path(
-                        &path,
-                        &fill_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
                 let mut paint = Paint::default();
                 paint.set_color(to_color(*color));
                 paint.anti_alias = true;
-                let mut stroke = Stroke {
+                let stroke = Stroke {
                     width: *width,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Default::default()
                 };
-                apply_stroke_style(&mut stroke, *stroke_type);
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
         }
@@ -789,7 +734,6 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             end,
             color,
             width,
-            stroke_type,
         } => {
             let mut pb = PathBuilder::new();
             pb.move_to(start.x, start.y);
@@ -798,12 +742,11 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
                 let mut paint = Paint::default();
                 paint.set_color(to_color(*color));
                 paint.anti_alias = true;
-                let mut stroke = Stroke {
+                let stroke = Stroke {
                     width: *width,
                     line_cap: LineCap::Round,
                     ..Default::default()
                 };
-                apply_stroke_style(&mut stroke, *stroke_type);
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
         }
@@ -915,51 +858,10 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             }
         }
         Annotation::Mosaic { rect, block_size } => {
-            apply_kernel_redaction(
-                pixmap,
-                *rect,
-                hyshot_kernels::redact::RedactMode::Mosaic,
-                (*block_size).round().max(4.0) as u32,
-                0,
-            );
+            apply_mosaic(pixmap, *rect, (*block_size).round().max(4.0) as u32);
         }
-        Annotation::SecureBlur {
-            rect,
-            strength,
-            seed,
-        } => {
-            apply_kernel_redaction(
-                pixmap,
-                *rect,
-                hyshot_kernels::redact::RedactMode::SecureBlur,
-                (*strength).round().max(6.0) as u32,
-                *seed,
-            );
-        }
-        Annotation::Blur { rect, radius } => {
-            apply_kernel_redaction(
-                pixmap,
-                *rect,
-                hyshot_kernels::redact::RedactMode::SmoothBlur,
-                (*radius).round().max(3.0) as u32,
-                0,
-            );
-        }
-        Annotation::BlackOut { rect } => {
-            apply_kernel_redaction(
-                pixmap,
-                *rect,
-                hyshot_kernels::redact::RedactMode::BlackOut,
-                12,
-                0,
-            );
-        }
-        Annotation::Spotlight {
-            rect,
-            shape,
-            dim_alpha,
-        } => {
-            render_spotlight(pixmap, *rect, *shape, *dim_alpha);
+        Annotation::Spotlight { rect, dim_alpha } => {
+            render_spotlight(pixmap, *rect, *dim_alpha);
         }
         Annotation::Badge {
             pos,
@@ -1022,75 +924,9 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
             text,
             color,
             font_size,
-            style,
-        } => match style {
-            TextStyle::Plain => {
-                render_text_at(pixmap, text, pos.x, pos.y, *font_size, *color, false);
-            }
-            TextStyle::Outlined => {
-                let luma =
-                    0.299 * color[0] as f32 + 0.587 * color[1] as f32 + 0.114 * color[2] as f32;
-                let halo = if luma > 150.0 {
-                    [18, 22, 30, 235]
-                } else {
-                    [255, 255, 255, 240]
-                };
-                let d = (*font_size * 0.08).clamp(1.5, 3.5);
-                for (ox, oy) in [
-                    (-d, 0.0),
-                    (d, 0.0),
-                    (0.0, -d),
-                    (0.0, d),
-                    (-d * 0.7, -d * 0.7),
-                    (d * 0.7, -d * 0.7),
-                    (-d * 0.7, d * 0.7),
-                    (d * 0.7, d * 0.7),
-                ] {
-                    render_text_at(
-                        pixmap,
-                        text,
-                        pos.x + ox,
-                        pos.y + oy,
-                        *font_size,
-                        halo,
-                        false,
-                    );
-                }
-                render_text_at(pixmap, text, pos.x, pos.y, *font_size, *color, false);
-            }
-            TextStyle::Pill => {
-                let (tw, th) = measure_text_size(text, *font_size);
-                let pad_x = (*font_size * 0.38).clamp(7.0, 16.0);
-                let pad_y = (*font_size * 0.22).clamp(4.0, 10.0);
-                let r = (*font_size * 0.30).clamp(6.0, 14.0);
-                if let Some(bg_path) = build_rounded_rect_path(
-                    pos.x - pad_x,
-                    pos.y - pad_y,
-                    tw + pad_x * 2.0,
-                    th + pad_y * 2.0,
-                    r,
-                ) {
-                    let mut paint = Paint::default();
-                    paint.set_color(to_color(*color));
-                    paint.anti_alias = true;
-                    pixmap.fill_path(
-                        &bg_path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
-                let luma =
-                    0.299 * color[0] as f32 + 0.587 * color[1] as f32 + 0.114 * color[2] as f32;
-                let fg = if luma > 165.0 {
-                    [20, 23, 30, 255]
-                } else {
-                    [255, 255, 255, 255]
-                };
-                render_text_at(pixmap, text, pos.x, pos.y, *font_size, fg, false);
-            }
-        },
+        } => {
+            render_text_at(pixmap, text, pos.x, pos.y, *font_size, *color, false);
+        }
         Annotation::Eraser { rect } => {
             // Restore original pixels from base image in rect
             let min_x = rect[0].min(rect[2]);
@@ -1128,13 +964,7 @@ pub fn render_annotation(pixmap: &mut Pixmap, base: &Arc<RgbaImage>, ann: &Annot
     }
 }
 
-fn apply_kernel_redaction(
-    pixmap: &mut Pixmap,
-    rect: [f32; 4],
-    mode: hyshot_kernels::redact::RedactMode,
-    strength: u32,
-    seed: u64,
-) {
+fn apply_mosaic(pixmap: &mut Pixmap, rect: [f32; 4], block_size: u32) {
     let x0 = (rect[0].min(rect[2]).max(0.0) as u32).min(pixmap.width());
     let y0 = (rect[1].min(rect[3]).max(0.0) as u32).min(pixmap.height());
     let x1 = (rect[0].max(rect[2]).max(0.0) as u32).min(pixmap.width());
@@ -1144,14 +974,12 @@ fn apply_kernel_redaction(
     if rw == 0 || rh == 0 {
         return;
     }
-    let Some(patch) = hyshot_kernels::redact::redact_patch(
+    let Some(patch) = hyshot_kernels::redact::mosaic_patch(
         pixmap.data(),
         pixmap.width(),
         pixmap.height(),
         (x0, y0, rw, rh),
-        mode,
-        strength,
-        seed,
+        block_size,
     ) else {
         return;
     };
@@ -1165,7 +993,7 @@ fn apply_kernel_redaction(
     }
 }
 
-fn render_spotlight(pixmap: &mut Pixmap, rect: [f32; 4], shape: SpotlightShape, dim_alpha: f32) {
+fn render_spotlight(pixmap: &mut Pixmap, rect: [f32; 4], dim_alpha: f32) {
     let min_x = rect[0].min(rect[2]);
     let min_y = rect[1].min(rect[3]);
     let max_x = rect[0].max(rect[2]);
@@ -1180,27 +1008,8 @@ fn render_spotlight(pixmap: &mut Pixmap, rect: [f32; 4], shape: SpotlightShape, 
     let Some(mut hole_mask) = Mask::new(pw, ph) else {
         return;
     };
-    let cutout = match shape {
-        SpotlightShape::RoundedRect => {
-            let r = (w.min(h) * 0.12).clamp(6.0, 22.0);
-            build_rounded_rect_path(min_x, min_y, w, h, r)
-        }
-        SpotlightShape::Ellipse => {
-            let cx = min_x + w * 0.5;
-            let cy = min_y + h * 0.5;
-            let rx = w * 0.5;
-            let ry = h * 0.5;
-            let k = 0.552_284_8;
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - rx, cy);
-            pb.cubic_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
-            pb.cubic_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
-            pb.cubic_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
-            pb.cubic_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
-            pb.close();
-            pb.finish()
-        }
-    };
+    let r = (w.min(h) * 0.12).clamp(6.0, 22.0);
+    let cutout = build_rounded_rect_path(min_x, min_y, w, h, r);
     if let Some(path) = cutout.as_ref() {
         hole_mask.fill_path(path, FillRule::Winding, true, Transform::identity());
     }
@@ -1589,15 +1398,6 @@ impl BeautifyPreset {
             Self::Aurora => "极光",
             Self::Sunset => "落霞",
             Self::Slate => "深岩",
-        }
-    }
-
-    pub fn swatch_rgb(self) -> u32 {
-        match self {
-            Self::Porcelain => 0xd5e2f2,
-            Self::Aurora => 0xc7d2fe,
-            Self::Sunset => 0xfbd3c6,
-            Self::Slate => 0x334155,
         }
     }
 
@@ -2158,11 +1958,6 @@ pub fn render_app_icon_argb32_for_theme(size: u32, is_dark_bg: bool) -> (i32, i3
     (px_size as i32, px_size as i32, argb)
 }
 
-/// Renders the light-panel Hyshot viewfinder mark into straight ARGB32 big-endian bytes.
-pub fn render_app_icon_argb32(size: u32) -> (i32, i32, Vec<u8>) {
-    render_app_icon_argb32_for_theme(size, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2338,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn blur_annotation_smooths_edge_within_bounds() {
+    fn mosaic_annotation_pixelates_edge_within_bounds() {
         let base = Arc::new(RgbaImage::from_fn(40, 20, |x, _| {
             if x < 20 {
                 image::Rgba([0, 0, 0, 255])
@@ -2351,16 +2146,16 @@ mod tests {
         render_annotation(
             &mut pixmap,
             &base,
-            &Annotation::Blur {
-                rect: [10.0, 2.0, 30.0, 18.0],
-                radius: 6.0,
+            &Annotation::Mosaic {
+                rect: [16.0, 2.0, 32.0, 18.0],
+                block_size: 8.0,
             },
         );
         let out = pixmap_to_rgba_image(&pixmap);
-        let blurred = out.get_pixel(19, 10).0[0];
+        let averaged = out.get_pixel(19, 10).0[0];
         assert!(
-            blurred > 0 && blurred < 255,
-            "expected blended edge, got {blurred}"
+            averaged > 0 && averaged < 255,
+            "expected mosaic average at boundary, got {averaged}"
         );
         assert_eq!(
             out.get_pixel(2, 10).0[0],

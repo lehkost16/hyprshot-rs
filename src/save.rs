@@ -465,7 +465,7 @@ pub fn open_path(path: &Path) {
         Command::new("cmd")
             .args(["/C", "start", ""])
             .arg(path)
-            .creation_flags(0x0800_0000)
+            .creation_flags(crate::windows::process::CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -647,8 +647,7 @@ fn mime_for_extension(ext: &str) -> Option<&'static str> {
 }
 
 /// Reports whether a file has any execute bit set.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", all(unix, test)))]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
@@ -656,15 +655,8 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
-#[allow(dead_code)]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
-}
-
 /// Reports whether an executable is reachable on PATH, without shelling out.
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn which(program: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| {

@@ -285,13 +285,20 @@ pub(crate) fn spawn_control_pill(
     if let Some(status) = status_file {
         cmd.arg("--status-file").arg(status);
     }
+    let (pill_x, pill_y) = if cfg!(target_os = "windows") {
+        // Windows positions floating PopUp windows in global logical coordinates, whereas
+        // Linux layer-shell uses monitor-local top/left margins.
+        (placement.global_x, placement.global_y)
+    } else {
+        (placement.local_x, placement.local_y)
+    };
     let child = cmd
         .arg("--monitor")
         .arg(&placement.monitor)
         .arg("--x")
-        .arg(placement.local_x.to_string())
+        .arg(pill_x.to_string())
         .arg("--y")
-        .arg(placement.local_y.to_string())
+        .arg(pill_y.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr)

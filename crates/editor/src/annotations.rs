@@ -52,14 +52,6 @@ pub fn tool_shows_size_picker(tool: ToolKind) -> bool {
     tool == ToolKind::Text
 }
 
-/// Maps legacy privacy tool variants (`SecureBlur` / `Blur` / `BlackOut`) to `Mosaic`.
-pub fn normalize_ui_tool(tool: ToolKind) -> ToolKind {
-    match tool {
-        ToolKind::SecureBlur | ToolKind::Blur | ToolKind::BlackOut => ToolKind::Mosaic,
-        other => other,
-    }
-}
-
 /// Unified logical-pixel size specification for every annotation tool.
 /// Defaults are calibrated for crisp, balanced strokes on 2K/4K HiDPI displays.
 pub fn tool_size_spec(tool: ToolKind) -> Option<ToolSizeSpec> {
@@ -90,12 +82,6 @@ pub fn tool_size_spec(tool: ToolKind) -> Option<ToolSizeSpec> {
             max: 48.0,
             step: 2.0,
         }),
-        ToolKind::Blur | ToolKind::SecureBlur => Some(ToolSizeSpec {
-            presets: [10.0, 14.0, 22.0],
-            min: 4.0,
-            max: 36.0,
-            step: 2.0,
-        }),
         ToolKind::Spotlight => Some(ToolSizeSpec {
             presets: [48.0, 60.0, 76.0],
             min: 20.0,
@@ -114,11 +100,11 @@ pub fn tool_size_spec(tool: ToolKind) -> Option<ToolSizeSpec> {
             max: 36.0,
             step: 1.0,
         }),
-        ToolKind::Select | ToolKind::Eraser | ToolKind::BlackOut => None,
+        ToolKind::Eraser => None,
     }
 }
 
-pub fn resolve_tool_defaults(tool: ToolKind, tool_state: &EditorToolState) -> (f32, [u8; 4], bool) {
+pub fn resolve_tool_defaults(tool: ToolKind, tool_state: &EditorToolState) -> (f32, [u8; 4]) {
     let spec = tool_size_spec(tool);
     let default_width = spec.map_or(UNIFIED_STROKE_WIDTH, ToolSizeSpec::default_value);
     if let Some(ts) = tool_state.tool_settings.get(tool.name()) {
@@ -131,17 +117,14 @@ pub fn resolve_tool_defaults(tool: ToolKind, tool_state: &EditorToolState) -> (f
             }
             _ => default_width,
         };
-        let filled = matches!(tool, ToolKind::Rectangle | ToolKind::Ellipse)
-            && ts.fill_color_rgba.is_some_and(|f| f[3] > 0);
-        (width, color, filled)
+        (width, color)
     } else {
-        (default_width, PALETTE[0], false)
+        (default_width, PALETTE[0])
     }
 }
 
 pub fn tool_display_label(tool: ToolKind) -> (&'static str, &'static str) {
     match tool {
-        ToolKind::Select => ("移动", "V"),
         ToolKind::Rectangle => ("矩形", "1"),
         ToolKind::Ellipse => ("椭圆", "1"),
         ToolKind::Spotlight => ("聚光灯", "1"),
@@ -150,9 +133,6 @@ pub fn tool_display_label(tool: ToolKind) -> (&'static str, &'static str) {
         ToolKind::Freehand => ("画笔", "3"),
         ToolKind::Highlight => ("荧光笔", "4"),
         ToolKind::Mosaic => ("马赛克", "5"),
-        ToolKind::SecureBlur => ("安全模糊", "5"),
-        ToolKind::Blur => ("柔化模糊", "5"),
-        ToolKind::BlackOut => ("纯黑遮挡", "5"),
         ToolKind::Text => ("文字", "6"),
         ToolKind::Badge => ("序号", "7"),
         ToolKind::Eraser => ("橡皮", "X"),
@@ -173,38 +153,6 @@ impl ArrowStyle {
             Self::Curved => "弯箭",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TextStyle {
-    #[default]
-    Plain,
-    Outlined,
-    Pill,
-}
-
-impl TextStyle {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Plain => "纯字",
-            Self::Outlined => "描边",
-            Self::Pill => "胶囊",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpotlightShape {
-    #[default]
-    RoundedRect,
-    Ellipse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrokeType {
-    SolidLine,
-    DashedLine,
-    DottedLine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,7 +278,6 @@ impl ToolGroupState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
-    Select,
     Rectangle,
     Ellipse,
     Spotlight,
@@ -339,9 +286,6 @@ pub enum ToolKind {
     Freehand,
     Highlight,
     Mosaic,
-    SecureBlur,
-    Blur,
-    BlackOut,
     Text,
     Badge,
     Eraser,
@@ -350,7 +294,6 @@ pub enum ToolKind {
 impl ToolKind {
     pub fn name(&self) -> &'static str {
         match self {
-            ToolKind::Select => "Select",
             ToolKind::Rectangle => "Rectangle",
             ToolKind::Ellipse => "Ellipse",
             ToolKind::Spotlight => "Spotlight",
@@ -359,9 +302,6 @@ impl ToolKind {
             ToolKind::Freehand => "Pencil",
             ToolKind::Highlight => "MarkerPen",
             ToolKind::Mosaic => "Mosaic",
-            ToolKind::SecureBlur => "SecureBlur",
-            ToolKind::Blur => "Blur",
-            ToolKind::BlackOut => "BlackOut",
             ToolKind::Text => "Text",
             ToolKind::Badge => "SerialNumber",
             ToolKind::Eraser => "Eraser",
@@ -378,13 +318,9 @@ impl ToolKind {
             "Pencil" => Some(Self::Freehand),
             "MarkerPen" => Some(Self::Highlight),
             "Mosaic" => Some(Self::Mosaic),
-            "SecureBlur" => Some(Self::SecureBlur),
-            "Blur" => Some(Self::Blur),
-            "BlackOut" => Some(Self::BlackOut),
             "Text" => Some(Self::Text),
             "SerialNumber" => Some(Self::Badge),
             "Eraser" => Some(Self::Eraser),
-            "Select" => Some(Self::Select),
             _ => None,
         }
     }
@@ -407,23 +343,18 @@ pub enum Annotation {
         end: Point<f32>,
         color: [u8; 4],
         width: f32,
-        stroke_type: StrokeType,
-        fill_color: Option<[u8; 4]>,
     },
     Ellipse {
         start: Point<f32>,
         end: Point<f32>,
         color: [u8; 4],
         width: f32,
-        stroke_type: StrokeType,
-        fill_color: Option<[u8; 4]>,
     },
     Line {
         start: Point<f32>,
         end: Point<f32>,
         color: [u8; 4],
         width: f32,
-        stroke_type: StrokeType,
     },
     Arrow {
         start: Point<f32>,
@@ -447,21 +378,8 @@ pub enum Annotation {
         rect: [f32; 4], // [min_x, min_y, max_x, max_y]
         block_size: f32,
     },
-    SecureBlur {
-        rect: [f32; 4],
-        strength: f32,
-        seed: u64,
-    },
-    Blur {
-        rect: [f32; 4], // [min_x, min_y, max_x, max_y]
-        radius: f32,
-    },
-    BlackOut {
-        rect: [f32; 4],
-    },
     Spotlight {
         rect: [f32; 4],
-        shape: SpotlightShape,
         dim_alpha: f32,
     },
     Text {
@@ -469,7 +387,6 @@ pub enum Annotation {
         text: String,
         color: [u8; 4],
         font_size: f32,
-        style: TextStyle,
     },
     Badge {
         pos: Point<f32>,
@@ -483,44 +400,31 @@ pub enum Annotation {
 }
 
 impl Annotation {
-    #[allow(clippy::too_many_arguments)]
     pub fn start_drawing_styled(
         tool: ToolKind,
         p: Point<f32>,
         color: [u8; 4],
         stroke_width: f32,
-        is_filled: bool,
         marker_straight: bool,
         arrow_style: ArrowStyle,
-        spotlight_shape: SpotlightShape,
         pixel_scale: f32,
     ) -> Option<Self> {
         let s = pixel_scale.max(0.5);
-        let fill_color = if is_filled {
-            Some([color[0], color[1], color[2], 72])
-        } else {
-            None
-        };
         match tool {
             ToolKind::Rectangle => Some(Self::Rectangle {
                 start: p,
                 end: p,
                 color,
                 width: stroke_width * s,
-                stroke_type: StrokeType::SolidLine,
-                fill_color,
             }),
             ToolKind::Ellipse => Some(Self::Ellipse {
                 start: p,
                 end: p,
                 color,
                 width: stroke_width * s,
-                stroke_type: StrokeType::SolidLine,
-                fill_color,
             }),
             ToolKind::Spotlight => Some(Self::Spotlight {
                 rect: [p.x, p.y, p.x, p.y],
-                shape: spotlight_shape,
                 dim_alpha: (stroke_width / 100.0).clamp(0.20, 0.90),
             }),
             ToolKind::Line => Some(Self::Line {
@@ -528,7 +432,6 @@ impl Annotation {
                 end: p,
                 color,
                 width: stroke_width * s,
-                stroke_type: StrokeType::SolidLine,
             }),
             ToolKind::Arrow => Some(Self::Arrow {
                 start: p,
@@ -552,21 +455,6 @@ impl Annotation {
                 rect: [p.x, p.y, p.x, p.y],
                 block_size: stroke_width.clamp(6.0, 48.0) * s,
             }),
-            ToolKind::SecureBlur => {
-                let seed = ((p.x.to_bits() as u64) << 32) ^ (p.y.to_bits() as u64) ^ 0x517C_C1B7;
-                Some(Self::SecureBlur {
-                    rect: [p.x, p.y, p.x, p.y],
-                    strength: stroke_width.clamp(6.0, 40.0) * s,
-                    seed,
-                })
-            }
-            ToolKind::Blur => Some(Self::Blur {
-                rect: [p.x, p.y, p.x, p.y],
-                radius: stroke_width.clamp(4.0, 36.0) * s,
-            }),
-            ToolKind::BlackOut => Some(Self::BlackOut {
-                rect: [p.x, p.y, p.x, p.y],
-            }),
             ToolKind::Eraser => Some(Self::Eraser {
                 rect: [p.x, p.y, p.x, p.y],
             }),
@@ -579,7 +467,6 @@ impl Annotation {
         p: Point<f32>,
         color: [u8; 4],
         stroke_width: f32,
-        is_filled: bool,
         marker_straight: bool,
         pixel_scale: f32,
     ) -> Option<Self> {
@@ -588,10 +475,8 @@ impl Annotation {
             p,
             color,
             stroke_width,
-            is_filled,
             marker_straight,
             ArrowStyle::Standard,
-            SpotlightShape::RoundedRect,
             pixel_scale,
         )
     }
@@ -627,12 +512,7 @@ impl Annotation {
                     points.push(p);
                 }
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 rect[2] = p.x;
                 rect[3] = p.y;
             }
@@ -663,12 +543,7 @@ impl Annotation {
                     points.push(snapped);
                 }
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 let snapped = constrain_square_point(Point::new(rect[0], rect[1]), p);
                 rect[2] = snapped.x;
                 rect[3] = snapped.y;
@@ -687,12 +562,7 @@ impl Annotation {
                 *start = Point::new(min_x, min_y);
                 *end = Point::new(max_x, max_y);
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 let min_x = rect[0].min(rect[2]);
                 let min_y = rect[1].min(rect[3]);
                 let max_x = rect[0].max(rect[2]);
@@ -718,12 +588,7 @@ impl Annotation {
                     (AnnotationHandle::BottomRight, Point::new(max_x, max_y)),
                 ]
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 let min_x = rect[0].min(rect[2]);
                 let min_y = rect[1].min(rect[3]);
                 let max_x = rect[0].max(rect[2]);
@@ -773,12 +638,7 @@ impl Annotation {
                 *start = Point::new(r[0], r[1]);
                 *end = Point::new(r[2], r[3]);
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 let mut r = [
                     rect[0].min(rect[2]),
                     rect[1].min(rect[3]),
@@ -803,21 +663,9 @@ impl Annotation {
 
     pub fn set_color(&mut self, new_color: [u8; 4]) -> bool {
         match self {
-            Self::Rectangle {
-                color, fill_color, ..
-            }
-            | Self::Ellipse {
-                color, fill_color, ..
-            } => {
-                let next_fill = fill_color.map(|_| [new_color[0], new_color[1], new_color[2], 72]);
-                if *color == new_color && *fill_color == next_fill {
-                    return false;
-                }
-                *color = new_color;
-                *fill_color = next_fill;
-                true
-            }
-            Self::Line { color, .. }
+            Self::Rectangle { color, .. }
+            | Self::Ellipse { color, .. }
+            | Self::Line { color, .. }
             | Self::Arrow { color, .. }
             | Self::Freehand { color, .. }
             | Self::Highlight { color, .. }
@@ -833,60 +681,11 @@ impl Annotation {
         }
     }
 
-    pub fn set_filled(&mut self, filled: bool) -> bool {
-        match self {
-            Self::Rectangle {
-                color, fill_color, ..
-            }
-            | Self::Ellipse {
-                color, fill_color, ..
-            } => {
-                let next = filled.then_some([color[0], color[1], color[2], 72]);
-                if *fill_color == next {
-                    return false;
-                }
-                *fill_color = next;
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn set_arrow_style(&mut self, new_style: ArrowStyle) -> bool {
         if let Self::Arrow { style, .. } = self
             && *style != new_style
         {
             *style = new_style;
-            return true;
-        }
-        false
-    }
-
-    pub fn set_text_style(&mut self, new_style: TextStyle) -> bool {
-        if let Self::Text { style, .. } = self
-            && *style != new_style
-        {
-            *style = new_style;
-            return true;
-        }
-        false
-    }
-
-    pub fn set_text_size(&mut self, new_size: f32) -> bool {
-        if let Self::Text { font_size, .. } = self
-            && (*font_size - new_size).abs() > 0.1
-        {
-            *font_size = new_size;
-            return true;
-        }
-        false
-    }
-
-    pub fn set_spotlight_shape(&mut self, new_shape: SpotlightShape) -> bool {
-        if let Self::Spotlight { shape, .. } = self
-            && *shape != new_shape
-        {
-            *shape = new_shape;
             return true;
         }
         false
@@ -907,146 +706,40 @@ impl Annotation {
     /// Returns a copy translated by `(dx, dy)` in image-pixel space so full-screen
     /// annotations can be composited cleanly onto any cropped selection rectangle.
     pub fn translated(&self, dx: f32, dy: f32) -> Self {
-        let shift = |p: Point<f32>| Point::new(p.x + dx, p.y + dy);
-        let shift_rect = |r: [f32; 4]| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
-        match self {
-            Self::Rectangle {
-                start,
-                end,
-                color,
-                width,
-                stroke_type,
-                fill_color,
-            } => Self::Rectangle {
-                start: shift(*start),
-                end: shift(*end),
-                color: *color,
-                width: *width,
-                stroke_type: *stroke_type,
-                fill_color: *fill_color,
-            },
-            Self::Ellipse {
-                start,
-                end,
-                color,
-                width,
-                stroke_type,
-                fill_color,
-            } => Self::Ellipse {
-                start: shift(*start),
-                end: shift(*end),
-                color: *color,
-                width: *width,
-                stroke_type: *stroke_type,
-                fill_color: *fill_color,
-            },
-            Self::Line {
-                start,
-                end,
-                color,
-                width,
-                stroke_type,
-            } => Self::Line {
-                start: shift(*start),
-                end: shift(*end),
-                color: *color,
-                width: *width,
-                stroke_type: *stroke_type,
-            },
-            Self::Arrow {
-                start,
-                end,
-                color,
-                width,
-                style,
-            } => Self::Arrow {
-                start: shift(*start),
-                end: shift(*end),
-                color: *color,
-                width: *width,
-                style: *style,
-            },
-            Self::Freehand {
-                points,
-                color,
-                width,
-            } => Self::Freehand {
-                points: points.iter().copied().map(shift).collect(),
-                color: *color,
-                width: *width,
-            },
-            Self::Highlight {
-                points,
-                color,
-                width,
-                straight,
-            } => Self::Highlight {
-                points: points.iter().copied().map(shift).collect(),
-                color: *color,
-                width: *width,
-                straight: *straight,
-            },
-            Self::Mosaic { rect, block_size } => Self::Mosaic {
-                rect: shift_rect(*rect),
-                block_size: *block_size,
-            },
-            Self::SecureBlur {
-                rect,
-                strength,
-                seed,
-            } => Self::SecureBlur {
-                rect: shift_rect(*rect),
-                strength: *strength,
-                seed: *seed,
-            },
-            Self::Blur { rect, radius } => Self::Blur {
-                rect: shift_rect(*rect),
-                radius: *radius,
-            },
-            Self::BlackOut { rect } => Self::BlackOut {
-                rect: shift_rect(*rect),
-            },
-            Self::Spotlight {
-                rect,
-                shape,
-                dim_alpha,
-            } => Self::Spotlight {
-                rect: shift_rect(*rect),
-                shape: *shape,
-                dim_alpha: *dim_alpha,
-            },
-            Self::Text {
-                pos,
-                text,
-                color,
-                font_size,
-                style,
-            } => Self::Text {
-                pos: shift(*pos),
-                text: text.clone(),
-                color: *color,
-                font_size: *font_size,
-                style: *style,
-            },
-            Self::Badge {
-                pos,
-                number,
-                color,
-                radius,
-            } => Self::Badge {
-                pos: shift(*pos),
-                number: *number,
-                color: *color,
-                radius: *radius,
-            },
-            Self::Eraser { rect } => Self::Eraser {
-                rect: shift_rect(*rect),
-            },
-        }
+        let mut copy = self.clone();
+        copy.translate_in_place(dx, dy);
+        copy
     }
 
     pub fn translate_in_place(&mut self, dx: f32, dy: f32) {
-        *self = self.translated(dx, dy);
+        let shift = |p: &mut Point<f32>| {
+            p.x += dx;
+            p.y += dy;
+        };
+        let shift_rect = |r: &mut [f32; 4]| {
+            r[0] += dx;
+            r[1] += dy;
+            r[2] += dx;
+            r[3] += dy;
+        };
+        match self {
+            Self::Rectangle { start, end, .. }
+            | Self::Ellipse { start, end, .. }
+            | Self::Line { start, end, .. }
+            | Self::Arrow { start, end, .. } => {
+                shift(start);
+                shift(end);
+            }
+            Self::Freehand { points, .. } | Self::Highlight { points, .. } => {
+                for p in points {
+                    shift(p);
+                }
+            }
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
+                shift_rect(rect)
+            }
+            Self::Text { pos, .. } | Self::Badge { pos, .. } => shift(pos),
+        }
     }
 
     /// Bounding box `[min_x, min_y, max_x, max_y]` in image-pixel space.
@@ -1107,12 +800,7 @@ impl Annotation {
                 let half = width * 0.5;
                 [min_x - half, min_y - half, max_x + half, max_y + half]
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => [
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => [
                 rect[0].min(rect[2]),
                 rect[1].min(rect[3]),
                 rect[0].max(rect[2]),
@@ -1122,15 +810,10 @@ impl Annotation {
                 pos,
                 text,
                 font_size,
-                style,
                 ..
             } => {
                 let (w, h) = crate::renderer::measure_text_size(text, *font_size);
-                let pad = if *style == TextStyle::Pill {
-                    (*font_size * 0.35).clamp(6.0, 14.0)
-                } else {
-                    2.0
-                };
+                let pad = 2.0;
                 [
                     pos.x - pad,
                     pos.y - pad * 0.6,
@@ -1151,11 +834,7 @@ impl Annotation {
         let margin = hit_margin.max(6.0);
         match self {
             Self::Rectangle {
-                start,
-                end,
-                width,
-                fill_color,
-                ..
+                start, end, width, ..
             } => {
                 let min_x = start.x.min(end.x);
                 let min_y = start.y.min(end.y);
@@ -1169,10 +848,7 @@ impl Annotation {
                 if !in_outer {
                     return false;
                 }
-                if fill_color.is_some()
-                    || (max_x - min_x) <= tol * 2.5
-                    || (max_y - min_y) <= tol * 2.5
-                {
+                if (max_x - min_x) <= tol * 2.5 || (max_y - min_y) <= tol * 2.5 {
                     return true;
                 }
                 let in_inner = p.x > min_x + tol
@@ -1182,11 +858,7 @@ impl Annotation {
                 !in_inner
             }
             Self::Ellipse {
-                start,
-                end,
-                width,
-                fill_color,
-                ..
+                start, end, width, ..
             } => {
                 let cx = (start.x + end.x) * 0.5;
                 let cy = (start.y + end.y) * 0.5;
@@ -1197,7 +869,7 @@ impl Annotation {
                 if outer > 1.0 {
                     return false;
                 }
-                if fill_color.is_some() || rx <= tol || ry <= tol {
+                if rx <= tol || ry <= tol {
                     return true;
                 }
                 let inner = ((p.x - cx) / (rx - tol)).powi(2) + ((p.y - cy) / (ry - tol)).powi(2);
@@ -1243,12 +915,7 @@ impl Annotation {
                     .windows(2)
                     .any(|seg| point_to_segment_distance(p, seg[0], seg[1]) <= tol)
             }
-            Self::Mosaic { rect, .. }
-            | Self::SecureBlur { rect, .. }
-            | Self::Blur { rect, .. }
-            | Self::BlackOut { rect }
-            | Self::Spotlight { rect, .. }
-            | Self::Eraser { rect } => {
+            Self::Mosaic { rect, .. } | Self::Spotlight { rect, .. } | Self::Eraser { rect } => {
                 let min_x = rect[0].min(rect[2]) - margin;
                 let min_y = rect[1].min(rect[3]) - margin;
                 let max_x = rect[0].max(rect[2]) + margin;
@@ -1276,6 +943,48 @@ impl Annotation {
             .enumerate()
             .rev()
             .find_map(|(idx, ann)| ann.hit_test_point(p, hit_margin).then_some(idx))
+    }
+
+    /// Hit-tests annotations from top to bottom. When `border_only_boxes` is true (a drawing tool
+    /// is active), solid box effects (Mosaic/Spotlight/Eraser) only match along their borders so
+    /// users can keep drawing inside them while still dragging them by an edge.
+    pub fn hit_index_for_mode(
+        annotations: &[Self],
+        p: Point<f32>,
+        hit_margin: f32,
+        border_only_boxes: bool,
+    ) -> Option<usize> {
+        if !border_only_boxes {
+            return Self::hit_index(annotations, p, hit_margin);
+        }
+        let margin = hit_margin.max(6.0);
+        annotations.iter().enumerate().rev().find_map(|(idx, ann)| {
+            let hit = match ann {
+                Self::Mosaic { rect, .. }
+                | Self::Spotlight { rect, .. }
+                | Self::Eraser { rect } => {
+                    let min_x = rect[0].min(rect[2]);
+                    let min_y = rect[1].min(rect[3]);
+                    let max_x = rect[0].max(rect[2]);
+                    let max_y = rect[1].max(rect[3]);
+                    let tol = margin.max(8.0);
+                    let in_outer = p.x >= min_x - tol
+                        && p.x <= max_x + tol
+                        && p.y >= min_y - tol
+                        && p.y <= max_y + tol;
+                    let in_inner = p.x > min_x + tol
+                        && p.x < max_x - tol
+                        && p.y > min_y + tol
+                        && p.y < max_y - tol;
+                    in_outer
+                        && (!in_inner
+                            || (max_x - min_x) <= tol * 2.5
+                            || (max_y - min_y) <= tol * 2.5)
+                }
+                _ => ann.hit_test_point(p, hit_margin),
+            };
+            hit.then_some(idx)
+        })
     }
 }
 
@@ -1392,7 +1101,6 @@ mod tests {
             ToolKind::from_config_value("Mosaic"),
             Some(ToolKind::Mosaic)
         );
-        assert_eq!(ToolKind::from_config_value("Blur"), Some(ToolKind::Blur));
         assert_eq!(
             ToolKind::from_config_value("Eraser"),
             Some(ToolKind::Eraser)
@@ -1407,7 +1115,6 @@ mod tests {
             Point::new(300.0, 200.0),
             PALETTE[0],
             12.0,
-            false,
             false,
             1.0,
         )
@@ -1432,8 +1139,6 @@ mod tests {
                 end: Point::new(200.0, 200.0),
                 color: PALETTE[0],
                 width: 4.0,
-                stroke_type: StrokeType::SolidLine,
-                fill_color: None,
             },
             Annotation::Badge {
                 pos: Point::new(100.0, 100.0),
@@ -1498,12 +1203,29 @@ mod tests {
             20.0
         );
         assert!(tool_size_spec(ToolKind::Mosaic).unwrap().default_value() >= 14.0);
-        assert_eq!(normalize_ui_tool(ToolKind::SecureBlur), ToolKind::Mosaic);
-        assert_eq!(normalize_ui_tool(ToolKind::Blur), ToolKind::Mosaic);
-        assert_eq!(normalize_ui_tool(ToolKind::BlackOut), ToolKind::Mosaic);
-        assert_eq!(normalize_ui_tool(ToolKind::Rectangle), ToolKind::Rectangle);
-        assert!(tool_size_spec(ToolKind::Select).is_none());
         assert!(tool_size_spec(ToolKind::Eraser).is_none());
+    }
+
+    #[test]
+    fn hit_index_for_mode_skips_filled_box_interior_while_drawing() {
+        let anns = vec![Annotation::Mosaic {
+            rect: [100.0, 100.0, 260.0, 260.0],
+            block_size: 12.0,
+        }];
+        let inside = Point::new(180.0, 180.0);
+        let on_edge = Point::new(100.0, 180.0);
+        assert_eq!(
+            Annotation::hit_index_for_mode(&anns, inside, 8.0, false),
+            Some(0)
+        );
+        assert_eq!(
+            Annotation::hit_index_for_mode(&anns, inside, 8.0, true),
+            None
+        );
+        assert_eq!(
+            Annotation::hit_index_for_mode(&anns, on_edge, 8.0, true),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1513,7 +1235,6 @@ mod tests {
             Point::new(10.0, 10.0),
             PALETTE[0],
             3.5,
-            false,
             false,
             1.0,
         )

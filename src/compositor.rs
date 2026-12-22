@@ -86,13 +86,22 @@ impl CompositorBackend for WindowsBackend {
         &self,
         exe: &Path,
         image_path: &Path,
-        _monitor: &MonitorInfo,
-        _local_x: i32,
-        _local_y: i32,
+        monitor: &MonitorInfo,
+        local_x: i32,
+        local_y: i32,
         debug: bool,
     ) -> bool {
+        use std::os::windows::process::CommandExt;
         let mut cmd = Command::new(exe);
-        cmd.arg("pin").arg(image_path);
+        cmd.arg("pin")
+            .arg("--monitor")
+            .arg(&monitor.name)
+            .arg("--x")
+            .arg(local_x.to_string())
+            .arg("--y")
+            .arg(local_y.to_string())
+            .arg(image_path)
+            .creation_flags(crate::windows::process::CREATE_NO_WINDOW);
         if debug {
             cmd.arg("--debug");
         }

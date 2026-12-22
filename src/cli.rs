@@ -69,7 +69,25 @@ pub enum Subcommands {
     #[command(about = "Pick a pixel color from the frozen screen (HEX / RGB / HSL)")]
     Color,
     #[command(about = "Select a screen region for built-in OCR text recognition")]
-    Ocr,
+    Ocr {
+        #[arg(
+            long,
+            conflicts_with = "no_window",
+            help = "Open the OCR & translation result window after recognition"
+        )]
+        window: bool,
+        #[arg(
+            long,
+            conflicts_with = "window",
+            help = "Copy text and notify without opening the result window"
+        )]
+        no_window: bool,
+        #[arg(
+            long,
+            help = "Print recognized text to stdout (skips the result window unless --window is also set)"
+        )]
+        stdout: bool,
+    },
     #[command(about = "Select a screen region to scan a QR code or barcode")]
     Scan,
     #[command(about = "Generate and pin a QR code card from text or clipboard")]
@@ -119,10 +137,12 @@ pub enum Subcommands {
         body: String,
         #[arg(long, default_value_t = 8000)]
         timeout: u32,
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["url", "ocr_file"])]
         file: Option<PathBuf>,
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["file", "ocr_file"])]
         url: Option<String>,
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["file", "url"])]
+        ocr_file: Option<PathBuf>,
     },
     #[command(hide = true)]
     Overlay {

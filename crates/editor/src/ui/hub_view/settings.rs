@@ -658,11 +658,12 @@ impl HubView {
         let ocr_order = self.config.ocr.ordered_all_presets();
         let ocr_total = ocr_order.len();
         let ocr_auto_dl = self.config.ocr.auto_download;
+        let ocr_open_window = self.config.ocr.open_result_window;
         let ocr_downloading = self.ocr_downloading;
 
         settings_group(
             t,
-            "离线 OCR 模型",
+            "离线 OCR",
             None,
             surface_card(t)
                 .child(compact_toggle_row(
@@ -672,6 +673,16 @@ impl HubView {
                     ocr_auto_dl,
                     cx.listener(|this, _, _, cx| {
                         this.toggle_ocr_auto_download(cx);
+                    }),
+                ))
+                .child(divider(t))
+                .child(compact_toggle_row(
+                    t,
+                    "open-external.svg",
+                    "识别后自动打开结果窗口",
+                    ocr_open_window,
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_ocr_open_result_window(cx);
                     }),
                 ))
                 .child(divider(t))

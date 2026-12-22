@@ -129,9 +129,12 @@ pub fn run(mut args: Args) -> Result<()> {
             timeout,
             file,
             url,
+            ocr_file,
         }) => {
             if let Some(path) = file {
                 crate::save::run_file_action_notification(summary, body, *timeout, path);
+            } else if let Some(ocr_path) = ocr_file {
+                crate::save::run_ocr_action_notification(summary, body, *timeout, ocr_path);
             } else if let Some(url) = url {
                 hyshot_editor::notify::wait_url_notification(summary, body, url, *timeout);
             }
@@ -271,7 +274,25 @@ pub fn run(mut args: Args) -> Result<()> {
         Subcommands::Color => {
             capture_studio::run_smart_capture(CaptureMode::ColorPicker, debug, &config)
         }
-        Subcommands::Ocr => capture_studio::run_smart_capture(CaptureMode::Ocr, debug, &config),
+        Subcommands::Ocr {
+            window,
+            no_window,
+            stdout,
+        } => capture_studio::run_smart_capture_with_options(
+            CaptureMode::Ocr,
+            debug,
+            &config,
+            capture_studio::OcrRunOptions {
+                open_window: if window {
+                    Some(true)
+                } else if no_window {
+                    Some(false)
+                } else {
+                    None
+                },
+                print_stdout: stdout,
+            },
+        ),
         Subcommands::Scan => capture_studio::run_smart_capture(CaptureMode::ScanQr, debug, &config),
         Subcommands::Qr { text } => capture_studio::run_qr_pin(text, debug, &config),
         Subcommands::External { name } => {

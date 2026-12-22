@@ -1511,6 +1511,11 @@ impl HubView {
         }
     }
 
+    fn toggle_ocr_open_result_window(&mut self, cx: &mut Context<Self>) {
+        self.config.ocr.open_result_window = !self.config.ocr.open_result_window;
+        self.persist_change("已保存", cx);
+    }
+
     fn download_ocr_preset(&mut self, preset: OcrModelPreset, cx: &mut Context<Self>) {
         if self.ocr_downloading.is_some() {
             self.toast = ToastState::Success("已有模型正在下载，请稍候".to_string());

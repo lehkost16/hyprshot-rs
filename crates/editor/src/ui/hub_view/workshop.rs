@@ -67,7 +67,7 @@ impl HubView {
                             "ocr.svg",
                             true,
                             cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(HubAction::Ocr, window, cx);
+                                this.dispatch_action(HubAction::OcrWindow, window, cx);
                             }),
                         ))
                     })

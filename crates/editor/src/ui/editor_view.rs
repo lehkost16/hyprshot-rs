@@ -782,66 +782,73 @@ impl EditorView {
         self.context_menu_pos = None;
         let composed = render_composed_image(&self.base_image, &self.annotations);
         let ocr_prefs = self.ocr_preferences.clone();
+        let open_result_window = ocr_prefs.open_result_window;
+        let notifications = self.notifications;
+        let timeout = self.notification_timeout;
         self.show_status("正在识别文字…", false, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     let lines = ocr::recognize_image_with_prefs(&composed, &ocr_prefs)?;
+                    if lines.is_empty() {
+                        return Ok::<(usize, Option<String>), anyhow::Error>((0, None));
+                    }
                     let joined = lines.join("\n");
-                    if !joined.is_empty() {
-                        let _ = crate::clipboard::copy_text_to_clipboard(&joined);
-                    }
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
-                    let tmp_dir = dirs::runtime_dir()
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("hyshot");
-                    let _ = std::fs::create_dir_all(&tmp_dir);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &tmp_dir,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
-                    let tmp_path =
-                        tmp_dir.join(format!("hyshot-ocr-{}-{stamp}.txt", std::process::id()));
-                    let wrote = {
-                        use std::io::Write;
-                        let mut opts = std::fs::OpenOptions::new();
-                        opts.create_new(true).write(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            opts.mode(0o600);
+                    let copy_err = crate::clipboard::copy_text_to_clipboard(&joined)
+                        .err()
+                        .map(|err| err.to_string());
+                    if ocr_prefs.open_result_window {
+                        match ocr::write_temp_text_file(&joined) {
+                            Ok(tmp_path) => {
+                                if let Ok(exe) = std::env::current_exe()
+                                    && let Ok(mut child) = std::process::Command::new(exe)
+                                        .args(["ocr-result", "--delete-after", "--file"])
+                                        .arg(&tmp_path)
+                                        .stdin(std::process::Stdio::null())
+                                        .stdout(std::process::Stdio::null())
+                                        .stderr(std::process::Stdio::null())
+                                        .spawn()
+                                {
+                                    std::thread::spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                } else {
+                                    let _ = std::fs::remove_file(&tmp_path);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Warning: failed to stage OCR temp file: {err}");
+                            }
                         }
-                        opts.open(&tmp_path)
-                            .and_then(|mut f| f.write_all(joined.as_bytes()))
-                            .is_ok()
-                    };
-                    if wrote
-                        && let Ok(exe) = std::env::current_exe()
-                        && let Ok(mut child) = std::process::Command::new(exe)
-                            .args(["ocr-result", "--delete-after", "--file"])
-                            .arg(&tmp_path)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                    {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
+                    } else if notifications {
+                        let preview = ocr::truncate_preview(&joined, 120);
+                        let (summary, body) = match &copy_err {
+                            None => (format!("已复制 {} 行文字", lines.len()), preview),
+                            Some(err) => ("复制识别结果失败".to_string(), format!("{err} · {preview}")),
+                        };
+                        match ocr::write_temp_text_file(&joined) {
+                            Ok(tmp_path) => {
+                                crate::notify::spawn_ocr_notification(
+                                    &summary, &body, timeout, &tmp_path,
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("Warning: failed to stage OCR temp file: {err}");
+                                crate::notify::send(&summary, body, "edit-copy", timeout);
+                            }
+                        }
                     }
-                    Ok::<usize, anyhow::Error>(lines.len())
+                    Ok((lines.len(), copy_err))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match res {
-                Ok(count) => view.show_status(format!("OCR 已识别 {count} 行文字"), false, cx),
+                Ok((0, _)) => view.show_status("未检测到文字", true, cx),
+                Ok((_, Some(err))) => view.show_status(format!("OCR 复制失败：{err}"), true, cx),
+                Ok((count, None)) if open_result_window => {
+                    view.show_status(format!("OCR 已识别 {count} 行文字（已复制）"), false, cx);
+                }
+                Ok((count, None)) => view.show_status(format!("已复制 {count} 行文字"), false, cx),
                 Err(err) => {
                     view.show_status(format!("OCR 识别失败：{err}"), true, cx);
                 }

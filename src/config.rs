@@ -480,7 +480,9 @@ impl Config {
             } else if line.starts_with("[editor]") {
                 result.push_str("\n# Inline annotation & floating Pin window preferences\n");
             } else if line.starts_with("[ocr]") {
-                result.push_str("\n# Built-in offline OCR model priority & auto-download\n");
+                result.push_str(
+                    "\n# Built-in offline OCR model priority, auto-download, and result window\n",
+                );
             } else if line.starts_with("[external.") {
                 result.push_str(
                     "\n# External tool command ({path} is replaced with a temporary PNG)\n",

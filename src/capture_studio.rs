@@ -23,7 +23,40 @@ use crate::geometry::Geometry;
 use crate::save;
 use crate::workflow;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcrRunOptions {
+    pub open_window: Option<bool>,
+    pub print_stdout: bool,
+}
+
+pub fn resolve_ocr_open_window(
+    config_open_window: bool,
+    cli_open_window: Option<bool>,
+    cli_stdout: bool,
+    overlay_override: Option<bool>,
+) -> bool {
+    if let Some(force) = overlay_override {
+        return force;
+    }
+    if let Some(force) = cli_open_window {
+        return force;
+    }
+    if cli_stdout {
+        return false;
+    }
+    config_open_window
+}
+
 pub fn run_smart_capture(mode: CaptureMode, debug: bool, config: &Config) -> Result<()> {
+    run_smart_capture_with_options(mode, debug, config, OcrRunOptions::default())
+}
+
+pub fn run_smart_capture_with_options(
+    mode: CaptureMode,
+    debug: bool,
+    config: &Config,
+    ocr_opts: OcrRunOptions,
+) -> Result<()> {
     let (raw_app, raw_title) = crate::compositor::active_window_info();
     // Ignore Hyshot's own Hub window when triggered from Studio so %a/%t stay clean.
     let (active_app, active_title) = if raw_app.eq_ignore_ascii_case("hyshot")
@@ -71,7 +104,7 @@ pub fn run_smart_capture(mode: CaptureMode, debug: bool, config: &Config) -> Res
             let _ = hyshot_editor::qr::scan_and_notify(&image, !silent, notif_timeout)?;
             Ok(())
         }
-        CaptureOutcome::Ocr { image } => {
+        CaptureOutcome::Ocr { image, open_window } => {
             let primary = config.ocr.primary_preset();
             if !hyshot_editor::ocr::is_preset_installed(primary)
                 && config.ocr.auto_download
@@ -98,8 +131,54 @@ pub fn run_smart_capture(mode: CaptureMode, debug: bool, config: &Config) -> Res
                 }
                 Ok(lines) => {
                     let joined = lines.join("\n");
-                    let _ = hyshot_editor::clipboard::copy_text_to_clipboard(&joined);
-                    run_ocr_result_action(lines, debug, config)
+                    if ocr_opts.print_stdout {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "{joined}");
+                        let _ = out.flush();
+                    }
+                    let copy_res = hyshot_editor::clipboard::copy_text_to_clipboard(&joined);
+                    if let Err(ref err) = copy_res {
+                        eprintln!("Warning: failed to copy OCR text to clipboard: {err}");
+                    }
+                    let should_open_window = resolve_ocr_open_window(
+                        config.ocr.open_result_window,
+                        ocr_opts.open_window,
+                        ocr_opts.print_stdout,
+                        open_window,
+                    );
+                    if should_open_window {
+                        return run_ocr_result_action(lines, debug, config);
+                    }
+                    if !silent {
+                        let preview = hyshot_editor::ocr::truncate_preview(&joined, 120);
+                        let (summary, body) = match &copy_res {
+                            Ok(()) => (format!("已复制 {} 行文字", lines.len()), preview),
+                            Err(err) => ("复制识别结果失败".to_string(), format!("{err} · {preview}")),
+                        };
+                        match hyshot_editor::ocr::write_temp_text_file(&joined) {
+                            Ok(tmp_path) => {
+                                hyshot_editor::notify::spawn_ocr_notification(
+                                    &summary,
+                                    &body,
+                                    notif_timeout,
+                                    &tmp_path,
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "Warning: failed to stage OCR temp file for notification: {err}"
+                                );
+                                hyshot_editor::notify::send(
+                                    &summary,
+                                    body,
+                                    "edit-copy",
+                                    notif_timeout,
+                                );
+                            }
+                        }
+                    }
+                    copy_res
                 }
                 Err(err) => {
                     if !silent {
@@ -374,7 +453,9 @@ pub fn run_ocr_result_from_file(
     }
 
     let joined = lines.join("\n");
-    let _ = hyshot_editor::clipboard::copy_text_to_clipboard(&joined);
+    if let Err(err) = hyshot_editor::clipboard::copy_text_to_clipboard(&joined) {
+        eprintln!("Warning: failed to copy OCR text to clipboard: {err}");
+    }
     run_ocr_result_action(lines, debug, config)
 }
 
@@ -618,5 +699,21 @@ mod tests {
             compute_pin_monitor_position(&dp2, top_left, 780, 480),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn ocr_window_precedence_avoids_conflicting_flags() {
+        // Default follows config.
+        assert!(!resolve_ocr_open_window(false, None, false, None));
+        assert!(resolve_ocr_open_window(true, None, false, None));
+        // --stdout skips blocking window unless --window explicitly requests it.
+        assert!(!resolve_ocr_open_window(true, None, true, None));
+        assert!(resolve_ocr_open_window(false, Some(true), true, None));
+        // Explicit CLI --window / --no-window override config.
+        assert!(resolve_ocr_open_window(false, Some(true), false, None));
+        assert!(!resolve_ocr_open_window(true, Some(false), false, None));
+        // Capture overlay Shift+O override always wins.
+        assert!(resolve_ocr_open_window(false, Some(false), true, Some(true)));
+        assert!(!resolve_ocr_open_window(true, Some(true), false, Some(false)));
     }
 }

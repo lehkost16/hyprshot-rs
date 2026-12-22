@@ -133,6 +133,7 @@ pub enum HubAction {
     AbortSession(String),
     ColorPicker,
     Ocr,
+    OcrWindow,
     OcrFile(PathBuf),
     ScanQr,
     GenerateQr(Option<String>),

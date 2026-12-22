@@ -94,11 +94,13 @@ fn copy_image_to_clipboard(image_bytes: &[u8]) -> Result<()> {
     hyshot_editor::clipboard::copy_png_bytes_to_clipboard(image_bytes)
 }
 
-/// Action keys attached to the saved-media notification.
+/// Action keys attached to notifications.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ACTION_GALLERY: &str = "open-gallery";
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ACTION_DELETE: &str = "delete-file";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const ACTION_OPEN_OCR: &str = "open-ocr";
 
 /// Minimum on-screen time for a notification carrying action buttons.
 ///
@@ -211,9 +213,40 @@ fn resolve_exe_from_candidate(candidate: Option<PathBuf>) -> PathBuf {
     PathBuf::from("hyshot")
 }
 
-/// Runs inside the detached `hyshot notify-wait` helper process.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrNotificationAction {
+    OpenResult,
+    Ignore,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_ocr_action(action: &str) -> OcrNotificationAction {
+    match action {
+        ACTION_OPEN_OCR | "default" => OcrNotificationAction::OpenResult,
+        _ => OcrNotificationAction::Ignore,
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, path: &Path) {
+struct RemoveOnDrop<'a>(&'a Path);
+
+#[cfg(target_os = "linux")]
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_action_notification(
+    summary: &str,
+    body: &str,
+    timeout_ms: u32,
+    actions: Vec<&str>,
+    watchdog_cleanup: Option<PathBuf>,
+    mut on_action: impl FnMut(&str, Option<&str>, &zbus::blocking::Proxy<'_>, u32),
+) {
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
@@ -256,7 +289,6 @@ pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, 
         }
     };
 
-    let actions = vec![ACTION_GALLERY, "查看画廊", ACTION_DELETE, "删除"];
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from("hyshot"));
     let id: u32 = match proxy.call(
@@ -283,6 +315,9 @@ pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, 
     let max_wait = Duration::from_millis(u64::from(timeout_ms).saturating_add(120_000));
     std::thread::spawn(move || {
         std::thread::sleep(max_wait);
+        if let Some(path) = watchdog_cleanup {
+            let _ = std::fs::remove_file(path);
+        }
         std::process::exit(0);
     });
 
@@ -304,18 +339,8 @@ pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, 
                 if let Ok((nid, action)) = msg.body().deserialize::<(u32, String)>()
                     && nid == id
                 {
-                    match classify_file_action(&action) {
-                        FileNotificationAction::OpenGallery => {
-                            let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,));
-                            exec_gallery(activation_token.as_deref());
-                            break;
-                        }
-                        FileNotificationAction::DeleteFile => {
-                            let _ = std::fs::remove_file(path);
-                            break;
-                        }
-                        FileNotificationAction::Ignore => break,
-                    }
+                    on_action(&action, activation_token.as_deref(), &proxy, id);
+                    break;
                 }
             }
             "NotificationClosed" => {
@@ -330,8 +355,62 @@ pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, 
     }
 }
 
+/// Runs inside the detached `hyshot notify-wait` helper process for saved media.
+#[cfg(target_os = "linux")]
+pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, path: &Path) {
+    let actions = vec![ACTION_GALLERY, "查看画廊", ACTION_DELETE, "删除"];
+    wait_action_notification(
+        summary,
+        body,
+        timeout_ms,
+        actions,
+        None,
+        |action, activation_token, proxy, id| match classify_file_action(action) {
+            FileNotificationAction::OpenGallery => {
+                let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,));
+                exec_gallery(activation_token);
+            }
+            FileNotificationAction::DeleteFile => {
+                let _ = std::fs::remove_file(path);
+            }
+            FileNotificationAction::Ignore => {}
+        },
+    );
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn run_file_action_notification(summary: &str, body: &str, timeout_ms: u32, _path: &Path) {
+    let _ = Notification::new()
+        .appname("Hyshot")
+        .summary(summary)
+        .body(body)
+        .timeout(timeout_ms.min(i32::MAX as u32) as i32)
+        .show();
+}
+
+/// Runs inside the detached `hyshot notify-wait` helper process for OCR text notifications.
+#[cfg(target_os = "linux")]
+pub fn run_ocr_action_notification(summary: &str, body: &str, timeout_ms: u32, ocr_path: &Path) {
+    let _cleanup = RemoveOnDrop(ocr_path);
+    let actions = vec![ACTION_OPEN_OCR, "查看 / 翻译"];
+    wait_action_notification(
+        summary,
+        body,
+        timeout_ms,
+        actions,
+        Some(ocr_path.to_path_buf()),
+        |action, activation_token, proxy, id| {
+            if classify_ocr_action(action) == OcrNotificationAction::OpenResult {
+                let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,));
+                exec_ocr_result(ocr_path, activation_token);
+            }
+        },
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_ocr_action_notification(summary: &str, body: &str, timeout_ms: u32, ocr_path: &Path) {
+    let _ = std::fs::remove_file(ocr_path);
     let _ = Notification::new()
         .appname("Hyshot")
         .summary(summary)
@@ -353,6 +432,22 @@ fn exec_gallery(activation_token: Option<&str>) {
     // Replace the helper process so the watchdog thread vanishes and no child race occurs.
     let err = cmd.exec();
     eprintln!("Warning: failed to launch gallery: {err}");
+}
+
+#[cfg(target_os = "linux")]
+fn exec_ocr_result(ocr_path: &Path, activation_token: Option<&str>) {
+    use std::os::unix::process::CommandExt;
+
+    let exe = resolve_exe_from_candidate(std::env::current_exe().ok());
+    let mut cmd = Command::new(exe);
+    cmd.args(["ocr-result", "--delete-after", "--file"])
+        .arg(ocr_path);
+    if let Some(token) = activation_token {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    // Replace the helper process so the watchdog thread vanishes and the temp file stays for ocr-result.
+    let err = cmd.exec();
+    eprintln!("Warning: failed to launch OCR result window: {err}");
 }
 
 pub fn open_path(path: &Path) {
@@ -698,5 +793,29 @@ mod tests {
             PathBuf::from("hyshot")
         );
         assert_eq!(resolve_exe_from_candidate(None), PathBuf::from("hyshot"));
+
+        assert_eq!(
+            classify_ocr_action(ACTION_OPEN_OCR),
+            OcrNotificationAction::OpenResult
+        );
+        assert_eq!(
+            classify_ocr_action("default"),
+            OcrNotificationAction::OpenResult
+        );
+        assert_eq!(
+            classify_ocr_action("unknown"),
+            OcrNotificationAction::Ignore
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = dir.path().join("ocr.txt");
+            std::fs::write(&tmp, b"hello").unwrap();
+            {
+                let _guard = RemoveOnDrop(&tmp);
+            }
+            assert!(!tmp.exists());
+        }
     }
 }

@@ -168,6 +168,9 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
         HubAction::Ocr => {
             cmd.arg("ocr");
         }
+        HubAction::OcrWindow => {
+            cmd.args(["ocr", "--window"]);
+        }
         HubAction::OcrFile(path) => {
             cmd.args(["ocr-result", "--file"]).arg(path);
         }
@@ -536,6 +539,7 @@ mod tests {
         hub.editor.exit_after_copy = true;
         hub.ocr.model_priority = vec!["v6-small".into(), "v6-medium".into(), "v6-tiny".into()];
         hub.ocr.auto_download = false;
+        hub.ocr.open_result_window = true;
         hub.external.insert(
             "qr".into(),
             HubExternalTool {
@@ -559,6 +563,7 @@ mod tests {
             vec!["v6-small", "v6-medium", "v6-tiny"]
         );
         assert!(!config.ocr.auto_download);
+        assert!(config.ocr.open_result_window);
         assert_eq!(config.external["qr"].command, "zbarimg {path}");
     }
 

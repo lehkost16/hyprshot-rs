@@ -104,6 +104,69 @@ pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u
     });
 }
 
+/// Spawns a detached `hyshot notify-wait` helper so clicking the OCR toast
+/// opens the full OCR & translation window even after the caller exits.
+/// Takes ownership of deleting `ocr_file` if spawning fails or on non-Linux.
+pub fn spawn_ocr_notification(
+    summary: &str,
+    body: &str,
+    timeout_ms: u32,
+    ocr_file: &std::path::Path,
+) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = std::fs::remove_file(ocr_file);
+        send(summary, body, "edit-copy", timeout_ms);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let effective_timeout = timeout_ms.max(8000);
+        let Ok(exe) = std::env::current_exe() else {
+            let _ = std::fs::remove_file(ocr_file);
+            send(summary, body, "edit-copy", timeout_ms);
+            return;
+        };
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "notify-wait",
+            "--summary",
+            summary,
+            "--body",
+            body,
+            "--timeout",
+            &effective_timeout.to_string(),
+            "--ocr-file",
+        ])
+        .arg(ocr_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Detach into its own session so closing the caller never kills the toast watcher.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Reap in a daemon thread so long-lived editor windows never accumulate zombies.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(ocr_file);
+                send(summary, body, "edit-copy", timeout_ms);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn wait_url_notification(summary: &str, body: &str, _url: &str, timeout_ms: u32) {
     send(summary, body, "dialog-information", timeout_ms);

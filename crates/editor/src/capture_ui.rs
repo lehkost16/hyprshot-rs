@@ -150,6 +150,7 @@ pub enum CaptureOutcome {
     },
     Ocr {
         image: RgbaImage,
+        open_window: Option<bool>,
     },
     PickColor(String),
     PinClipboard,
@@ -1347,7 +1348,10 @@ impl CaptureOverlayView {
             CaptureMode::Ocr => {
                 self.complete_selection_with(
                     false,
-                    |image, _| CaptureOutcome::Ocr { image },
+                    |image, _| CaptureOutcome::Ocr {
+                        image,
+                        open_window: None,
+                    },
                     window,
                     cx,
                 );
@@ -2142,7 +2146,10 @@ impl CaptureOverlayView {
                                 cx.stop_propagation();
                                 this.complete_selection_with(
                                     false,
-                                    |image, _| CaptureOutcome::Ocr { image },
+                                    |image, _| CaptureOutcome::Ocr {
+                                        image,
+                                        open_window: None,
+                                    },
                                     window,
                                     cx,
                                 );
@@ -3478,11 +3485,14 @@ impl Render for CaptureOverlayView {
                         if this.mode == CaptureMode::Full
                             && this.selection.is_some()
                             && this.ocr_available
-                            && this.active_tool.is_none() =>
+                            && this.active_tool.is_none()
+                            && !ctrl
+                            && !ev.keystroke.modifiers.alt =>
                     {
+                        let open_window = ev.keystroke.modifiers.shift.then_some(true);
                         this.complete_selection_with(
                             false,
-                            |image, _| CaptureOutcome::Ocr { image },
+                            move |image, _| CaptureOutcome::Ocr { image, open_window },
                             window,
                             cx,
                         );

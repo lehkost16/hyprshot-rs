@@ -509,12 +509,14 @@ fn internal_clipboard_and_notify_helpers_parse_cleanly() {
             timeout,
             file,
             url,
+            ocr_file,
         } => {
             assert_eq!(summary, "-leading-hyphen");
             assert_eq!(body, "-body-text");
             assert_eq!(timeout, 9000);
             assert_eq!(file, Some(PathBuf::from("/tmp/shot.png")));
             assert_eq!(url, None);
+            assert_eq!(ocr_file, None);
         }
         other => panic!("expected NotifyWait, got {other:?}"),
     }
@@ -548,7 +550,84 @@ fn new_tool_subcommands_parse_cleanly() {
     ));
 
     let ocr = crate::cli::Args::try_parse_from(["hyshot", "ocr"]).unwrap();
-    assert!(matches!(ocr.subcommand, Some(crate::cli::Subcommands::Ocr)));
+    match ocr.subcommand {
+        Some(crate::cli::Subcommands::Ocr {
+            window,
+            no_window,
+            stdout,
+        }) => {
+            assert!(!window && !no_window && !stdout);
+        }
+        other => panic!("expected Ocr, got {other:?}"),
+    }
+
+    let ocr_stdout_win =
+        crate::cli::Args::try_parse_from(["hyshot", "ocr", "--stdout", "--window"]).unwrap();
+    match ocr_stdout_win.subcommand {
+        Some(crate::cli::Subcommands::Ocr {
+            window,
+            no_window,
+            stdout,
+        }) => {
+            assert!(window && !no_window && stdout);
+        }
+        other => panic!("expected Ocr, got {other:?}"),
+    }
+
+    let ocr_no_win = crate::cli::Args::try_parse_from(["hyshot", "ocr", "--no-window"]).unwrap();
+    match ocr_no_win.subcommand {
+        Some(crate::cli::Subcommands::Ocr {
+            window,
+            no_window,
+            stdout,
+        }) => {
+            assert!(!window && no_window && !stdout);
+        }
+        other => panic!("expected Ocr, got {other:?}"),
+    }
+
+    assert!(crate::cli::Args::try_parse_from(["hyshot", "ocr", "--window", "--no-window"]).is_err());
+
+    let notify_ocr = crate::cli::Args::try_parse_from([
+        "hyshot",
+        "notify-wait",
+        "--summary",
+        "已复制",
+        "--body",
+        "-test",
+        "--ocr-file",
+        "/tmp/ocr.txt",
+    ])
+    .unwrap();
+    match notify_ocr.subcommand {
+        Some(crate::cli::Subcommands::NotifyWait {
+            ocr_file,
+            file,
+            url,
+            ..
+        }) => {
+            assert_eq!(ocr_file, Some(std::path::PathBuf::from("/tmp/ocr.txt")));
+            assert!(file.is_none());
+            assert!(url.is_none());
+        }
+        other => panic!("expected NotifyWait, got {other:?}"),
+    }
+
+    assert!(
+        crate::cli::Args::try_parse_from([
+            "hyshot",
+            "notify-wait",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+            "--file",
+            "/tmp/a.png",
+            "--ocr-file",
+            "/tmp/ocr.txt",
+        ])
+        .is_err()
+    );
 
     let scan = crate::cli::Args::try_parse_from(["hyshot", "scan"]).unwrap();
     assert!(matches!(

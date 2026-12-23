@@ -19,12 +19,13 @@ use crate::ui::text_input::{TextEditor, TextEditorEvent};
 use crate::ui::theme::{self, StudioTheme};
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Application, BorderStyle, Bounds, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, Hsla, IntoElement, KeyDownEvent, LayerShellAnchor, LayerShellKeyboardInteractivity,
-    LayerShellLayer, LayerShellOptions, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Point, Render, RenderImage, ScrollWheelEvent, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, img, linear_color_stop,
-    linear_gradient, outline, point, prelude::*, px, rgb, rgba, size, svg,
+    App, AppContext, Application, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, Entity,
+    FocusHandle, Focusable, Hsla, IntoElement, KeyDownEvent, LayerShellAnchor,
+    LayerShellKeyboardInteractivity, LayerShellLayer, LayerShellOptions, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point, Render, RenderImage, ScrollWheelEvent,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, outline, point, prelude::*, px,
+    rgb, rgba, size, svg,
 };
 use image::{RgbaImage, imageops};
 use std::sync::{Arc, Mutex};
@@ -215,12 +216,235 @@ enum InlineStage {
     Longshot,
 }
 
+#[derive(Clone)]
+struct MonitorSpace {
+    background: Arc<RgbaImage>,
+    /// Bounds in shared virtual space (physical px when `use_physical`, else logical px).
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    logical_x: i32,
+    logical_y: i32,
+    logical_w: f32,
+    logical_h: f32,
+    /// Exact GPUI `window.scale_factor()` recorded on render when `use_physical` is true.
+    display_scale: Option<f32>,
+}
+
+impl MonitorSpace {
+    fn from_overlay(monitor: &CaptureMonitorOverlay, use_physical: bool) -> Self {
+        let logical_w = monitor.logical_width.max(1.0);
+        let logical_h = monitor.logical_height.max(1.0);
+        let (vx, vy, vw, vh) =
+            if use_physical && let Some((px, py, pw, ph)) = monitor.physical_bounds {
+                (px as f32, py as f32, pw.max(1) as f32, ph.max(1) as f32)
+            } else {
+                (
+                    monitor.monitor_x as f32,
+                    monitor.monitor_y as f32,
+                    logical_w,
+                    logical_h,
+                )
+            };
+        Self {
+            background: monitor.background.clone(),
+            vx,
+            vy,
+            vw,
+            vh,
+            logical_x: monitor.monitor_x,
+            logical_y: monitor.monitor_y,
+            logical_w,
+            logical_h,
+            display_scale: None,
+        }
+    }
+
+    fn bounds(&self) -> SelectionRect {
+        SelectionRect {
+            x: self.vx,
+            y: self.vy,
+            w: self.vw,
+            h: self.vh,
+        }
+    }
+
+    fn local_to_virtual_scale(&self, use_physical: bool) -> (f32, f32) {
+        if use_physical {
+            if let Some(s) = self.display_scale {
+                (s, s)
+            } else {
+                (
+                    self.vw / self.logical_w.max(1.0),
+                    self.vh / self.logical_h.max(1.0),
+                )
+            }
+        } else {
+            (1.0, 1.0)
+        }
+    }
+
+    fn bg_scale_xy(&self) -> (f32, f32) {
+        (
+            self.background.width() as f32 / self.vw.max(1.0),
+            self.background.height() as f32 / self.vh.max(1.0),
+        )
+    }
+
+    fn local_to_virtual_point(&self, p: Point<f32>, use_physical: bool) -> Point<f32> {
+        let (sx, sy) = self.local_to_virtual_scale(use_physical);
+        Point::new(self.vx + p.x * sx, self.vy + p.y * sy)
+    }
+
+    fn virtual_to_local_point(&self, p: Point<f32>, use_physical: bool) -> Point<f32> {
+        let (sx, sy) = self.local_to_virtual_scale(use_physical);
+        Point::new(
+            (p.x - self.vx) / sx.max(0.01),
+            (p.y - self.vy) / sy.max(0.01),
+        )
+    }
+
+    fn virtual_to_local_rect(&self, r: SelectionRect, use_physical: bool) -> SelectionRect {
+        let (sx, sy) = self.local_to_virtual_scale(use_physical);
+        SelectionRect {
+            x: (r.x - self.vx) / sx.max(0.01),
+            y: (r.y - self.vy) / sy.max(0.01),
+            w: r.w / sx.max(0.01),
+            h: r.h / sy.max(0.01),
+        }
+    }
+
+    fn local_to_virtual_rect(&self, r: SelectionRect, use_physical: bool) -> SelectionRect {
+        let (sx, sy) = self.local_to_virtual_scale(use_physical);
+        SelectionRect {
+            x: self.vx + r.x * sx,
+            y: self.vy + r.y * sy,
+            w: r.w * sx,
+            h: r.h * sy,
+        }
+    }
+
+    fn contains_point(&self, p: Point<f32>) -> bool {
+        p.x >= self.vx && p.x < self.vx + self.vw && p.y >= self.vy && p.y < self.vy + self.vh
+    }
+}
+
+fn union_monitor_bounds(monitors: &[MonitorSpace]) -> SelectionRect {
+    let Some(first) = monitors.first() else {
+        return SelectionRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        };
+    };
+    let mut min_x = first.vx;
+    let mut min_y = first.vy;
+    let mut max_x = first.vx + first.vw;
+    let mut max_y = first.vy + first.vh;
+    for m in &monitors[1..] {
+        min_x = min_x.min(m.vx);
+        min_y = min_y.min(m.vy);
+        max_x = max_x.max(m.vx + m.vw);
+        max_y = max_y.max(m.vy + m.vh);
+    }
+    SelectionRect {
+        x: min_x,
+        y: min_y,
+        w: (max_x - min_x).max(1.0),
+        h: (max_y - min_y).max(1.0),
+    }
+}
+
+fn find_monitor_containing_point(monitors: &[MonitorSpace], p: Point<f32>) -> Option<usize> {
+    monitors.iter().position(|m| m.contains_point(p))
+}
+
+fn find_nearest_monitor_to_point(monitors: &[MonitorSpace], p: Point<f32>) -> Option<usize> {
+    find_monitor_containing_point(monitors, p).or_else(|| {
+        monitors
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let cx = p.x.clamp(m.vx, m.vx + m.vw);
+                let cy = p.y.clamp(m.vy, m.vy + m.vh);
+                let dx = p.x - cx;
+                let dy = p.y - cy;
+                (dx * dx + dy * dy, idx)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, idx)| idx)
+    })
+}
+
+fn virtual_selection_pixel_size(
+    monitors: &[MonitorSpace],
+    use_physical: bool,
+    v_sel: SelectionRect,
+) -> (u32, u32) {
+    let (out_sx, out_sy) = virtual_output_scale(monitors, use_physical, v_sel);
+    let x0 = (v_sel.x * out_sx).round();
+    let y0 = (v_sel.y * out_sy).round();
+    let x1 = (v_sel.right() * out_sx).round().max(x0 + 1.0);
+    let y1 = (v_sel.bottom() * out_sy).round().max(y0 + 1.0);
+    ((x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+fn virtual_output_scale(
+    monitors: &[MonitorSpace],
+    use_physical: bool,
+    v_sel: SelectionRect,
+) -> (f32, f32) {
+    if use_physical {
+        return (1.0, 1.0);
+    }
+    let mut max_sx = 0.0f32;
+    let mut max_sy = 0.0f32;
+    for m in monitors {
+        if v_sel.intersect(m.bounds()).is_some() {
+            let (sx, sy) = m.bg_scale_xy();
+            max_sx = max_sx.max(sx);
+            max_sy = max_sy.max(sy);
+        }
+    }
+    if max_sx > 0.0 && max_sy > 0.0 {
+        (max_sx, max_sy)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+fn virtual_rect_spans_multiple_monitors(monitors: &[MonitorSpace], v_sel: SelectionRect) -> bool {
+    monitors
+        .iter()
+        .filter(|m| v_sel.intersect(m.bounds()).is_some())
+        .count()
+        > 1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveDrag {
+    mode: DragMode,
+    bounds: SelectionRect,
+    origin_monitor: usize,
+}
+
 struct SharedCaptureSession {
     outcome: Option<CaptureOutcome>,
     final_tool_state: EditorToolState,
     final_prefs: CaptureRuntimePrefs,
+    monitors: Vec<MonitorSpace>,
+    use_physical: bool,
+    virtual_bounds: SelectionRect,
+    selection: Option<SelectionRect>,
+    owner_monitor: Option<usize>,
+    drag: Option<ActiveDrag>,
+    drag_monitor: Option<usize>,
+    drag_cursor: Option<Point<f32>>,
+    owner_annotations: Option<(usize, Vec<Annotation>)>,
+    beautify_preset: Option<BeautifyPreset>,
     active_hover_monitor: Option<usize>,
-    locked_monitor: Option<usize>,
     windows: Vec<gpui::AnyWindowHandle>,
     finished: bool,
 }
@@ -230,20 +454,44 @@ impl SharedCaptureSession {
         initial_tool_state: EditorToolState,
         initial_prefs: CaptureRuntimePrefs,
         initial_monitor_index: usize,
+        monitors: Vec<MonitorSpace>,
+        use_physical: bool,
     ) -> Self {
+        let virtual_bounds = union_monitor_bounds(&monitors);
         Self {
             outcome: None,
             final_tool_state: initial_tool_state,
             final_prefs: initial_prefs,
+            monitors,
+            use_physical,
+            virtual_bounds,
+            selection: None,
+            owner_monitor: None,
+            drag: None,
+            drag_monitor: None,
+            drag_cursor: None,
+            owner_annotations: None,
+            beautify_preset: None,
             active_hover_monitor: Some(initial_monitor_index),
-            locked_monitor: None,
             windows: Vec::new(),
             finished: false,
         }
     }
 
+    fn has_owner_annotations(&self) -> bool {
+        self.owner_annotations
+            .as_ref()
+            .is_some_and(|(_, anns)| !anns.is_empty())
+    }
+
+    fn is_other_dragging(&self, monitor_index: usize) -> bool {
+        self.drag_monitor.is_some_and(|idx| idx != monitor_index)
+    }
+
     fn is_other_locked(&self, monitor_index: usize) -> bool {
-        self.locked_monitor.is_some_and(|idx| idx != monitor_index)
+        self.is_other_dragging(monitor_index)
+            || (self.selection.is_some()
+                && self.owner_monitor.is_some_and(|idx| idx != monitor_index))
     }
 
     fn claim_hover(&mut self, monitor_index: usize) -> bool {
@@ -258,23 +506,33 @@ impl SharedCaptureSession {
         }
     }
 
-    fn set_locked(&mut self, monitor_index: usize, locked: bool) -> bool {
-        let next = if locked {
-            Some(monitor_index)
-        } else if self.locked_monitor == Some(monitor_index) {
-            None
-        } else {
-            self.locked_monitor
-        };
-        if self.locked_monitor != next {
-            self.locked_monitor = next;
-            if locked {
-                self.active_hover_monitor = Some(monitor_index);
-            }
-            true
-        } else {
-            false
+    fn toolbar_monitor_index_for(&self, v_sel: SelectionRect) -> Option<usize> {
+        if self.has_owner_annotations() || self.beautify_preset.is_some() {
+            return self.owner_monitor;
         }
+        let br = Point::new(
+            (v_sel.right() - 0.5).max(v_sel.x),
+            (v_sel.bottom() - 0.5).max(v_sel.y),
+        );
+        find_monitor_containing_point(&self.monitors, br)
+            .or_else(|| find_nearest_monitor_to_point(&self.monitors, br))
+            .or(self.owner_monitor)
+            .or_else(|| (!self.monitors.is_empty()).then_some(0))
+    }
+
+    fn badge_monitor_index_for(&self, v_sel: SelectionRect) -> Option<usize> {
+        let tl = Point::new(v_sel.x, v_sel.y);
+        find_monitor_containing_point(&self.monitors, tl)
+            .or_else(|| find_nearest_monitor_to_point(&self.monitors, tl))
+            .or(self.owner_monitor)
+            .or_else(|| (!self.monitors.is_empty()).then_some(0))
+    }
+
+    fn drag_cursor_on_monitor(&self, monitor_index: usize) -> Option<Point<f32>> {
+        let p_v = self.drag_cursor?;
+        let target = find_nearest_monitor_to_point(&self.monitors, p_v)?;
+        (target == monitor_index)
+            .then(|| self.monitors[monitor_index].virtual_to_local_point(p_v, self.use_physical))
     }
 
     fn is_active_screen(
@@ -287,7 +545,7 @@ impl SharedCaptureSession {
         if has_local_selection {
             return true;
         }
-        if let Some(locked) = self.locked_monitor {
+        if let Some(locked) = self.drag_monitor.or(self.owner_monitor) {
             return locked == monitor_index;
         }
         if let Some(hovered) = self.active_hover_monitor {
@@ -362,20 +620,74 @@ pub fn run_capture_overlay(
         return Ok((None, options.tool_state, options.prefs));
     }
 
+    let fallback_tool_state = options.tool_state.clone();
+    let fallback_prefs = options.prefs.clone();
     let initial_idx = options
         .monitors
         .iter()
         .position(|m| m.name == options.initial_monitor)
         .unwrap_or(0);
-    let session = Arc::new(Mutex::new(SharedCaptureSession::new(
-        options.tool_state.clone(),
-        options.prefs.clone(),
-        initial_idx,
-    )));
-    let session_ref = session.clone();
+    let session_slot: Arc<Mutex<Option<Arc<Mutex<SharedCaptureSession>>>>> =
+        Arc::new(Mutex::new(None));
+    let session_slot_ref = session_slot.clone();
 
     let app = Application::new().with_assets(EditorAssets);
     app.run(move |cx| {
+        let displays = cx.displays();
+        let monitor_count = options.monitors.len();
+        let mut launch_specs: Vec<(CaptureMonitorOverlay, Option<gpui::DisplayId>, bool)> = options
+            .monitors
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, mon)| {
+                let is_initial = idx == initial_idx;
+                let display_id = resolve_display_id(
+                    &displays,
+                    &mon.name,
+                    Some((
+                        mon.monitor_x as f32,
+                        mon.monitor_y as f32,
+                        mon.logical_width,
+                        mon.logical_height,
+                    )),
+                );
+                // Avoid stacking an unbound fullscreen window over the initial monitor
+                // if the backend cannot resolve per-output display handles.
+                if monitor_count > 1 && !is_initial && display_id.is_none() {
+                    return None;
+                }
+                Some((mon, display_id, is_initial))
+            })
+            .collect();
+
+        // Open non-initial monitors first so the initial monitor receives keyboard focus last.
+        launch_specs.sort_by_key(|(_, _, is_initial)| *is_initial);
+
+        // Use Win32 physical virtual-screen coordinates when all outputs report them so
+        // mixed-DPI monitors tile seamlessly without rounding overlap.
+        let use_physical = !launch_specs.is_empty()
+            && launch_specs
+                .iter()
+                .all(|(mon, _, _)| mon.physical_bounds.is_some());
+        let monitor_spaces: Vec<MonitorSpace> = launch_specs
+            .iter()
+            .map(|(mon, _, _)| MonitorSpace::from_overlay(mon, use_physical))
+            .collect();
+        let launched_initial_idx = launch_specs
+            .iter()
+            .position(|(_, _, is_initial)| *is_initial)
+            .unwrap_or(0);
+        let session = Arc::new(Mutex::new(SharedCaptureSession::new(
+            options.tool_state.clone(),
+            options.prefs.clone(),
+            launched_initial_idx,
+            monitor_spaces,
+            use_physical,
+        )));
+        if let Ok(mut slot) = session_slot.lock() {
+            *slot = Some(session.clone());
+        }
+
         let session_for_close = session.clone();
         cx.on_window_closed(move |cx| {
             let remaining: Vec<gpui::AnyWindowHandle> = {
@@ -395,38 +707,9 @@ pub fn run_capture_overlay(
         })
         .detach();
 
-        let displays = cx.displays();
-        let monitor_count = options.monitors.len();
-        let mut launch_specs: Vec<(usize, CaptureMonitorOverlay, Option<gpui::DisplayId>, bool)> =
-            options
-                .monitors
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, mon)| {
-                    let is_initial = idx == initial_idx;
-                    let display_id = resolve_display_id(
-                        &displays,
-                        &mon.name,
-                        Some((
-                            mon.monitor_x as f32,
-                            mon.monitor_y as f32,
-                            mon.logical_width,
-                            mon.logical_height,
-                        )),
-                    );
-                    // Avoid stacking an unbound fullscreen window over the initial monitor
-                    // if the backend cannot resolve per-output display handles.
-                    if monitor_count > 1 && !is_initial && display_id.is_none() {
-                        return None;
-                    }
-                    Some((idx, mon, display_id, is_initial))
-                })
-                .collect();
-
-        // Open non-initial monitors first so the initial monitor receives keyboard focus last.
-        launch_specs.sort_by_key(|(_, _, _, is_initial)| *is_initial);
-
-        for (monitor_index, monitor, display_id, is_initial) in launch_specs {
+        for (monitor_index, (monitor, display_id, is_initial)) in
+            launch_specs.into_iter().enumerate()
+        {
             let w = monitor.logical_width.max(320.0);
             let h = monitor.logical_height.max(240.0);
             let bounds = display_id
@@ -587,16 +870,20 @@ pub fn run_capture_overlay(
         cx.activate(true);
     });
 
-    let (result, updated_state, updated_prefs) = session_ref
+    let (result, updated_state, updated_prefs) = session_slot_ref
         .lock()
-        .map(|mut guard| {
-            (
-                guard.outcome.take(),
-                guard.final_tool_state.clone(),
-                guard.final_prefs.clone(),
-            )
+        .ok()
+        .and_then(|slot| slot.clone())
+        .and_then(|session_ref| {
+            session_ref.lock().ok().map(|mut guard| {
+                (
+                    guard.outcome.take(),
+                    guard.final_tool_state.clone(),
+                    guard.final_prefs.clone(),
+                )
+            })
         })
-        .unwrap_or_default();
+        .unwrap_or((None, fallback_tool_state, fallback_prefs));
     Ok((result, updated_state, updated_prefs))
 }
 
@@ -609,11 +896,15 @@ struct SelectionRect {
 }
 
 impl SelectionRect {
-    fn from_points(a: Point<f32>, b: Point<f32>, max_w: f32, max_h: f32) -> Self {
-        let x0 = a.x.min(b.x).clamp(0.0, max_w);
-        let y0 = a.y.min(b.y).clamp(0.0, max_h);
-        let x1 = a.x.max(b.x).clamp(0.0, max_w);
-        let y1 = a.y.max(b.y).clamp(0.0, max_h);
+    fn from_points_in_bounds(a: Point<f32>, b: Point<f32>, bounds: SelectionRect) -> Self {
+        let min_x = bounds.x;
+        let min_y = bounds.y;
+        let max_x = bounds.right();
+        let max_y = bounds.bottom();
+        let x0 = a.x.min(b.x).clamp(min_x, max_x);
+        let y0 = a.y.min(b.y).clamp(min_y, max_y);
+        let x1 = a.x.max(b.x).clamp(min_x, max_x);
+        let y1 = a.y.max(b.y).clamp(min_y, max_y);
         Self {
             x: x0,
             y: y0,
@@ -630,19 +921,39 @@ impl SelectionRect {
         self.y + self.h
     }
 
-    fn clamped(self, max_w: f32, max_h: f32) -> Self {
-        let w = self.w.clamp(4.0, max_w.max(4.0));
-        let h = self.h.clamp(4.0, max_h.max(4.0));
-        let x = self.x.clamp(0.0, (max_w - w).max(0.0));
-        let y = self.y.clamp(0.0, (max_h - h).max(0.0));
+    fn clamped_in_bounds(self, bounds: SelectionRect) -> Self {
+        let w = self.w.clamp(4.0, bounds.w.max(4.0));
+        let h = self.h.clamp(4.0, bounds.h.max(4.0));
+        let x = self.x.clamp(bounds.x, (bounds.right() - w).max(bounds.x));
+        let y = self.y.clamp(bounds.y, (bounds.bottom() - h).max(bounds.y));
         Self { x, y, w, h }
+    }
+
+    fn intersect(self, other: SelectionRect) -> Option<SelectionRect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        (x1 > x0 && y1 > y0).then_some(Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+
+    fn contained_in(self, bounds: SelectionRect) -> bool {
+        self.x >= bounds.x - 0.5
+            && self.y >= bounds.y - 0.5
+            && self.right() <= bounds.right() + 0.5
+            && self.bottom() <= bounds.bottom() + 0.5
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum DragMode {
-    Creating { origin_x: i32, origin_y: i32 },
-    Moving { offset_x: i32, offset_y: i32 },
+    Creating { origin_x: f32, origin_y: f32 },
+    Moving { offset_x: f32, offset_y: f32 },
     ResizeN,
     ResizeS,
     ResizeW,
@@ -651,6 +962,58 @@ enum DragMode {
     ResizeNE,
     ResizeSW,
     ResizeSE,
+}
+
+fn apply_drag_mode(
+    mode: DragMode,
+    current: Option<SelectionRect>,
+    p_v: Point<f32>,
+    bounds: SelectionRect,
+) -> Option<SelectionRect> {
+    match mode {
+        DragMode::Creating { origin_x, origin_y } => Some(SelectionRect::from_points_in_bounds(
+            Point::new(origin_x, origin_y),
+            p_v,
+            bounds,
+        )),
+        DragMode::Moving { offset_x, offset_y } => current.map(|mut sel| {
+            sel.x = p_v.x - offset_x;
+            sel.y = p_v.y - offset_y;
+            sel.clamped_in_bounds(bounds)
+        }),
+        resize => current.map(|sel| {
+            let mut x0 = sel.x;
+            let mut y0 = sel.y;
+            let mut x1 = sel.right();
+            let mut y1 = sel.bottom();
+            let px_c = p_v.x.clamp(bounds.x, bounds.right());
+            let py_c = p_v.y.clamp(bounds.y, bounds.bottom());
+            match resize {
+                DragMode::ResizeN => y0 = py_c,
+                DragMode::ResizeS => y1 = py_c,
+                DragMode::ResizeW => x0 = px_c,
+                DragMode::ResizeE => x1 = px_c,
+                DragMode::ResizeNW => {
+                    x0 = px_c;
+                    y0 = py_c;
+                }
+                DragMode::ResizeNE => {
+                    x1 = px_c;
+                    y0 = py_c;
+                }
+                DragMode::ResizeSW => {
+                    x0 = px_c;
+                    y1 = py_c;
+                }
+                DragMode::ResizeSE => {
+                    x1 = px_c;
+                    y1 = py_c;
+                }
+                _ => {}
+            }
+            SelectionRect::from_points_in_bounds(Point::new(x0, y0), Point::new(x1, y1), bounds)
+        }),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,6 +1092,112 @@ fn crop_rect_in_pixels(
     (px_x, px_y, px_x1 - px_x, px_y1 - px_y)
 }
 
+fn compose_virtual_selection(
+    monitors: &[MonitorSpace],
+    use_physical: bool,
+    v_sel: SelectionRect,
+    owner_annotations: Option<(usize, &[Annotation])>,
+) -> RgbaImage {
+    let (out_sx, out_sy) = virtual_output_scale(monitors, use_physical, v_sel);
+    let out_x0 = (v_sel.x * out_sx).round();
+    let out_y0 = (v_sel.y * out_sy).round();
+    let out_x1 = (v_sel.right() * out_sx).round().max(out_x0 + 1.0);
+    let out_y1 = (v_sel.bottom() * out_sy).round().max(out_y0 + 1.0);
+    let out_w = (out_x1 - out_x0) as u32;
+    let out_h = (out_y1 - out_y0) as u32;
+
+    let mut canvas = RgbaImage::from_pixel(out_w, out_h, image::Rgba([0, 0, 0, 255]));
+    for m in monitors {
+        let Some(inter) = v_sel.intersect(m.bounds()) else {
+            continue;
+        };
+        let ix0 = (inter.x * out_sx).round();
+        let iy0 = (inter.y * out_sy).round();
+        let ix1 = (inter.right() * out_sx).round();
+        let iy1 = (inter.bottom() * out_sy).round();
+        let dst_x = (ix0 - out_x0).max(0.0) as u32;
+        let dst_y = (iy0 - out_y0).max(0.0) as u32;
+        let dst_w = (ix1 - ix0).max(0.0) as u32;
+        let dst_h = (iy1 - iy0).max(0.0) as u32;
+        let dst_w = dst_w.min(out_w.saturating_sub(dst_x));
+        let dst_h = dst_h.min(out_h.saturating_sub(dst_y));
+        if dst_w == 0 || dst_h == 0 {
+            continue;
+        }
+        let (m_sx, m_sy) = m.bg_scale_xy();
+        let bg_w = m.background.width().max(1);
+        let bg_h = m.background.height().max(1);
+        let src_x = ((inter.x - m.vx) * m_sx)
+            .round()
+            .clamp(0.0, (bg_w - 1) as f32) as u32;
+        let src_y = ((inter.y - m.vy) * m_sy)
+            .round()
+            .clamp(0.0, (bg_h - 1) as f32) as u32;
+        let src_x1 = ((inter.right() - m.vx) * m_sx)
+            .round()
+            .clamp((src_x + 1) as f32, bg_w as f32) as u32;
+        let src_y1 = ((inter.bottom() - m.vy) * m_sy)
+            .round()
+            .clamp((src_y + 1) as f32, bg_h as f32) as u32;
+        let cropped = imageops::crop_imm(
+            m.background.as_ref(),
+            src_x,
+            src_y,
+            src_x1 - src_x,
+            src_y1 - src_y,
+        )
+        .to_image();
+        // Copy 1:1 without resampling whenever monitor density matches the output canvas.
+        if cropped.width() == dst_w && cropped.height() == dst_h {
+            imageops::replace(&mut canvas, &cropped, dst_x as i64, dst_y as i64);
+        } else {
+            let resized = imageops::resize(&cropped, dst_w, dst_h, imageops::FilterType::Triangle);
+            imageops::replace(&mut canvas, &resized, dst_x as i64, dst_y as i64);
+        }
+    }
+
+    if let Some((owner_idx, annotations)) = owner_annotations
+        && !annotations.is_empty()
+        && let Some(owner) = monitors.get(owner_idx)
+    {
+        let (owner_sx, owner_sy) = owner.bg_scale_xy();
+        if (owner_sx - out_sx).abs() < 0.01 && (owner_sy - out_sy).abs() < 0.01 {
+            let dx = owner.vx * out_sx - out_x0;
+            let dy = owner.vy * out_sy - out_y0;
+            let translated: Vec<Annotation> = annotations
+                .iter()
+                .map(|ann| ann.translated(dx, dy))
+                .collect();
+            let base = Arc::new(canvas);
+            return render_composed_image(&base, &translated);
+        }
+    }
+    canvas
+}
+
+fn virtual_to_global_rect(
+    v_sel: SelectionRect,
+    monitors: &[MonitorSpace],
+    use_physical: bool,
+) -> GlobalRect {
+    if !use_physical {
+        return to_global_rect(v_sel, 0, 0);
+    }
+    let center = Point::new(v_sel.x + v_sel.w * 0.5, v_sel.y + v_sel.h * 0.5);
+    let Some(idx) = find_nearest_monitor_to_point(monitors, center) else {
+        return to_global_rect(v_sel, 0, 0);
+    };
+    let mon = &monitors[idx];
+    let (sx, sy) = mon.local_to_virtual_scale(true);
+    GlobalRect {
+        x: mon.logical_x + ((v_sel.x - mon.vx) / sx.max(0.01)).round() as i32,
+        y: mon.logical_y + ((v_sel.y - mon.vy) / sy.max(0.01)).round() as i32,
+        w: (v_sel.w / sx.max(0.01)).round().max(1.0) as i32,
+        h: (v_sel.h / sy.max(0.01)).round().max(1.0) as i32,
+    }
+}
+
+#[cfg(test)]
 fn compose_cropped_selection(
     background: &RgbaImage,
     rect: SelectionRect,
@@ -768,8 +1237,6 @@ struct CaptureOverlayView {
     mode: CaptureMode,
     background: Arc<RgbaImage>,
     render_bg: Arc<RenderImage>,
-    monitor_x: i32,
-    monitor_y: i32,
     logical_w: f32,
     logical_h: f32,
     window_candidates: Vec<WindowCandidate>,
@@ -789,8 +1256,6 @@ struct CaptureOverlayView {
 
     cursor: Point<f32>,
     has_cursor: bool,
-    selection: Option<SelectionRect>,
-    drag: Option<DragMode>,
     last_hover_hit: Option<HandleHit>,
 
     // Inline Snipaste-style annotation engine (coordinates live in background image pixels)
@@ -883,8 +1348,6 @@ impl CaptureOverlayView {
             mode,
             background: monitor.background,
             render_bg,
-            monitor_x: monitor.monitor_x,
-            monitor_y: monitor.monitor_y,
             logical_w: monitor.logical_width.max(1.0),
             logical_h: monitor.logical_height.max(1.0),
             window_candidates: monitor.window_candidates,
@@ -903,8 +1366,6 @@ impl CaptureOverlayView {
             color_format: ColorFormat::Hex,
             cursor: Point::new(monitor.logical_width * 0.5, monitor.logical_height * 0.5),
             has_cursor: false,
-            selection: None,
-            drag: None,
             last_hover_hit: None,
 
             theme: StudioTheme::detect(),
@@ -976,10 +1437,405 @@ impl CaptureOverlayView {
         }
         if stage != InlineStage::Default {
             self.set_active_tool(None, cx);
-            self.beautify_preset = None;
+            self.set_beautify_preset(None);
             self.preview_dirty = true;
         }
         self.inline_stage = stage;
+    }
+
+    fn update_display_scale(&self, scale_factor: f32) {
+        if let Ok(mut s) = self.session.lock()
+            && s.use_physical
+            && let Some(mon) = s.monitors.get_mut(self.monitor_index)
+            && mon.display_scale != Some(scale_factor)
+        {
+            mon.display_scale = Some(scale_factor);
+        }
+    }
+
+    fn has_virtual_selection(&self) -> bool {
+        self.session
+            .lock()
+            .ok()
+            .is_some_and(|s| s.selection.is_some())
+    }
+
+    fn virtual_selection(&self) -> Option<SelectionRect> {
+        self.session.lock().ok().and_then(|s| s.selection)
+    }
+
+    fn local_selection_pair(&self) -> Option<(SelectionRect, SelectionRect)> {
+        let s = self.session.lock().ok()?;
+        let v_sel = s.selection?;
+        let mon = s.monitors.get(self.monitor_index)?;
+        let raw = mon.virtual_to_local_rect(v_sel, s.use_physical);
+        let mon_local = SelectionRect {
+            x: 0.0,
+            y: 0.0,
+            w: self.logical_w,
+            h: self.logical_h,
+        };
+        let clipped = raw.intersect(mon_local)?;
+        Some((raw, clipped))
+    }
+
+    fn local_selection_raw(&self) -> Option<SelectionRect> {
+        let s = self.session.lock().ok()?;
+        let v_sel = s.selection?;
+        let mon = s.monitors.get(self.monitor_index)?;
+        Some(mon.virtual_to_local_rect(v_sel, s.use_physical))
+    }
+
+    fn monitor_virtual_rect(&self) -> SelectionRect {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|s| s.monitors.get(self.monitor_index).map(MonitorSpace::bounds))
+            .unwrap_or(SelectionRect {
+                x: 0.0,
+                y: 0.0,
+                w: self.logical_w,
+                h: self.logical_h,
+            })
+    }
+
+    fn drag_bounds(&self) -> SelectionRect {
+        if self.effective_stage() == InlineStage::Default {
+            self.session
+                .lock()
+                .ok()
+                .map(|s| s.virtual_bounds)
+                .unwrap_or_else(|| self.monitor_virtual_rect())
+        } else {
+            self.monitor_virtual_rect()
+        }
+    }
+
+    fn local_to_virtual_point(&self, p: Point<f32>) -> Point<f32> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.monitors
+                    .get(self.monitor_index)
+                    .map(|m| m.local_to_virtual_point(p, s.use_physical))
+            })
+            .unwrap_or(p)
+    }
+
+    fn local_to_virtual_rect(&self, r: SelectionRect) -> SelectionRect {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.monitors
+                    .get(self.monitor_index)
+                    .map(|m| m.local_to_virtual_rect(r, s.use_physical))
+            })
+            .unwrap_or(r)
+    }
+
+    fn local_to_virtual_scale(&self) -> (f32, f32) {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.monitors
+                    .get(self.monitor_index)
+                    .map(|m| m.local_to_virtual_scale(s.use_physical))
+            })
+            .unwrap_or((1.0, 1.0))
+    }
+
+    fn sync_session_annotations(&self) {
+        if let Ok(mut s) = self.session.lock() {
+            if self.annotations.is_empty() {
+                if s.owner_annotations
+                    .as_ref()
+                    .is_some_and(|(idx, _)| *idx == self.monitor_index)
+                {
+                    s.owner_annotations = None;
+                }
+            } else if s.owner_monitor == Some(self.monitor_index) || !s.has_owner_annotations() {
+                s.owner_monitor = Some(self.monitor_index);
+                s.active_hover_monitor = Some(self.monitor_index);
+                s.owner_annotations = Some((self.monitor_index, self.annotations.clone()));
+            }
+        }
+    }
+
+    fn set_beautify_preset(&mut self, preset: Option<BeautifyPreset>) {
+        self.beautify_preset = preset;
+        if let Ok(mut s) = self.session.lock() {
+            s.beautify_preset = preset;
+            if preset.is_some() {
+                s.owner_monitor = Some(self.monitor_index);
+                s.active_hover_monitor = Some(self.monitor_index);
+            }
+        }
+    }
+
+    fn has_any_annotations_in_session(&self) -> bool {
+        !self.annotations.is_empty()
+            || self
+                .session
+                .lock()
+                .ok()
+                .is_some_and(|s| s.has_owner_annotations())
+    }
+
+    fn is_owner_monitor(&self) -> bool {
+        self.session
+            .lock()
+            .ok()
+            .is_some_and(|s| s.owner_monitor == Some(self.monitor_index))
+    }
+
+    fn start_drag(&self, mode: DragMode, p_v: Point<f32>, reset_selection: bool) {
+        let bounds = self.drag_bounds();
+        if let Ok(mut s) = self.session.lock() {
+            s.drag = Some(ActiveDrag {
+                mode,
+                bounds,
+                origin_monitor: self.monitor_index,
+            });
+            s.drag_monitor = Some(self.monitor_index);
+            s.drag_cursor = Some(p_v);
+            if reset_selection {
+                s.selection = Some(SelectionRect {
+                    x: p_v.x,
+                    y: p_v.y,
+                    w: 0.0,
+                    h: 0.0,
+                });
+                s.owner_monitor = Some(self.monitor_index);
+                s.active_hover_monitor = Some(self.monitor_index);
+                s.owner_annotations = None;
+                s.beautify_preset = None;
+            } else if s.selection.is_none() {
+                s.owner_monitor = Some(self.monitor_index);
+                s.active_hover_monitor = Some(self.monitor_index);
+            }
+        }
+    }
+
+    fn apply_drag_point(&self, active: ActiveDrag, p_v: Point<f32>, cx: &mut Context<Self>) {
+        let need_refresh = {
+            let Ok(mut s) = self.session.lock() else {
+                return;
+            };
+            let prev = s.selection;
+            let prev_drag_monitor = s.drag_monitor;
+            let cur_bounds = s.monitors.get(self.monitor_index).map(MonitorSpace::bounds);
+            let prev_cursor_outside = s.drag_cursor.zip(cur_bounds).is_some_and(|(p, b)| {
+                p.x < b.x || p.x >= b.right() || p.y < b.y || p.y >= b.bottom()
+            });
+            let cursor_outside = cur_bounds.is_some_and(|b| {
+                p_v.x < b.x || p_v.x >= b.right() || p_v.y < b.y || p_v.y >= b.bottom()
+            });
+            // Follow pointer handoff when Wayland emits wl_pointer.leave/enter across outputs.
+            s.drag_monitor = Some(self.monitor_index);
+            s.drag_cursor = Some(p_v);
+            let within_deadzone = matches!(
+                active.mode,
+                DragMode::Creating { origin_x, origin_y }
+                if {
+                    let (sx, sy) = s.monitors.get(active.origin_monitor)
+                        .map(|m| m.local_to_virtual_scale(s.use_physical))
+                        .unwrap_or((1.0, 1.0));
+                    ((p_v.x - origin_x) / sx).abs() <= 3.0 && ((p_v.y - origin_y) / sy).abs() <= 3.0
+                }
+            );
+            let next = if within_deadzone {
+                prev
+            } else {
+                let next = apply_drag_mode(active.mode, prev, p_v, active.bounds);
+                s.selection = next;
+                next
+            };
+            let spans = |sel: Option<SelectionRect>| {
+                sel.zip(cur_bounds).is_some_and(|(r, b)| !r.contained_in(b))
+            };
+            s.monitors.len() > 1
+                && (prev_drag_monitor != Some(self.monitor_index)
+                    || spans(prev)
+                    || spans(next)
+                    || prev_cursor_outside
+                    || cursor_outside)
+        };
+        if need_refresh {
+            cx.refresh_windows();
+        }
+    }
+
+    fn handle_active_drag_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let p = Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        if let Some(handle) = self.dragging_handle
+            && let Some(idx) = self.selected_annotation
+            && idx < self.annotations.len()
+        {
+            self.cursor = p;
+            self.has_cursor = true;
+            let bg_p = self.logical_to_bg_px(p);
+            if !self.drag_annotation_snapshot_taken {
+                self.push_undo_snapshot();
+                self.drag_annotation_snapshot_taken = true;
+            }
+            self.annotations[idx].drag_handle(handle, bg_p, ev.modifiers.shift);
+            self.sync_session_annotations();
+            self.preview_dirty = true;
+            cx.notify();
+            return true;
+        }
+        if let Some(last_bg) = self.dragging_annotation
+            && let Some(idx) = self.selected_annotation
+            && idx < self.annotations.len()
+        {
+            self.cursor = p;
+            self.has_cursor = true;
+            let bg_p = self.logical_to_bg_px(p);
+            let dx = bg_p.x - last_bg.x;
+            let dy = bg_p.y - last_bg.y;
+            if dx.abs() > 0.1 || dy.abs() > 0.1 {
+                if !self.drag_annotation_snapshot_taken {
+                    self.push_undo_snapshot();
+                    self.drag_annotation_snapshot_taken = true;
+                }
+                self.annotations[idx].translate_in_place(dx, dy);
+                self.dragging_annotation = Some(bg_p);
+                self.sync_session_annotations();
+                self.preview_dirty = true;
+                cx.notify();
+            }
+            return true;
+        }
+        if self.current_drawing.is_some() {
+            self.cursor = p;
+            self.has_cursor = true;
+            let bg_p = self.logical_to_bg_px(p);
+            if let Some(drawing) = &mut self.current_drawing {
+                drawing.update_drawing_constrained(bg_p, ev.modifiers.shift);
+            }
+            self.preview_dirty = true;
+            cx.notify();
+            return true;
+        }
+        let active_drag = self.session.lock().ok().and_then(|s| s.drag);
+        if let Some(active) = active_drag {
+            self.cursor = p;
+            self.has_cursor = true;
+            let p_v = self.local_to_virtual_point(p);
+            self.apply_drag_point(active, p_v, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn handle_active_drag_up(
+        &mut self,
+        ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if ev.button != MouseButton::Left {
+            return false;
+        }
+        if self.dragging_handle.is_some() || self.dragging_annotation.is_some() {
+            self.dragging_handle = None;
+            self.dragging_annotation = None;
+            self.drag_annotation_snapshot_taken = false;
+            self.sync_session_annotations();
+            self.committed_dirty = true;
+            self.preview_dirty = true;
+            cx.notify();
+            return true;
+        }
+        if let Some(mut drawing) = self.current_drawing.take() {
+            drawing.finalize_drawing();
+            self.push_undo_snapshot();
+            self.annotations.push(drawing);
+            self.sync_session_annotations();
+            self.committed_dirty = true;
+            self.preview_dirty = true;
+            if self.auto_deactivate_tool_after_draw
+                && !matches!(self.active_tool, Some(ToolKind::Badge | ToolKind::Eraser))
+            {
+                self.set_active_tool(None, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        let active_drag = self.session.lock().ok().and_then(|mut s| s.drag.take());
+        let Some(active) = active_drag else {
+            return false;
+        };
+        let p = Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        self.cursor = p;
+        let p_v = self.local_to_virtual_point(p);
+        let (sx, sy) = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.monitors
+                    .get(active.origin_monitor)
+                    .map(|m| m.local_to_virtual_scale(s.use_physical))
+            })
+            .unwrap_or((1.0, 1.0));
+
+        let snapped_v = if let DragMode::Creating { origin_x, origin_y } = active.mode
+            && ((p_v.x - origin_x) / sx).abs() <= 4.0
+            && ((p_v.y - origin_y) / sy).abs() <= 4.0
+        {
+            if let Some(win) = self.hovered_window() {
+                Some(self.local_to_virtual_rect(SelectionRect {
+                    x: win.x,
+                    y: win.y,
+                    w: win.w,
+                    h: win.h,
+                }))
+            } else {
+                self.session.lock().ok().and_then(|s| {
+                    s.monitors
+                        .get(active.origin_monitor)
+                        .map(MonitorSpace::bounds)
+                })
+            }
+        } else {
+            None
+        };
+
+        let multi_monitor = if let Ok(mut s) = self.session.lock() {
+            // Apply release coordinates directly so fast drags never stop at the prior MouseMove.
+            let next_sel =
+                snapped_v.or_else(|| apply_drag_mode(active.mode, s.selection, p_v, active.bounds));
+            s.selection = next_sel;
+            s.drag_monitor = None;
+            s.drag_cursor = None;
+            if let Some(v_sel) = next_sel {
+                if !s.has_owner_annotations() && s.beautify_preset.is_none() {
+                    let owner = s.toolbar_monitor_index_for(v_sel);
+                    s.owner_monitor = owner;
+                    s.active_hover_monitor = owner;
+                }
+            } else {
+                s.owner_monitor = None;
+            }
+            s.monitors.len() > 1
+        } else {
+            false
+        };
+        cx.notify();
+        if multi_monitor {
+            cx.refresh_windows();
+        }
+        true
     }
 
     fn mode_accent(&self) -> u32 {
@@ -1005,6 +1861,13 @@ impl CaptureOverlayView {
         }
     }
 
+    fn is_other_monitor_dragging(&self) -> bool {
+        self.session
+            .lock()
+            .ok()
+            .is_some_and(|s| s.is_other_dragging(self.monitor_index))
+    }
+
     fn is_other_monitor_locked(&self) -> bool {
         self.session
             .lock()
@@ -1019,24 +1882,13 @@ impl CaptureOverlayView {
             .is_some_and(|mut s| s.claim_hover(self.monitor_index))
     }
 
-    fn set_locked_monitor(&self, locked: bool, cx: &mut Context<Self>) {
-        let changed = self
-            .session
-            .lock()
-            .ok()
-            .is_some_and(|mut s| s.set_locked(self.monitor_index, locked));
-        if changed {
-            cx.refresh_windows();
-        }
-    }
-
     fn is_active_screen(&self, window: &Window) -> bool {
         let Ok(s) = self.session.lock() else {
             return true;
         };
         s.is_active_screen(
             self.monitor_index,
-            self.selection.is_some(),
+            s.selection.is_some(),
             window.is_window_hovered(),
             self.is_initial_monitor && window.is_window_active(),
         )
@@ -1150,6 +2002,7 @@ impl CaptureOverlayView {
             self.dragging_annotation = None;
             self.last_nudge_at = None;
             self.editing_text_index = None;
+            self.sync_session_annotations();
             self.committed_dirty = true;
             self.preview_dirty = true;
         }
@@ -1167,6 +2020,7 @@ impl CaptureOverlayView {
             self.dragging_annotation = None;
             self.last_nudge_at = None;
             self.editing_text_index = None;
+            self.sync_session_annotations();
             self.committed_dirty = true;
             self.preview_dirty = true;
         }
@@ -1186,6 +2040,7 @@ impl CaptureOverlayView {
         self.push_undo_snapshot();
         self.annotations[idx] = preview;
         self.current_color = color;
+        self.sync_session_annotations();
         self.committed_dirty = true;
         self.preview_dirty = true;
         true
@@ -1205,6 +2060,7 @@ impl CaptureOverlayView {
         self.push_undo_snapshot();
         self.annotations[idx] = preview;
         self.tool_groups.arrow_style = style;
+        self.sync_session_annotations();
         self.committed_dirty = true;
         self.preview_dirty = true;
         true
@@ -1224,6 +2080,7 @@ impl CaptureOverlayView {
         self.dragging_handle = None;
         self.dragging_annotation = None;
         self.last_nudge_at = None;
+        self.sync_session_annotations();
         self.committed_dirty = true;
         self.preview_dirty = true;
         true
@@ -1256,6 +2113,7 @@ impl CaptureOverlayView {
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
+                self.sync_session_annotations();
                 self.committed_dirty = true;
                 self.preview_dirty = true;
             }
@@ -1267,6 +2125,7 @@ impl CaptureOverlayView {
                 color,
                 font_size: logical_font * sy,
             });
+            self.sync_session_annotations();
             self.committed_dirty = true;
             self.preview_dirty = true;
         }
@@ -1289,8 +2148,6 @@ impl CaptureOverlayView {
         if self.is_text_typing {
             self.cancel_text(cx);
         }
-        self.selection = None;
-        self.drag = None;
         self.last_hover_hit = None;
         self.active_tool = None;
         self.inline_stage = InlineStage::Default;
@@ -1304,6 +2161,7 @@ impl CaptureOverlayView {
         self.annotations.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.beautify_preset = None;
         if let Some(old) = self.selection_preview.take() {
             let _ = window.drop_image(old);
         }
@@ -1312,11 +2170,28 @@ impl CaptureOverlayView {
         self.committed_sel_pixmap = None;
         self.committed_dirty = false;
         self.preview_dirty = false;
-        self.set_locked_monitor(false, cx);
+        if let Ok(mut s) = self.session.lock() {
+            s.selection = None;
+            s.owner_monitor = None;
+            s.drag = None;
+            s.drag_monitor = None;
+            s.drag_cursor = None;
+            s.owner_annotations = None;
+            s.beautify_preset = None;
+        }
+        cx.refresh_windows();
     }
 
     fn sync_selection_preview(&mut self, window: &mut Window) {
-        let show_beautify_preview = self.beautify_preset.is_some() && self.active_tool.is_none();
+        let local_sel = self.local_selection_pair();
+        let is_single_monitor = self.virtual_selection().is_some_and(|v_sel| {
+            self.session
+                .lock()
+                .ok()
+                .is_some_and(|s| !virtual_rect_spans_multiple_monitors(&s.monitors, v_sel))
+        });
+        let show_beautify_preview =
+            is_single_monitor && self.beautify_preset.is_some() && self.active_tool.is_none();
         if self.annotations.is_empty() && self.current_drawing.is_none() && !show_beautify_preview {
             if let Some(old) = self.selection_preview.take() {
                 let _ = window.drop_image(old);
@@ -1327,7 +2202,7 @@ impl CaptureOverlayView {
             self.preview_dirty = false;
             return;
         }
-        let Some(sel) = self.selection else {
+        let Some((_, sel)) = local_sel else {
             if let Some(old) = self.selection_preview.take() {
                 let _ = window.drop_image(old);
             }
@@ -1502,7 +2377,9 @@ impl CaptureOverlayView {
         let Some(provider) = self.snap_hit_provider.clone() else {
             return;
         };
-        if self.selection.is_some() || self.drag.is_some() || self.mode == CaptureMode::ColorPicker
+        if self.has_virtual_selection()
+            || self.session.lock().ok().is_some_and(|s| s.drag.is_some())
+            || self.mode == CaptureMode::ColorPicker
         {
             return;
         }
@@ -1559,7 +2436,7 @@ impl CaptureOverlayView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.snap_inflight = false;
-                if view.selection.is_some() || view.mode == CaptureMode::ColorPicker {
+                if view.has_virtual_selection() || view.mode == CaptureMode::ColorPicker {
                     view.snap_pending = None;
                     return;
                 }
@@ -1580,7 +2457,7 @@ impl CaptureOverlayView {
     }
 
     fn hovered_window(&mut self) -> Option<WindowCandidate> {
-        if self.selection.is_some() || !self.has_cursor {
+        if self.has_virtual_selection() || !self.has_cursor {
             return None;
         }
         let (cx, cy) = (self.cursor.x, self.cursor.y);
@@ -1601,7 +2478,8 @@ impl CaptureOverlayView {
     }
 
     fn step_snap_depth(&mut self, delta: isize) -> bool {
-        if self.selection.is_some() || !self.has_cursor || self.mode == CaptureMode::ColorPicker {
+        if self.has_virtual_selection() || !self.has_cursor || self.mode == CaptureMode::ColorPicker
+        {
             return false;
         }
         let stack = self.snap_stack_at(self.cursor.x, self.cursor.y);
@@ -1618,16 +2496,20 @@ impl CaptureOverlayView {
         true
     }
 
-    fn cursor_pixel_coords(&self) -> (u32, u32) {
+    fn cursor_pixel_coords_for(&self, cursor: Point<f32>) -> (u32, u32) {
         let (scale_x, scale_y) = self.scale_xy();
-        let px_x = (self.cursor.x * scale_x)
+        let px_x = (cursor.x * scale_x)
             .round()
             .clamp(0.0, self.background.width().saturating_sub(1) as f32) as u32;
-        let px_y = (self.cursor.y * scale_y)
+        let px_y = (cursor.y * scale_y)
             .round()
             .clamp(0.0, self.background.height().saturating_sub(1) as f32)
             as u32;
         (px_x, px_y)
+    }
+
+    fn cursor_pixel_coords(&self) -> (u32, u32) {
+        self.cursor_pixel_coords_for(self.cursor)
     }
 
     fn cursor_formatted_color(&self, fmt: ColorFormat) -> String {
@@ -1654,42 +2536,62 @@ impl CaptureOverlayView {
         if self.is_text_typing {
             self.commit_text(cx);
         }
-        let Some(sel) = self.selection else {
+        let Some((v_sel, monitors, use_physical, owner_annotations, session_beautify)) =
+            self.session.lock().ok().and_then(|s| {
+                let v_sel = s.selection?;
+                Some((
+                    v_sel,
+                    s.monitors.clone(),
+                    s.use_physical,
+                    s.owner_annotations.clone(),
+                    s.beautify_preset,
+                ))
+            })
+        else {
             return;
         };
-        if sel.w < 2.0 || sel.h < 2.0 {
+        if v_sel.w < 2.0 || v_sel.h < 2.0 {
             return;
         }
-        let mut composed = compose_cropped_selection(
-            &self.background,
-            sel,
-            self.logical_w,
-            self.logical_h,
-            &self.annotations,
+        let mut composed = compose_virtual_selection(
+            &monitors,
+            use_physical,
+            v_sel,
+            owner_annotations
+                .as_ref()
+                .map(|(idx, anns)| (*idx, anns.as_slice())),
         );
-        if allow_beautify && let Some(preset) = self.beautify_preset {
+        if allow_beautify && let Some(preset) = self.beautify_preset.or(session_beautify) {
             composed = beautify_image(&composed, preset);
         }
-        let global = to_global_rect(sel, self.monitor_x, self.monitor_y);
+        let global = virtual_to_global_rect(v_sel, &monitors, use_physical);
         self.finish(Some(builder(composed, global)), window, cx);
     }
 
+    fn current_global_rect(&self) -> Option<GlobalRect> {
+        let s = self.session.lock().ok()?;
+        let v_sel = s.selection?;
+        if v_sel.w < 2.0 || v_sel.h < 2.0 {
+            return None;
+        }
+        Some(virtual_to_global_rect(v_sel, &s.monitors, s.use_physical))
+    }
+
     fn confirm_primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sel) = self.selection else {
-            return;
-        };
-        if sel.w < 2.0 || sel.h < 2.0 {
+        if !self.has_virtual_selection() {
             return;
         }
         match self.effective_stage() {
             InlineStage::Record => {
-                let global = to_global_rect(sel, self.monitor_x, self.monitor_y);
-                self.finish(Some(CaptureOutcome::Record(global)), window, cx);
+                if let Some(global) = self.current_global_rect() {
+                    self.finish(Some(CaptureOutcome::Record(global)), window, cx);
+                }
                 return;
             }
             InlineStage::Longshot => {
-                let global = to_global_rect(sel, self.monitor_x, self.monitor_y);
-                self.finish(Some(CaptureOutcome::Longshot(global)), window, cx);
+                if let Some(global) = self.current_global_rect() {
+                    self.finish(Some(CaptureOutcome::Longshot(global)), window, cx);
+                }
                 return;
             }
             InlineStage::Default => {}
@@ -1705,12 +2607,14 @@ impl CaptureOverlayView {
                 );
             }
             CaptureMode::Record => {
-                let global = to_global_rect(sel, self.monitor_x, self.monitor_y);
-                self.finish(Some(CaptureOutcome::Record(global)), window, cx);
+                if let Some(global) = self.current_global_rect() {
+                    self.finish(Some(CaptureOutcome::Record(global)), window, cx);
+                }
             }
             CaptureMode::Longshot => {
-                let global = to_global_rect(sel, self.monitor_x, self.monitor_y);
-                self.finish(Some(CaptureOutcome::Longshot(global)), window, cx);
+                if let Some(global) = self.current_global_rect() {
+                    self.finish(Some(CaptureOutcome::Longshot(global)), window, cx);
+                }
             }
             CaptureMode::Ocr => {
                 self.complete_selection_with(
@@ -1746,23 +2650,23 @@ impl CaptureOverlayView {
         }
     }
 
-    fn render_magnifier(&self) -> impl IntoElement {
+    fn render_magnifier(&self, cursor: Point<f32>) -> impl IntoElement {
         const GRID: i32 = 9;
         const HALF: i32 = GRID / 2;
         const CELL: f32 = 18.0;
         let loupe_w = GRID as f32 * CELL + 16.0;
         let loupe_h = GRID as f32 * CELL + 62.0;
 
-        let mut left = self.cursor.x + 22.0;
-        let mut top = self.cursor.y + 22.0;
+        let mut left = cursor.x + 22.0;
+        let mut top = cursor.y + 22.0;
         if left + loupe_w > self.logical_w - 10.0 {
-            left = (self.cursor.x - loupe_w - 18.0).max(10.0);
+            left = (cursor.x - loupe_w - 18.0).max(10.0);
         }
         if top + loupe_h > self.logical_h - 10.0 {
-            top = (self.cursor.y - loupe_h - 18.0).max(10.0);
+            top = (cursor.y - loupe_h - 18.0).max(10.0);
         }
 
-        let (cx_px, cy_px) = self.cursor_pixel_coords();
+        let (cx_px, cy_px) = self.cursor_pixel_coords_for(cursor);
         let center_rgba = self.background.get_pixel(cx_px, cy_px).0;
         let active_fmt = if self.mode == CaptureMode::ColorPicker {
             self.color_format
@@ -2443,12 +3347,13 @@ impl CaptureOverlayView {
                         false,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.beautify_preset = if this.beautify_preset.is_some() {
+                            let next = if this.beautify_preset.is_some() {
                                 None
                             } else {
                                 this.set_active_tool(None, cx);
                                 Some(BeautifyPreset::Porcelain)
                             };
+                            this.set_beautify_preset(next);
                             this.preview_dirty = true;
                             cx.notify();
                         }),
@@ -3077,7 +3982,7 @@ impl CaptureOverlayView {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.beautify_preset = Some(preset);
+                            this.set_beautify_preset(Some(preset));
                             this.preview_dirty = true;
                             cx.notify();
                         }),
@@ -3107,6 +4012,46 @@ impl CaptureOverlayView {
 
 impl Render for CaptureOverlayView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sf = window.scale_factor();
+        if sf.is_finite() && sf > 0.0 {
+            self.update_display_scale(sf);
+        }
+
+        // Drop stale local annotation/beautify state if another monitor cleared or replaced selection.
+        let reset_local_owner_state = self.session.lock().ok().is_some_and(|s| {
+            s.selection.is_none()
+                || (s.owner_monitor != Some(self.monitor_index)
+                    && s.owner_annotations
+                        .as_ref()
+                        .is_none_or(|(idx, _)| *idx != self.monitor_index))
+        });
+        if reset_local_owner_state
+            && (!self.annotations.is_empty()
+                || self.beautify_preset.is_some()
+                || self.active_tool.is_some()
+                || self.selected_annotation.is_some()
+                || self.selection_preview.is_some())
+        {
+            self.annotations.clear();
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.selected_annotation = None;
+            self.active_tool = None;
+            self.beautify_preset = None;
+            self.dragging_handle = None;
+            self.dragging_annotation = None;
+            self.current_drawing = None;
+            self.editing_text_index = None;
+            self.cached_crop_rect = None;
+            self.cached_crop_base = None;
+            self.committed_sel_pixmap = None;
+            self.committed_dirty = false;
+            self.preview_dirty = false;
+            if let Some(old) = self.selection_preview.take() {
+                let _ = window.drop_image(old);
+            }
+        }
+
         if !self.is_text_typing && !self.focus_handle.is_focused(window) {
             self.focus_handle.focus(window);
         }
@@ -3124,35 +4069,89 @@ impl Render for CaptureOverlayView {
                     cx.refresh_windows();
                 });
             }
-        } else if !pointer_inside && self.drag.is_none() {
+        } else if !pointer_inside && !self.session.lock().ok().is_some_and(|s| s.drag.is_some()) {
             self.has_cursor = false;
         }
 
         self.sync_selection_preview(window);
 
         let is_active_screen = self.is_active_screen(window);
-        let hovered_win =
-            if is_active_screen && pointer_inside && self.mode != CaptureMode::ColorPicker {
-                self.hovered_window()
-            } else {
-                None
-            };
-        let active_rect = self.selection.or_else(|| {
-            hovered_win.as_ref().map(|w| SelectionRect {
-                x: w.x,
-                y: w.y,
-                w: w.w,
-                h: w.h,
+        let (
+            v_sel,
+            local_sel_pair,
+            is_dragging_any,
+            show_toolbar_on_this,
+            show_badge_on_this,
+            drag_cursor_local,
+            locked_phys_size,
+        ) = match self.session.lock() {
+            Ok(s) => {
+                let v_sel = s.selection;
+                let pair = v_sel.and_then(|v| {
+                    let mon = s.monitors.get(self.monitor_index)?;
+                    let raw = mon.virtual_to_local_rect(v, s.use_physical);
+                    let mon_local = SelectionRect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: self.logical_w,
+                        h: self.logical_h,
+                    };
+                    let clip = raw.intersect(mon_local)?;
+                    Some((raw, clip))
+                });
+                let dragging_any = s.drag.is_some() || s.drag_monitor.is_some();
+                let show_toolbar = v_sel
+                    .filter(|_| !dragging_any)
+                    .is_some_and(|v| s.toolbar_monitor_index_for(v) == Some(self.monitor_index));
+                let show_badge =
+                    v_sel.is_none_or(|v| s.badge_monitor_index_for(v) == Some(self.monitor_index));
+                let drag_cursor_local = s.drag_cursor_on_monitor(self.monitor_index);
+                let phys_size =
+                    v_sel.map(|v| virtual_selection_pixel_size(&s.monitors, s.use_physical, v));
+                (
+                    v_sel,
+                    pair,
+                    dragging_any,
+                    show_toolbar,
+                    show_badge,
+                    drag_cursor_local,
+                    phys_size,
+                )
+            }
+            Err(_) => (None, None, false, false, true, None, None),
+        };
+        let is_locked_selection = v_sel.is_some();
+        let is_dragging = is_dragging_any;
+        let hovered_win = if !is_locked_selection
+            && is_active_screen
+            && pointer_inside
+            && self.mode != CaptureMode::ColorPicker
+        {
+            self.hovered_window()
+        } else {
+            None
+        };
+        let active_rect_pair = local_sel_pair.or_else(|| {
+            hovered_win.as_ref().map(|w| {
+                let r = SelectionRect {
+                    x: w.x,
+                    y: w.y,
+                    w: w.w,
+                    h: w.h,
+                };
+                (r, r)
             })
         });
-        let is_locked_selection = self.selection.is_some();
-        let is_dragging = self.drag.is_some();
+        let local_sel_raw = v_sel.and_then(|_| self.local_selection_raw());
         let is_drawing = self.current_drawing.is_some();
         let is_text_typing = self.is_text_typing;
-        let show_magnifier = is_active_screen
-            && self.has_cursor
-            && (pointer_inside || is_dragging)
-            && (!is_locked_selection || is_dragging);
+        let magnifier_cursor = if is_dragging_any {
+            drag_cursor_local
+        } else if is_active_screen && self.has_cursor && pointer_inside && !is_locked_selection {
+            Some(self.cursor)
+        } else {
+            None
+        };
         let stage = self.effective_stage();
         let accent = self.mode_accent();
 
@@ -3170,7 +4169,7 @@ impl Render for CaptureOverlayView {
             },
         };
 
-        let cursor_style = if let Some(sel) = self.selection {
+        let cursor_style = if let Some(sel) = local_sel_raw {
             if is_dragging || is_drawing {
                 CursorStyle::Crosshair
             } else if self.dragging_annotation.is_some() {
@@ -3216,16 +4215,50 @@ impl Render for CaptureOverlayView {
         let annotation_count = self.annotations.len();
         let active_tool = self.active_tool;
 
+        let entity_for_drag = cx.entity().clone();
+        // Register window-level Capture listeners unconditionally so drags and fast releases
+        // that leave this monitor's hitbox (e.g. cross-screen Win32 SetCapture) never drop.
+        let drag_listener_layer = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let entity_move = entity_for_drag.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let handled = entity_move
+                        .update(cx, |this, cx| this.handle_active_drag_move(ev, window, cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                });
+                let entity_up = entity_for_drag.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let handled =
+                        entity_up.update(cx, |this, cx| this.handle_active_drag_up(ev, window, cx));
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
         div()
             .when(!is_text_typing, |d| d.track_focus(&self.focus_handle))
             .relative()
             .size_full()
             .overflow_hidden()
             .cursor(cursor_style)
+            .child(drag_listener_layer)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
-                    if this.is_other_monitor_locked() {
+                    if this.is_other_monitor_dragging() {
                         return;
                     }
                     if this.is_text_typing {
@@ -3248,7 +4281,7 @@ impl Render for CaptureOverlayView {
                         cx.notify();
                         return;
                     }
-                    if this.selection.is_some() {
+                    if this.has_virtual_selection() {
                         this.clear_selection_and_annotations(window, cx);
                         cx.notify();
                     } else {
@@ -3259,10 +4292,11 @@ impl Render for CaptureOverlayView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if this.is_other_monitor_locked() {
+                    if this.is_other_monitor_dragging() {
                         return;
                     }
                     let p = Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
+                    let p_v = this.local_to_virtual_point(p);
                     this.cursor = p;
                     this.has_cursor = true;
                     if this.claim_hover_monitor() {
@@ -3275,11 +4309,19 @@ impl Render for CaptureOverlayView {
                         return;
                     }
 
-                    if let Some(sel) = this.selection {
+                    if let Some(v_sel) = this.virtual_selection() {
+                        let sel = this.local_selection_raw().unwrap_or(SelectionRect {
+                            x: -10000.0,
+                            y: -10000.0,
+                            w: 0.0,
+                            h: 0.0,
+                        });
                         let hit = hit_test_selection(sel, p);
+                        let is_owner = this.is_owner_monitor();
 
                         // Direct hover/click/drag on annotations even while a drawing tool is active (except Eraser).
-                        if this.mode == CaptureMode::Full
+                        if is_owner
+                            && this.mode == CaptureMode::Full
                             && this.inline_stage == InlineStage::Default
                             && this.active_tool != Some(ToolKind::Eraser)
                             && hit == HandleHit::Inside
@@ -3373,7 +4415,8 @@ impl Render for CaptureOverlayView {
                         }
 
                         // Inline annotation mode inside selection
-                        if this.mode == CaptureMode::Full
+                        if is_owner
+                            && this.mode == CaptureMode::Full
                             && this.inline_stage == InlineStage::Default
                             && let Some(tool) = this.active_tool
                             && hit == HandleHit::Inside
@@ -3393,6 +4436,7 @@ impl Render for CaptureOverlayView {
                                         color: this.current_color,
                                         radius: this.stroke_width.clamp(10.0, 36.0) * sx,
                                     });
+                                    this.sync_session_annotations();
                                     this.committed_dirty = true;
                                     this.preview_dirty = true;
                                 }
@@ -3440,14 +4484,14 @@ impl Render for CaptureOverlayView {
                         }
 
                         match hit {
-                            HandleHit::NW => this.drag = Some(DragMode::ResizeNW),
-                            HandleHit::NE => this.drag = Some(DragMode::ResizeNE),
-                            HandleHit::SW => this.drag = Some(DragMode::ResizeSW),
-                            HandleHit::SE => this.drag = Some(DragMode::ResizeSE),
-                            HandleHit::N => this.drag = Some(DragMode::ResizeN),
-                            HandleHit::S => this.drag = Some(DragMode::ResizeS),
-                            HandleHit::W => this.drag = Some(DragMode::ResizeW),
-                            HandleHit::E => this.drag = Some(DragMode::ResizeE),
+                            HandleHit::NW => this.start_drag(DragMode::ResizeNW, p_v, false),
+                            HandleHit::NE => this.start_drag(DragMode::ResizeNE, p_v, false),
+                            HandleHit::SW => this.start_drag(DragMode::ResizeSW, p_v, false),
+                            HandleHit::SE => this.start_drag(DragMode::ResizeSE, p_v, false),
+                            HandleHit::N => this.start_drag(DragMode::ResizeN, p_v, false),
+                            HandleHit::S => this.start_drag(DragMode::ResizeS, p_v, false),
+                            HandleHit::W => this.start_drag(DragMode::ResizeW, p_v, false),
+                            HandleHit::E => this.start_drag(DragMode::ResizeE, p_v, false),
                             HandleHit::Inside => {
                                 // Snipaste-style double-click inside selection copies & finishes immediately.
                                 if this.mode == CaptureMode::Full
@@ -3463,34 +4507,44 @@ impl Render for CaptureOverlayView {
                                     );
                                     return;
                                 }
-                                this.drag = Some(DragMode::Moving {
-                                    offset_x: (p.x - sel.x).round() as i32,
-                                    offset_y: (p.y - sel.y).round() as i32,
-                                });
+                                this.start_drag(
+                                    DragMode::Moving {
+                                        offset_x: p_v.x - v_sel.x,
+                                        offset_y: p_v.y - v_sel.y,
+                                    },
+                                    p_v,
+                                    false,
+                                );
                             }
                             HandleHit::Outside => {
                                 // Protect existing annotations from accidental outside clicks.
-                                if this.active_tool.is_some() || !this.annotations.is_empty() {
+                                if this.active_tool.is_some()
+                                    || this.has_any_annotations_in_session()
+                                {
                                     return;
                                 }
-                                this.selection = Some(SelectionRect {
-                                    x: p.x,
-                                    y: p.y,
-                                    w: 0.0,
-                                    h: 0.0,
-                                });
-                                this.drag = Some(DragMode::Creating {
-                                    origin_x: p.x.round() as i32,
-                                    origin_y: p.y.round() as i32,
-                                });
+                                this.beautify_preset = None;
+                                this.start_drag(
+                                    DragMode::Creating {
+                                        origin_x: p_v.x,
+                                        origin_y: p_v.y,
+                                    },
+                                    p_v,
+                                    true,
+                                );
+                                cx.refresh_windows();
                             }
                         }
                     } else {
-                        this.drag = Some(DragMode::Creating {
-                            origin_x: p.x.round() as i32,
-                            origin_y: p.y.round() as i32,
-                        });
-                        this.set_locked_monitor(true, cx);
+                        this.start_drag(
+                            DragMode::Creating {
+                                origin_x: p_v.x,
+                                origin_y: p_v.y,
+                            },
+                            p_v,
+                            false,
+                        );
+                        cx.refresh_windows();
                     }
                     cx.notify();
                 }),
@@ -3507,115 +4561,10 @@ impl Render for CaptureOverlayView {
                     cx.refresh_windows();
                 }
 
-                if let Some(handle) = this.dragging_handle
-                    && let Some(idx) = this.selected_annotation
-                    && idx < this.annotations.len()
-                {
-                    let bg_p = this.logical_to_bg_px(p);
-                    if !this.drag_annotation_snapshot_taken {
-                        this.push_undo_snapshot();
-                        this.drag_annotation_snapshot_taken = true;
-                    }
-                    this.annotations[idx].drag_handle(handle, bg_p, ev.modifiers.shift);
-                    this.preview_dirty = true;
-                    cx.notify();
-                    return;
-                }
-
-                if let Some(last_bg) = this.dragging_annotation
-                    && let Some(idx) = this.selected_annotation
-                    && idx < this.annotations.len()
-                {
-                    let bg_p = this.logical_to_bg_px(p);
-                    let dx = bg_p.x - last_bg.x;
-                    let dy = bg_p.y - last_bg.y;
-                    if dx.abs() > 0.1 || dy.abs() > 0.1 {
-                        if !this.drag_annotation_snapshot_taken {
-                            this.push_undo_snapshot();
-                            this.drag_annotation_snapshot_taken = true;
-                        }
-                        this.annotations[idx].translate_in_place(dx, dy);
-                        this.dragging_annotation = Some(bg_p);
-                        this.preview_dirty = true;
-                        cx.notify();
-                    }
-                    return;
-                }
-
-                if this.current_drawing.is_some() {
-                    let bg_p = this.logical_to_bg_px(p);
-                    if let Some(drawing) = &mut this.current_drawing {
-                        drawing.update_drawing_constrained(bg_p, ev.modifiers.shift);
-                    }
-                    this.preview_dirty = true;
-                    cx.notify();
-                    return;
-                }
-
-                if let Some(mode) = this.drag {
-                    match mode {
-                        DragMode::Creating { origin_x, origin_y } => {
-                            let origin = Point::new(origin_x as f32, origin_y as f32);
-                            if (p.x - origin.x).abs() > 3.0 || (p.y - origin.y).abs() > 3.0 {
-                                this.selection = Some(SelectionRect::from_points(
-                                    origin,
-                                    p,
-                                    this.logical_w,
-                                    this.logical_h,
-                                ));
-                            }
-                        }
-                        DragMode::Moving { offset_x, offset_y } => {
-                            if let Some(mut sel) = this.selection {
-                                sel.x = p.x - offset_x as f32;
-                                sel.y = p.y - offset_y as f32;
-                                this.selection = Some(sel.clamped(this.logical_w, this.logical_h));
-                            }
-                        }
-                        resize => {
-                            if let Some(sel) = this.selection {
-                                let mut x0 = sel.x;
-                                let mut y0 = sel.y;
-                                let mut x1 = sel.right();
-                                let mut y1 = sel.bottom();
-                                let px_c = p.x.clamp(0.0, this.logical_w);
-                                let py_c = p.y.clamp(0.0, this.logical_h);
-                                match resize {
-                                    DragMode::ResizeN => y0 = py_c,
-                                    DragMode::ResizeS => y1 = py_c,
-                                    DragMode::ResizeW => x0 = px_c,
-                                    DragMode::ResizeE => x1 = px_c,
-                                    DragMode::ResizeNW => {
-                                        x0 = px_c;
-                                        y0 = py_c;
-                                    }
-                                    DragMode::ResizeNE => {
-                                        x1 = px_c;
-                                        y0 = py_c;
-                                    }
-                                    DragMode::ResizeSW => {
-                                        x0 = px_c;
-                                        y1 = py_c;
-                                    }
-                                    DragMode::ResizeSE => {
-                                        x1 = px_c;
-                                        y1 = py_c;
-                                    }
-                                    _ => {}
-                                }
-                                this.selection = Some(SelectionRect::from_points(
-                                    Point::new(x0, y0),
-                                    Point::new(x1, y1),
-                                    this.logical_w,
-                                    this.logical_h,
-                                ));
-                            }
-                        }
-                    }
-                    cx.notify();
-                } else if let Some(sel) = this.selection {
+                if let Some(sel) = this.local_selection_raw() {
                     let hit = hit_test_selection(sel, p);
-                    let (next_hover_handle, next_hover_ann) = if this.mode == CaptureMode::Full
+                    let (next_hover_handle, next_hover_ann) = if this.is_owner_monitor()
+                        && this.mode == CaptureMode::Full
                         && this.inline_stage == InlineStage::Default
                         && this.active_tool != Some(ToolKind::Eraser)
                         && hit == HandleHit::Inside
@@ -3654,74 +4603,17 @@ impl Render for CaptureOverlayView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
-                    if this.is_other_monitor_locked() {
-                        return;
-                    }
-                    if this.dragging_handle.is_some() || this.dragging_annotation.is_some() {
-                        this.dragging_handle = None;
-                        this.dragging_annotation = None;
-                        this.drag_annotation_snapshot_taken = false;
-                        this.committed_dirty = true;
-                        this.preview_dirty = true;
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(mut drawing) = this.current_drawing.take() {
-                        drawing.finalize_drawing();
-                        this.push_undo_snapshot();
-                        this.annotations.push(drawing);
-                        this.committed_dirty = true;
-                        this.preview_dirty = true;
-                        if this.auto_deactivate_tool_after_draw
-                            && !matches!(this.active_tool, Some(ToolKind::Badge | ToolKind::Eraser))
-                        {
-                            this.set_active_tool(None, cx);
-                        }
-                        cx.notify();
-                        return;
-                    }
-
-                    let p = Point::new(f32::from(ev.position.x), f32::from(ev.position.y));
-                    this.cursor = p;
-                    if let Some(DragMode::Creating { origin_x, origin_y }) = this.drag {
-                        let moved = (p.x - origin_x as f32).abs() > 4.0
-                            || (p.y - origin_y as f32).abs() > 4.0;
-                        if !moved {
-                            if let Some(win) = this.hovered_window() {
-                                this.selection = Some(SelectionRect {
-                                    x: win.x,
-                                    y: win.y,
-                                    w: win.w,
-                                    h: win.h,
-                                });
-                            } else {
-                                this.selection = Some(SelectionRect {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    w: this.logical_w,
-                                    h: this.logical_h,
-                                });
-                            }
-                        }
-                    }
-                    this.drag = None;
-                    this.set_locked_monitor(this.selection.is_some(), cx);
-                    cx.notify();
-                }),
-            )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
                 if this.is_other_monitor_locked() {
                     return;
                 }
-                if this.mode == CaptureMode::ColorPicker && this.selection.is_none() {
+                let has_sel = this.has_virtual_selection();
+                if this.mode == CaptureMode::ColorPicker && !has_sel {
                     this.color_format = this.color_format.next();
                     cx.notify();
                     return;
                 }
-                if this.selection.is_none() {
+                if !has_sel {
                     let dy: f32 = match ev.delta {
                         gpui::ScrollDelta::Lines(l) => l.y,
                         gpui::ScrollDelta::Pixels(p) => p.y.into(),
@@ -3755,7 +4647,15 @@ impl Render for CaptureOverlayView {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
-                if this.is_other_monitor_locked() {
+                if this.is_other_monitor_dragging() {
+                    if matches!(key, "escape" | "Escape") {
+                        this.finish(None, window, cx);
+                    }
+                    return;
+                }
+                let has_sel = this.has_virtual_selection();
+                let is_owner = this.is_owner_monitor();
+                if !has_sel && this.is_other_monitor_locked() {
                     if matches!(key, "escape" | "Escape") {
                         this.finish(None, window, cx);
                     }
@@ -3779,7 +4679,7 @@ impl Render for CaptureOverlayView {
 
                 if ctrl {
                     match key {
-                        "z" | "Z" => {
+                        "z" | "Z" if is_owner => {
                             if ev.keystroke.modifiers.shift {
                                 this.redo(cx);
                             } else {
@@ -3788,7 +4688,7 @@ impl Render for CaptureOverlayView {
                             cx.notify();
                             return;
                         }
-                        "y" | "Y" => {
+                        "y" | "Y" if is_owner => {
                             this.redo(cx);
                             cx.notify();
                             return;
@@ -3812,14 +4712,20 @@ impl Render for CaptureOverlayView {
                             return;
                         }
                         "a" | "A" => {
-                            this.selection = Some(SelectionRect {
-                                x: 0.0,
-                                y: 0.0,
-                                w: this.logical_w,
-                                h: this.logical_h,
-                            });
-                            this.set_locked_monitor(true, cx);
+                            let mon_v = this.monitor_virtual_rect();
+                            if let Ok(mut s) = this.session.lock() {
+                                s.selection = Some(mon_v);
+                                s.owner_monitor = Some(this.monitor_index);
+                                s.active_hover_monitor = Some(this.monitor_index);
+                                s.drag_monitor = None;
+                                s.drag_cursor = None;
+                                if !is_owner {
+                                    s.owner_annotations = None;
+                                    s.beautify_preset = None;
+                                }
+                            }
                             cx.notify();
+                            cx.refresh_windows();
                             return;
                         }
                         _ => {}
@@ -3847,7 +4753,7 @@ impl Render for CaptureOverlayView {
                         } else if this.active_tool.is_some() {
                             this.set_active_tool(None, cx);
                             cx.notify();
-                        } else if this.selection.is_some() {
+                        } else if has_sel {
                             this.clear_selection_and_annotations(window, cx);
                             cx.notify();
                         } else {
@@ -3864,7 +4770,7 @@ impl Render for CaptureOverlayView {
                     "enter" | "Return" => {
                         this.confirm_primary_action(window, cx);
                     }
-                    "c" | "C" if this.selection.is_none() => {
+                    "c" | "C" if !has_sel => {
                         let color = if this.mode == CaptureMode::ColorPicker {
                             this.cursor_formatted_color(this.color_format)
                         } else if ev.keystroke.modifiers.shift {
@@ -3879,7 +4785,7 @@ impl Render for CaptureOverlayView {
                         cx.notify();
                     }
                     "tab" | "Tab" | "ISO_Left_Tab"
-                        if this.selection.is_none() && this.mode != CaptureMode::ColorPicker =>
+                        if !has_sel && this.mode != CaptureMode::ColorPicker =>
                     {
                         let delta = if ev.keystroke.modifiers.shift || key == "ISO_Left_Tab" {
                             -1
@@ -3890,55 +4796,55 @@ impl Render for CaptureOverlayView {
                             cx.notify();
                         }
                     }
-                    "[" if this.selection.is_some() => {
+                    "[" if has_sel && is_owner => {
                         if this.adjust_active_tool_size(-1, cx) {
                             cx.notify();
                         }
                     }
-                    "]" if this.selection.is_some() => {
+                    "]" if has_sel && is_owner => {
                         if this.adjust_active_tool_size(1, cx) {
                             cx.notify();
                         }
                     }
-                    "1" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "1" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_shape_group(cx);
                         cx.notify();
                     }
-                    "2" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "2" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_connector_group(cx);
                         cx.notify();
                     }
-                    "3" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "3" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_pen_group(cx);
                         cx.notify();
                     }
-                    "4" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "4" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_tool(ToolKind::Highlight, cx);
                         cx.notify();
                     }
-                    "5" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "5" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_tool(ToolKind::Mosaic, cx);
                         cx.notify();
                     }
-                    "6" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "6" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_tool(ToolKind::Text, cx);
                         cx.notify();
                     }
-                    "7" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "7" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_tool(ToolKind::Badge, cx);
                         cx.notify();
                     }
-                    "x" | "X" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "x" | "X" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.toggle_tool(ToolKind::Eraser, cx);
                         cx.notify();
                     }
-                    "v" | "V" if this.selection.is_some() && this.mode == CaptureMode::Full => {
+                    "v" | "V" if has_sel && is_owner && this.mode == CaptureMode::Full => {
                         this.set_active_tool(None, cx);
                         cx.notify();
                     }
                     "o" | "O"
                         if this.mode == CaptureMode::Full
-                            && this.selection.is_some()
+                            && has_sel
                             && this.ocr_available
                             && this.active_tool.is_none()
                             && !ctrl
@@ -3954,7 +4860,7 @@ impl Render for CaptureOverlayView {
                     }
                     "q" | "Q"
                         if this.mode == CaptureMode::Full
-                            && this.selection.is_some()
+                            && has_sel
                             && this.qr_available
                             && this.active_tool.is_none() =>
                     {
@@ -3966,7 +4872,7 @@ impl Render for CaptureOverlayView {
                         );
                     }
                     "t" | "T" | "p" | "P" if this.mode == CaptureMode::Full => {
-                        if this.selection.is_some() {
+                        if has_sel {
                             this.complete_selection_with(
                                 true,
                                 |image, rect| CaptureOutcome::Pin { image, rect },
@@ -3979,7 +4885,7 @@ impl Render for CaptureOverlayView {
                     }
                     "r" | "R" if this.mode == CaptureMode::Full && this.active_tool.is_none() => {
                         if this.inline_stage == InlineStage::Record {
-                            if this.selection.is_some() {
+                            if has_sel {
                                 this.confirm_primary_action(window, cx);
                             } else {
                                 this.enter_inline_stage(InlineStage::Default, cx);
@@ -3992,7 +4898,7 @@ impl Render for CaptureOverlayView {
                     }
                     "l" | "L" if this.mode == CaptureMode::Full && this.active_tool.is_none() => {
                         if this.inline_stage == InlineStage::Longshot {
-                            if this.selection.is_some() {
+                            if has_sel {
                                 this.confirm_primary_action(window, cx);
                             } else {
                                 this.enter_inline_stage(InlineStage::Default, cx);
@@ -4003,26 +4909,32 @@ impl Render for CaptureOverlayView {
                             cx.notify();
                         }
                     }
-                    "c" | "C" if this.mode == CaptureMode::Full && this.selection.is_none() => {
+                    "c" | "C" if this.mode == CaptureMode::Full && !has_sel => {
                         this.clear_selection_and_annotations(window, cx);
                         this.mode = CaptureMode::ColorPicker;
                         cx.notify();
                     }
-                    "g" | "G" if this.mode == CaptureMode::Full && this.selection.is_none() => {
+                    "g" | "G" if this.mode == CaptureMode::Full && !has_sel => {
                         this.finish(Some(CaptureOutcome::OpenGallery), window, cx);
                     }
-                    "," if this.mode == CaptureMode::Full && this.selection.is_none() => {
+                    "," if this.mode == CaptureMode::Full && !has_sel => {
                         this.finish(Some(CaptureOutcome::OpenSettings), window, cx);
                     }
                     "f" | "F" => {
-                        this.selection = Some(SelectionRect {
-                            x: 0.0,
-                            y: 0.0,
-                            w: this.logical_w,
-                            h: this.logical_h,
-                        });
-                        this.set_locked_monitor(true, cx);
+                        let mon_v = this.monitor_virtual_rect();
+                        if let Ok(mut s) = this.session.lock() {
+                            s.selection = Some(mon_v);
+                            s.owner_monitor = Some(this.monitor_index);
+                            s.active_hover_monitor = Some(this.monitor_index);
+                            s.drag_monitor = None;
+                            s.drag_cursor = None;
+                            if !is_owner {
+                                s.owner_annotations = None;
+                                s.beautify_preset = None;
+                            }
+                        }
                         cx.notify();
+                        cx.refresh_windows();
                     }
                     "left" | "ArrowLeft" | "right" | "ArrowRight" | "up" | "ArrowUp" | "down"
                     | "ArrowDown" => {
@@ -4047,21 +4959,34 @@ impl Render for CaptureOverlayView {
                             }
                             this.last_nudge_at = Some((idx, now));
                             this.annotations[idx].translate_in_place(dx_l * sx, dy_l * sy);
+                            this.sync_session_annotations();
                             this.committed_dirty = true;
                             this.preview_dirty = true;
                             cx.notify();
-                        } else if let Some(mut s) = this.selection {
-                            s.x += dx_l;
-                            s.y += dy_l;
-                            this.selection = Some(s.clamped(this.logical_w, this.logical_h));
+                        } else if has_sel {
+                            let (sx, sy) = this.local_to_virtual_scale();
+                            let bounds = this.drag_bounds();
+                            let need_refresh = if let Ok(mut s) = this.session.lock()
+                                && let Some(mut v_sel) = s.selection
+                            {
+                                v_sel.x += dx_l * sx;
+                                v_sel.y += dy_l * sy;
+                                s.selection = Some(v_sel.clamped_in_bounds(bounds));
+                                s.monitors.len() > 1
+                            } else {
+                                false
+                            };
                             cx.notify();
+                            if need_refresh {
+                                cx.refresh_windows();
+                            }
                         }
                     }
                     _ => {}
                 }
             }))
             .child(img(self.render_bg.clone()).absolute().inset_0().size_full())
-            .when_some(active_rect, |root, r| {
+            .when_some(active_rect_pair, |root, (r_raw, r)| {
                 let top_h = r.y.max(0.0);
                 let bot_y = r.bottom().min(self.logical_h);
                 let bot_h = (self.logical_h - bot_y).max(0.0);
@@ -4070,8 +4995,15 @@ impl Render for CaptureOverlayView {
                 let right_w = (self.logical_w - right_x).max(0.0);
                 let mid_h = (bot_y - top_h).max(0.0);
 
-                let phys_w = (r.w * scale_x).round().max(1.0) as u32;
-                let phys_h = (r.h * scale_y).round().max(1.0) as u32;
+                let (phys_w, phys_h) =
+                    if is_locked_selection && let Some((pw, ph)) = locked_phys_size {
+                        (pw.max(1), ph.max(1))
+                    } else {
+                        (
+                            (r.w * scale_x).round().max(1.0) as u32,
+                            (r.h * scale_y).round().max(1.0) as u32,
+                        )
+                    };
                 let badge_y = if r.y >= 40.0 { r.y - 36.0 } else { r.y + 10.0 };
                 let badge_x = r.x.clamp(10.0, (self.logical_w - 260.0).max(10.0));
                 let badge_text = if !is_locked_selection {
@@ -4169,24 +5101,24 @@ impl Render for CaptureOverlayView {
                             .h(px(mid_h))
                             .bg(dim_color),
                     )
-                    // Outer white halo + inner accent border stay crisp over dark, white, and blue regions.
+                    // Unclipped raw bounds let the root overflow clip seams smoothly across monitors.
                     .child(
                         div()
                             .absolute()
-                            .left(px((r.x - 1.0).max(0.0)))
-                            .top(px((r.y - 1.0).max(0.0)))
-                            .w(px(r.w + 2.0))
-                            .h(px(r.h + 2.0))
+                            .left(px(r_raw.x - 1.0))
+                            .top(px(r_raw.y - 1.0))
+                            .w(px(r_raw.w + 2.0))
+                            .h(px(r_raw.h + 2.0))
                             .border_1()
                             .border_color(rgba(0xffffffe0)),
                     )
                     .child(
                         div()
                             .absolute()
-                            .left(px(r.x))
-                            .top(px(r.y))
-                            .w(px(r.w))
-                            .h(px(r.h))
+                            .left(px(r_raw.x))
+                            .top(px(r_raw.y))
+                            .w(px(r_raw.w))
+                            .h(px(r_raw.h))
                             .border(px(2.0))
                             .border_color(if is_locked_selection {
                                 rgb(accent)
@@ -4194,57 +5126,62 @@ impl Render for CaptureOverlayView {
                                 rgba((accent << 8) | 0xdd)
                             }),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(badge_x))
-                            .top(px(badge_y))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(t.float_surface())
-                            .border_1()
-                            .border_color(t.float_border())
-                            .shadow(t.float_shadows())
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().size(px(7.0)).rounded_full().bg(rgb(accent)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(rgb(t.text_primary))
-                                    .child(badge_text),
-                            ),
-                    )
-                    .when(is_locked_selection && r.w >= 16.0 && r.h >= 16.0, |p| {
-                        let pts = [
-                            (r.x, r.y),
-                            (r.x + r.w * 0.5, r.y),
-                            (r.right(), r.y),
-                            (r.right(), r.y + r.h * 0.5),
-                            (r.right(), r.bottom()),
-                            (r.x + r.w * 0.5, r.bottom()),
-                            (r.x, r.bottom()),
-                            (r.x, r.y + r.h * 0.5),
-                        ];
-                        p.children(pts.into_iter().map(|(hx, hy)| {
+                    .when(show_badge_on_this, |p| {
+                        p.child(
                             div()
                                 .absolute()
-                                .left(px(hx - 6.0))
-                                .top(px(hy - 6.0))
-                                .size(px(12.0))
-                                .rounded_full()
-                                .bg(rgb(0xffffff))
-                                .border(px(2.0))
-                                .border_color(rgb(accent))
-                                .shadow_sm()
-                        }))
+                                .left(px(badge_x))
+                                .top(px(badge_y))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(8.0))
+                                .bg(t.float_surface())
+                                .border_1()
+                                .border_color(t.float_border())
+                                .shadow(t.float_shadows())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().size(px(7.0)).rounded_full().bg(rgb(accent)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_primary))
+                                        .child(badge_text),
+                                ),
+                        )
                     })
+                    .when(
+                        is_locked_selection && r_raw.w >= 16.0 && r_raw.h >= 16.0,
+                        |p| {
+                            let pts = [
+                                (r_raw.x, r_raw.y),
+                                (r_raw.x + r_raw.w * 0.5, r_raw.y),
+                                (r_raw.right(), r_raw.y),
+                                (r_raw.right(), r_raw.y + r_raw.h * 0.5),
+                                (r_raw.right(), r_raw.bottom()),
+                                (r_raw.x + r_raw.w * 0.5, r_raw.bottom()),
+                                (r_raw.x, r_raw.bottom()),
+                                (r_raw.x, r_raw.y + r_raw.h * 0.5),
+                            ];
+                            p.children(pts.into_iter().map(|(hx, hy)| {
+                                div()
+                                    .absolute()
+                                    .left(px(hx - 6.0))
+                                    .top(px(hy - 6.0))
+                                    .size(px(12.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xffffff))
+                                    .border(px(2.0))
+                                    .border_color(rgb(accent))
+                                    .shadow_sm()
+                            }))
+                        },
+                    )
             })
             .when(
-                active_rect.is_none() && self.mode != CaptureMode::ColorPicker,
+                active_rect_pair.is_none() && self.mode != CaptureMode::ColorPicker,
                 |root| root.child(div().absolute().inset_0().bg(rgba(0x080a1068))),
             )
             // Inline live text editor directly on the frozen screen (WYSIWYG transparent overlay)
@@ -4413,10 +5350,12 @@ impl Render for CaptureOverlayView {
                         ),
                 )
             })
-            .when(show_magnifier, |root| root.child(self.render_magnifier()))
-            .when(is_locked_selection && !is_dragging, |root| {
-                if let Some(sel) = self.selection {
-                    root.child(self.render_unified_toolbar(sel, cx))
+            .when_some(magnifier_cursor, |root, cursor| {
+                root.child(self.render_magnifier(cursor))
+            })
+            .when(show_toolbar_on_this, |root| {
+                if let Some((_, sel_clip)) = local_sel_pair {
+                    root.child(self.render_unified_toolbar(sel_clip, cx))
                 } else {
                     root
                 }
@@ -4931,10 +5870,28 @@ mod tests {
 
     #[test]
     fn shared_session_transfers_hover_until_one_monitor_locks_selection() {
+        let mk_mon = |vx: f32, vw: f32, vh: f32| MonitorSpace {
+            background: Arc::new(RgbaImage::from_pixel(
+                vw as u32,
+                vh as u32,
+                image::Rgba([0, 0, 0, 255]),
+            )),
+            vx,
+            vy: 0.0,
+            vw,
+            vh,
+            logical_x: vx as i32,
+            logical_y: 0,
+            logical_w: vw,
+            logical_h: vh,
+            display_scale: None,
+        };
         let mut session = SharedCaptureSession::new(
             EditorToolState::default(),
             CaptureRuntimePrefs::default(),
             0,
+            vec![mk_mon(-1920.0, 1920.0, 1080.0), mk_mon(0.0, 1920.0, 1080.0)],
+            true,
         );
         assert!(session.is_active_screen(0, false, false, true));
         assert!(!session.is_active_screen(1, false, false, false));
@@ -4945,18 +5902,289 @@ mod tests {
         assert!(session.is_active_screen(1, false, true, false));
 
         // Locking a selection on monitor 1 blocks monitor 0 from stealing hover.
-        assert!(session.set_locked(1, true));
+        session.selection = Some(SelectionRect {
+            x: 100.0,
+            y: 100.0,
+            w: 400.0,
+            h: 300.0,
+        });
+        session.owner_monitor = Some(1);
         assert!(session.is_other_locked(0));
         assert!(!session.claim_hover(0));
         assert!(!session.is_active_screen(0, false, true, false));
         assert!(session.is_active_screen(1, true, false, false));
 
         // Clearing selection unlocks free cross-monitor hover again.
-        assert!(session.set_locked(1, false));
+        session.selection = None;
+        session.owner_monitor = None;
         assert!(!session.is_other_locked(0));
         assert!(session.claim_hover(0));
         assert!(session.is_active_screen(0, false, true, false));
         assert!(!session.is_active_screen(1, false, false, false));
+    }
+
+    #[test]
+    fn cross_monitor_stitching_preserves_full_region_both_directions_and_fast_release() {
+        // Dual 1920x1080 layout matching the Windows bug report: secondary left, primary right.
+        let left_bg = RgbaImage::from_fn(1920, 1080, |x, y| {
+            image::Rgba([10, (x % 200) as u8, (y % 200) as u8, 255])
+        });
+        let right_bg = RgbaImage::from_fn(1920, 1080, |x, y| {
+            image::Rgba([210, (x % 200) as u8, (y % 200) as u8, 255])
+        });
+        let monitors = vec![
+            MonitorSpace {
+                background: Arc::new(left_bg.clone()),
+                vx: -1920.0,
+                vy: 0.0,
+                vw: 1920.0,
+                vh: 1080.0,
+                logical_x: -1920,
+                logical_y: 0,
+                logical_w: 1920.0,
+                logical_h: 1080.0,
+                display_scale: Some(1.0),
+            },
+            MonitorSpace {
+                background: Arc::new(right_bg.clone()),
+                vx: 0.0,
+                vy: 0.0,
+                vw: 1920.0,
+                vh: 1080.0,
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 1920.0,
+                logical_h: 1080.0,
+                display_scale: Some(1.0),
+            },
+        ];
+        let v_bounds = union_monitor_bounds(&monitors);
+        assert_eq!(
+            v_bounds,
+            SelectionRect {
+                x: -1920.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 1080.0,
+            }
+        );
+
+        // Left -> Right drag spanning 440px on each monitor (880x520 total),
+        // even when MouseMove lagged at 836x494 and MouseUp carries final coords.
+        let lr_mode = DragMode::Creating {
+            origin_x: -440.0,
+            origin_y: 280.0,
+        };
+        let lagged = apply_drag_mode(lr_mode, None, Point::new(396.0, 774.0), v_bounds);
+        assert_eq!(
+            virtual_selection_pixel_size(&monitors, true, lagged.unwrap()),
+            (836, 494)
+        );
+        let final_lr =
+            apply_drag_mode(lr_mode, lagged, Point::new(440.0, 800.0), v_bounds).unwrap();
+        let img_lr = compose_virtual_selection(&monitors, true, final_lr, None);
+        assert_eq!((img_lr.width(), img_lr.height()), (880, 520));
+        assert_eq!(img_lr.get_pixel(0, 0), left_bg.get_pixel(1480, 280));
+        assert_eq!(img_lr.get_pixel(439, 519), left_bg.get_pixel(1919, 799));
+        assert_eq!(img_lr.get_pixel(440, 0), right_bg.get_pixel(0, 280));
+        assert_eq!(img_lr.get_pixel(879, 519), right_bg.get_pixel(439, 799));
+
+        // Right -> Left drag produces the exact same stitched 880x520 image.
+        let rl_mode = DragMode::Creating {
+            origin_x: 440.0,
+            origin_y: 280.0,
+        };
+        let final_rl = apply_drag_mode(rl_mode, None, Point::new(-440.0, 800.0), v_bounds).unwrap();
+        let img_rl = compose_virtual_selection(&monitors, true, final_rl, None);
+        assert_eq!(img_rl, img_lr);
+
+        // Badge anchors on left monitor (top-left), toolbar anchors on right monitor (bottom-right).
+        let session = SharedCaptureSession::new(
+            EditorToolState::default(),
+            CaptureRuntimePrefs::default(),
+            0,
+            monitors,
+            true,
+        );
+        assert_eq!(session.badge_monitor_index_for(final_lr), Some(0));
+        assert_eq!(session.toolbar_monitor_index_for(final_lr), Some(1));
+    }
+
+    #[test]
+    fn mixed_dpi_physical_and_logical_cross_monitor_stitching_preserves_pixels() {
+        // Windows physical mode: 1.0x left monitor (-1920..0) + 1.5x right monitor (0..2560).
+        let left_win = RgbaImage::from_pixel(1920, 1080, image::Rgba([20, 40, 60, 255]));
+        let right_win = RgbaImage::from_pixel(2560, 1440, image::Rgba([200, 100, 50, 255]));
+        let win_monitors = vec![
+            MonitorSpace {
+                background: Arc::new(left_win),
+                vx: -1920.0,
+                vy: 0.0,
+                vw: 1920.0,
+                vh: 1080.0,
+                logical_x: -1920,
+                logical_y: 0,
+                logical_w: 1920.0,
+                logical_h: 1080.0,
+                display_scale: Some(1.0),
+            },
+            MonitorSpace {
+                background: Arc::new(right_win),
+                vx: 0.0,
+                vy: 0.0,
+                vw: 2560.0,
+                vh: 1440.0,
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 1707.0,
+                logical_h: 960.0,
+                display_scale: Some(1.5),
+            },
+        ];
+        // Cursor dragged from right (1.5x) onto left (1.0x): Win32 delivers physical -400..500.
+        let v_sel = SelectionRect {
+            x: -400.0,
+            y: 100.0,
+            w: 900.0,
+            h: 500.0,
+        };
+        let ann = Annotation::Rectangle {
+            start: Point::new(100.0, 200.0),
+            end: Point::new(200.0, 300.0),
+            color: [255, 0, 0, 255],
+            width: 4.0,
+        };
+        let stitched_win = compose_virtual_selection(&win_monitors, true, v_sel, Some((1, &[ann])));
+        assert_eq!((stitched_win.width(), stitched_win.height()), (900, 500));
+        assert_eq!(stitched_win.get_pixel(0, 0).0, [20, 40, 60, 255]);
+        assert_eq!(stitched_win.get_pixel(899, 499).0, [200, 100, 50, 255]);
+        // Annotation at right-monitor pixel (150, 200) lands at stitched (550, 100).
+        assert_eq!(stitched_win.get_pixel(550, 100).0[0], 255);
+
+        // Logical mode (Wayland/macOS): 2.0x left (0..1280) + 1.0x right (1280..3200).
+        let log_monitors = vec![
+            MonitorSpace {
+                background: Arc::new(RgbaImage::from_pixel(
+                    2560,
+                    1600,
+                    image::Rgba([30, 60, 90, 255]),
+                )),
+                vx: 0.0,
+                vy: 0.0,
+                vw: 1280.0,
+                vh: 800.0,
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 1280.0,
+                logical_h: 800.0,
+                display_scale: None,
+            },
+            MonitorSpace {
+                background: Arc::new(RgbaImage::from_pixel(
+                    1920,
+                    1080,
+                    image::Rgba([180, 90, 40, 255]),
+                )),
+                vx: 1280.0,
+                vy: 0.0,
+                vw: 1920.0,
+                vh: 1080.0,
+                logical_x: 1280,
+                logical_y: 0,
+                logical_w: 1920.0,
+                logical_h: 1080.0,
+                display_scale: None,
+            },
+        ];
+        let log_sel = SelectionRect {
+            x: 1080.0,
+            y: 100.0,
+            w: 400.0,
+            h: 300.0,
+        };
+        let stitched_log = compose_virtual_selection(&log_monitors, false, log_sel, None);
+        assert_eq!((stitched_log.width(), stitched_log.height()), (800, 600));
+        assert_eq!(stitched_log.get_pixel(0, 0).0, [30, 60, 90, 255]);
+        assert_eq!(stitched_log.get_pixel(799, 599).0, [180, 90, 40, 255]);
+    }
+
+    #[test]
+    fn shared_active_drag_survives_wayland_leave_enter_handoff_across_mixed_dpi() {
+        // Matches dual-monitor Wayland layout: DP-2 (-2560, 0, 1.0x) left, eDP-1 (0, 0, 1.25x) right.
+        let monitors = vec![
+            MonitorSpace {
+                background: Arc::new(RgbaImage::from_pixel(
+                    2560,
+                    1600,
+                    image::Rgba([25, 100, 200, 255]),
+                )),
+                vx: 0.0,
+                vy: 0.0,
+                vw: 2048.0,
+                vh: 1280.0,
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 2048.0,
+                logical_h: 1280.0,
+                display_scale: None,
+            },
+            MonitorSpace {
+                background: Arc::new(RgbaImage::from_pixel(
+                    2560,
+                    1440,
+                    image::Rgba([220, 80, 40, 255]),
+                )),
+                vx: -2560.0,
+                vy: 0.0,
+                vw: 2560.0,
+                vh: 1440.0,
+                logical_x: -2560,
+                logical_y: 0,
+                logical_w: 2560.0,
+                logical_h: 1440.0,
+                display_scale: None,
+            },
+        ];
+        let mut session = SharedCaptureSession::new(
+            EditorToolState::default(),
+            CaptureRuntimePrefs::default(),
+            1,
+            monitors,
+            false,
+        );
+        // Drag starts on DP-2 at local (2360, 200) -> virtual (-200, 200).
+        let origin_v = session.monitors[1].local_to_virtual_point(Point::new(2360.0, 200.0), false);
+        assert_eq!(origin_v, Point::new(-200.0, 200.0));
+        session.drag = Some(ActiveDrag {
+            mode: DragMode::Creating {
+                origin_x: origin_v.x,
+                origin_y: origin_v.y,
+            },
+            bounds: session.virtual_bounds,
+            origin_monitor: 1,
+        });
+        session.drag_monitor = Some(1);
+
+        // Compositor sends Leave(DP-2) -> Enter(eDP-1); eDP-1 receives release at local (200, 600).
+        let active = session.drag.take().unwrap();
+        let end_v = session.monitors[0].local_to_virtual_point(Point::new(200.0, 600.0), false);
+        assert_eq!(end_v, Point::new(200.0, 600.0));
+        let final_sel =
+            apply_drag_mode(active.mode, session.selection, end_v, active.bounds).unwrap();
+        assert_eq!(
+            final_sel,
+            SelectionRect {
+                x: -200.0,
+                y: 200.0,
+                w: 400.0,
+                h: 400.0,
+            }
+        );
+        let stitched = compose_virtual_selection(&session.monitors, false, final_sel, None);
+        // Output scales to the denser intersected output (1.25x): 500x500.
+        assert_eq!((stitched.width(), stitched.height()), (500, 500));
+        assert_eq!(stitched.get_pixel(0, 0).0, [220, 80, 40, 255]);
+        assert_eq!(stitched.get_pixel(499, 499).0, [25, 100, 200, 255]);
     }
 
     #[test]

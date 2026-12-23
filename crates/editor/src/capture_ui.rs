@@ -3472,10 +3472,10 @@ impl CaptureOverlayView {
                             );
                         }),
                     ))
-                    .child(cta_action_btn(
+                    .child(icon_action_btn(
                         t,
                         "dialog-ok.svg",
-                        "复制",
+                        0xffffff,
                         ActionIconTone::Primary,
                         cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();

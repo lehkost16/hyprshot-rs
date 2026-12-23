@@ -27,6 +27,8 @@ use unicode_script::Script;
 
 struct SystemFontconfig {
     primary: Option<&'static str>,
+    mono_primary: Option<&'static str>,
+    serif_primary: Option<&'static str>,
     common: &'static [&'static str],
     han: &'static [&'static str],
     font_files: Vec<PathBuf>,
@@ -154,12 +156,23 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
                 &mut font_files,
             );
         }
-        let _ = collect_unique_families_and_paths(
+        let mono_families = collect_unique_families_and_paths(
             query_fc_entries("monospace", 4),
             &mut font_files,
         );
+        let mono_primary = mono_families
+            .into_iter()
+            .next()
+            .map(|name| &*Box::leak(name.into_boxed_str()));
+        let serif_families =
+            collect_unique_families_and_paths(query_fc_entries("serif", 2), &mut font_files);
+        let serif_primary = serif_families
+            .into_iter()
+            .next()
+            .map(|name| &*Box::leak(name.into_boxed_str()));
 
-        let han_query = format!("sans-serif:lang={}", han_lang_for_locale(locale));
+        let han_lang = han_lang_for_locale(locale);
+        let han_query = format!("sans-serif:lang={han_lang}");
         let han_dynamic = collect_unique_families_and_paths(
             query_fc_entries(&han_query, 6),
             &mut font_files,
@@ -168,11 +181,13 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
             han_dynamic,
             PlatformFallback.script_fallback(Script::Han, locale),
         );
-        let han_bold_query = format!("sans-serif:lang={}:weight=bold", han_lang_for_locale(locale));
-        let _ = collect_unique_families_and_paths(
-            query_fc_entries(&han_bold_query, 2),
-            &mut font_files,
-        );
+        for weight in ["medium", "semibold", "bold"] {
+            let han_weight_query = format!("sans-serif:lang={han_lang}:weight={weight}");
+            let _ = collect_unique_families_and_paths(
+                query_fc_entries(&han_weight_query, 2),
+                &mut font_files,
+            );
+        }
         let _ = collect_unique_families_and_paths(
             query_fc_entries("emoji", 2),
             &mut font_files,
@@ -180,6 +195,8 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
 
         SystemFontconfig {
             primary,
+            mono_primary,
+            serif_primary,
             common,
             han,
             font_files,
@@ -210,6 +227,8 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: HashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// Maps `(is_han, weight, style_tag, ch)` to the highest-priority fontconfig fallback face.
+    fallback_face_cache: HashMap<(bool, u16, u8, char), Option<fontdb::ID>>,
     full_system_fonts_loaded: bool,
 }
 
@@ -234,9 +253,15 @@ impl CosmicTextSystem {
         if full_system_fonts_loaded {
             db.load_system_fonts();
         }
-        db.set_monospace_family("Noto Sans Mono");
-        db.set_sans_serif_family(fc.primary.unwrap_or("Open Sans"));
-        db.set_serif_family("DejaVu Serif");
+        if let Some(mono) = fc.mono_primary {
+            db.set_monospace_family(mono);
+        }
+        if let Some(primary) = fc.primary {
+            db.set_sans_serif_family(primary);
+        }
+        if let Some(serif) = fc.serif_primary {
+            db.set_serif_family(serif);
+        }
         let font_system = FontSystem::new_with_locale_and_db_and_fallback(
             locale,
             db,
@@ -249,6 +274,7 @@ impl CosmicTextSystem {
             scratch: ShapeBuffer::default(),
             loaded_fonts: Vec::new(),
             font_ids_by_family_cache: HashMap::default(),
+            fallback_face_cache: HashMap::default(),
             full_system_fonts_loaded,
         }))
     }
@@ -401,11 +427,19 @@ impl CosmicTextSystemState {
         name: &str,
         features: &FontFeatures,
     ) -> Result<SmallVec<[FontId; 4]>> {
-        // Resolve Linux system UI font via Fontconfig instead of hardcoding IBM Plex Sans.
+        // Resolve Linux system UI font via Fontconfig instead of hardcoding a family name.
         let system_font = system_fontconfig(self.font_system.locale())
             .primary
-            .unwrap_or("IBM Plex Sans");
-        let name = crate::text_system::font_name_with_fallbacks(name, system_font);
+            .map(str::to_string)
+            .or_else(|| {
+                self.font_system
+                    .db()
+                    .faces()
+                    .next()
+                    .and_then(|f| f.families.first().map(|(fam, _)| fam.clone()))
+            })
+            .unwrap_or_else(|| "sans-serif".to_string());
+        let name = crate::text_system::font_name_with_fallbacks(name, &system_font);
 
         let mut families = self
             .font_system
@@ -575,25 +609,150 @@ impl CosmicTextSystemState {
         }
     }
 
+    fn resolve_fallback_face(
+        &mut self,
+        is_han: bool,
+        ch: char,
+        req_weight: cosmic_text::Weight,
+        req_style: cosmic_text::Style,
+    ) -> Option<fontdb::ID> {
+        let style_tag = match req_style {
+            cosmic_text::Style::Normal => 0,
+            cosmic_text::Style::Italic => 1,
+            cosmic_text::Style::Oblique => 2,
+        };
+        let key = (is_han, req_weight.0, style_tag, ch);
+        if let Some(&cached) = self.fallback_face_cache.get(&key) {
+            return cached;
+        }
+        let fc = system_fontconfig(self.font_system.locale());
+        let families = if is_han { fc.han } else { fc.common };
+        let mut resolved = None;
+        for &family in families {
+            let candidates: SmallVec<[(fontdb::ID, u8, u16); 4]> = self
+                .font_system
+                .db()
+                .faces()
+                .filter(|face| face.families.iter().any(|(f, _)| f == family))
+                .map(|face| {
+                    let style_rank = if face.style == req_style {
+                        0
+                    } else if matches!(
+                        (face.style, req_style),
+                        (cosmic_text::Style::Italic, cosmic_text::Style::Oblique)
+                            | (cosmic_text::Style::Oblique, cosmic_text::Style::Italic)
+                    ) {
+                        1
+                    } else {
+                        2
+                    };
+                    (face.id, style_rank, face.weight.0.abs_diff(req_weight.0))
+                })
+                .sorted_by_key(|&(_, style_rank, weight_diff)| (style_rank, weight_diff))
+                .collect();
+            for (id, _, _) in candidates {
+                if let Some(font) = self.font_system.get_font(id)
+                    && font.as_swash().charmap().map(ch) != 0
+                {
+                    resolved = Some(id);
+                    break;
+                }
+            }
+            if resolved.is_some() {
+                break;
+            }
+        }
+        self.fallback_face_cache.insert(key, resolved);
+        resolved
+    }
+
     #[profiling::function]
     fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
+        struct ResolvedSpan {
+            range: std::ops::Range<usize>,
+            metadata: usize,
+            family: String,
+            stretch: cosmic_text::Stretch,
+            style: cosmic_text::Style,
+            weight: cosmic_text::Weight,
+            features: CosmicFontFeatures,
+        }
+
+        let mut spans: SmallVec<[ResolvedSpan; 4]> = SmallVec::new();
         let mut offs = 0;
         for run in font_runs {
+            let end = (offs + run.len).min(text.len());
+            let Some(slice) = text.get(offs..end) else {
+                offs = end;
+                continue;
+            };
             let loaded_font = self.loaded_font(run.font_id);
-            let font = self.font_system.db().face(loaded_font.font.id()).unwrap();
+            let base_font = loaded_font.font.clone();
+            let base_features = loaded_font.features.clone();
+            let base_id = base_font.id();
+            let (base_weight, base_style) = {
+                let face = self.font_system.db().face(base_id).unwrap();
+                (face.weight, face.style)
+            };
 
+            // Pre-resolve missing glyphs in Fontconfig family order so cosmic-text's strict
+            // weight_diff==0 filter cannot jump to a lower-priority family on Medium/SemiBold/Bold.
+            let mut seg_start = offs;
+            let mut seg_face = base_id;
+            for (rel_idx, ch) in slice.char_indices() {
+                let abs_idx = offs + rel_idx;
+                let target_face = if ch.is_ascii()
+                    || ch.is_whitespace()
+                    || base_font.as_swash().charmap().map(ch) != 0
+                {
+                    base_id
+                } else {
+                    let is_han = matches!(Script::from(ch), Script::Han | Script::Bopomofo);
+                    self.resolve_fallback_face(is_han, ch, base_weight, base_style)
+                        .unwrap_or(base_id)
+                };
+                if abs_idx > seg_start && target_face != seg_face {
+                    let face = self.font_system.db().face(seg_face).unwrap();
+                    spans.push(ResolvedSpan {
+                        range: seg_start..abs_idx,
+                        metadata: run.font_id.0,
+                        family: face.families.first().unwrap().0.clone(),
+                        stretch: face.stretch,
+                        style: face.style,
+                        weight: face.weight,
+                        features: base_features.clone(),
+                    });
+                    seg_start = abs_idx;
+                }
+                seg_face = target_face;
+            }
+            if seg_start < end {
+                let face = self.font_system.db().face(seg_face).unwrap();
+                spans.push(ResolvedSpan {
+                    range: seg_start..end,
+                    metadata: run.font_id.0,
+                    family: face.families.first().unwrap().0.clone(),
+                    stretch: face.stretch,
+                    style: face.style,
+                    weight: face.weight,
+                    features: base_features,
+                });
+            }
+            offs = end;
+        }
+
+        let mut attrs_list = AttrsList::new(&Attrs::new());
+        for span in &spans {
             attrs_list.add_span(
-                offs..(offs + run.len),
+                span.range.clone(),
                 &Attrs::new()
-                    .metadata(run.font_id.0)
-                    .family(Family::Name(&font.families.first().unwrap().0))
-                    .stretch(font.stretch)
-                    .style(font.style)
-                    .weight(font.weight)
-                    .font_features(loaded_font.features.clone()),
+                    .metadata(span.metadata)
+                    .family(Family::Name(&span.family))
+                    .stretch(span.stretch)
+                    .style(span.style)
+                    .weight(span.weight)
+                    .font_features(span.features.clone()),
             );
-            offs += run.len;
         }
 
         let line = ShapeLine::new(

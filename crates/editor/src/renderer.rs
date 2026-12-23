@@ -28,6 +28,8 @@ const GPUI_SYSTEM_FONT_STACK: &[&str] = &[
 
 struct SystemFontconfig {
     primary: Option<&'static str>,
+    mono_primary: Option<&'static str>,
+    serif_primary: Option<&'static str>,
     common: &'static [&'static str],
     han: &'static [&'static str],
     font_files: Vec<PathBuf>,
@@ -168,6 +170,18 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
                 query_fc_entries("sans-serif:weight=bold", 2),
                 &mut font_files,
             );
+            let mono_primary = collect_unique_families_and_paths(
+                query_fc_entries("monospace", 2),
+                &mut font_files,
+            )
+            .into_iter()
+            .next()
+            .map(|name| &*Box::leak(name.into_boxed_str()));
+            let serif_primary =
+                collect_unique_families_and_paths(query_fc_entries("serif", 2), &mut font_files)
+                    .into_iter()
+                    .next()
+                    .map(|name| &*Box::leak(name.into_boxed_str()));
 
             let han_query = format!("sans-serif:lang={}", han_lang_for_locale(locale));
             let han_dynamic =
@@ -182,6 +196,8 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
 
             SystemFontconfig {
                 primary,
+                mono_primary,
+                serif_primary,
                 common,
                 han,
                 font_files,
@@ -200,6 +216,8 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
             );
             SystemFontconfig {
                 primary,
+                mono_primary: None,
+                serif_primary: None,
                 common,
                 han,
                 font_files: Vec::new(),
@@ -226,6 +244,8 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
             );
             SystemFontconfig {
                 primary,
+                mono_primary: None,
+                serif_primary: None,
                 common,
                 han,
                 font_files: Vec::new(),
@@ -235,6 +255,8 @@ fn system_fontconfig(locale: &str) -> &'static SystemFontconfig {
         {
             SystemFontconfig {
                 primary: None,
+                mono_primary: None,
+                serif_primary: None,
                 common: PlatformFallback.common_fallback(),
                 han: PlatformFallback.script_fallback(Script::Han, locale),
                 font_files: Vec::new(),
@@ -264,9 +286,15 @@ impl TextRenderer {
         if db.is_empty() {
             db.load_system_fonts();
         }
-        db.set_monospace_family("Noto Sans Mono");
-        db.set_sans_serif_family(fc.primary.unwrap_or("Open Sans"));
-        db.set_serif_family("DejaVu Serif");
+        if let Some(mono) = fc.mono_primary {
+            db.set_monospace_family(mono);
+        }
+        if let Some(primary) = fc.primary {
+            db.set_sans_serif_family(primary);
+        }
+        if let Some(serif) = fc.serif_primary {
+            db.set_serif_family(serif);
+        }
         let mut font_system = FontSystem::new_with_locale_and_db_and_fallback(
             locale,
             db,

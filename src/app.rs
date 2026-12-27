@@ -278,10 +278,24 @@ pub fn run(mut args: Args) -> Result<()> {
         Subcommands::Pin {
             image,
             text,
+            table,
+            image_card,
             monitor,
             x,
             y,
-        } => capture_studio::run_pin(image, text, monitor.as_deref(), x.zip(y), debug, &config),
+        } => capture_studio::run_pin(
+            image,
+            text,
+            table,
+            image_card,
+            monitor.as_deref(),
+            x.zip(y),
+            debug,
+            &config,
+        ),
+        Subcommands::Note { text, table, empty } => {
+            capture_studio::run_sticky_note(text, table, empty, debug, &config)
+        }
         Subcommands::Edit { images } => workflow::edit_files(images, debug, &config),
         Subcommands::Color => {
             capture_studio::run_smart_capture(CaptureMode::ColorPicker, debug, &config)

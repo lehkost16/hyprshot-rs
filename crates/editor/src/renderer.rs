@@ -1318,15 +1318,20 @@ pub fn render_annotation_selection(pixmap: &mut Pixmap, ann: &Annotation, scale:
     }
 }
 
-/// Renders clipboard or OCR plain text onto a clean porcelain card ready for pinning.
+/// Renders clipboard, sticky-note, or OCR text (including tabular TSV/Markdown/CSV)
+/// onto a refined Song-porcelain card ready for image pinning or export.
 pub fn render_text_card(text: &str) -> RgbaImage {
-    const PAD_X: f32 = 22.0;
-    const PAD_TOP: f32 = 22.0;
-    const PAD_BOTTOM: f32 = 20.0;
+    if let Some(table) = crate::sticky_table::ParsedTable::detect(text) {
+        return render_table_card(&table);
+    }
+
+    const PAD_X: f32 = 28.0;
+    const PAD_TOP: f32 = 26.0;
+    const PAD_BOTTOM: f32 = 24.0;
     const FONT_SIZE: f32 = 16.0;
-    const LINE_H: f32 = 23.0;
-    const MAX_LINE_W: f32 = 440.0;
-    const MAX_LINES: usize = 30;
+    const LINE_H: f32 = 25.0;
+    const MAX_LINE_W: f32 = 460.0;
+    const MAX_LINES: usize = 32;
 
     let mut wrapped: Vec<String> = Vec::new();
     for raw_line in text.lines() {
@@ -1367,24 +1372,25 @@ pub fn render_text_card(text: &str) -> RgbaImage {
             content_w = content_w.max(measure_text_size(line, FONT_SIZE).0);
         }
     }
-    let width = ((content_w + PAD_X * 2.0).ceil() as u32).clamp(220, 560);
+    let width = ((content_w + PAD_X * 2.0).ceil() as u32).clamp(240, 580);
     let height =
-        ((PAD_TOP + wrapped.len() as f32 * LINE_H + PAD_BOTTOM).ceil() as u32).clamp(76, 780);
+        ((PAD_TOP + wrapped.len() as f32 * LINE_H + PAD_BOTTOM).ceil() as u32).clamp(82, 860);
 
     let mut pixmap = Pixmap::new(width, height).expect("Failed to create text card pixmap");
-    pixmap.fill(Color::from_rgba8(250, 251, 253, 255));
+    // Warm Xuan-paper porcelain card background
+    pixmap.fill(Color::from_rgba8(252, 251, 248, 255));
 
-    // Top 3px porcelain accent bar
-    if let Some(accent) = Rect::from_xywh(0.0, 0.0, width as f32, 3.5) {
+    // Subtle mineral-blue top accent bar
+    if let Some(accent) = Rect::from_xywh(0.0, 0.0, width as f32, 3.0) {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(37, 99, 235, 255));
+        paint.set_color(Color::from_rgba8(29, 99, 184, 255));
         pixmap.fill_rect(accent, &paint, Transform::identity(), None);
     }
-    // Subtle 1px slate border
+    // Delicate warm porcelain hairline border
     if let Some(border) = Rect::from_xywh(0.5, 0.5, width as f32 - 1.0, height as f32 - 1.0) {
         let path = PathBuilder::from_rect(border);
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(203, 213, 225, 255));
+        paint.set_color(Color::from_rgba8(219, 216, 208, 255));
         let stroke = Stroke {
             width: 1.0,
             ..Default::default()
@@ -1400,9 +1406,153 @@ pub fn render_text_card(text: &str) -> RgbaImage {
                 PAD_X,
                 PAD_TOP + idx as f32 * LINE_H,
                 FONT_SIZE,
-                [24, 27, 36, 255],
+                [24, 25, 28, 255],
                 false,
             );
+        }
+    }
+
+    pixmap_to_rgba_image(&pixmap)
+}
+
+fn render_table_card(table: &crate::sticky_table::ParsedTable) -> RgbaImage {
+    const OUTER_PAD: f32 = 18.0;
+    const CELL_PAD_X: f32 = 14.0;
+    const FONT_SIZE: f32 = 14.5;
+    const ROW_H: f32 = 34.0;
+    const MAX_ROWS: usize = 28;
+    const MAX_COLS: usize = 10;
+
+    let rows = table.row_count().min(MAX_ROWS);
+    let cols = table.col_count().min(MAX_COLS).max(1);
+
+    let mut col_widths = vec![68.0f32; cols];
+    for r in 0..rows {
+        for (c, col_w) in col_widths.iter_mut().enumerate().take(cols) {
+            let cell = table.cell(r, c).lines().next().unwrap_or("");
+            if !cell.is_empty() {
+                let measured = measure_text_size(cell, FONT_SIZE).0 + CELL_PAD_X * 2.0;
+                *col_w = col_w.max(measured).min(260.0);
+            }
+        }
+    }
+
+    let grid_w: f32 = col_widths.iter().sum::<f32>().max(200.0);
+    let grid_h: f32 = (rows.max(1) as f32) * ROW_H;
+    let width = ((grid_w + OUTER_PAD * 2.0).ceil() as u32).clamp(240, 1280);
+    let height = ((grid_h + OUTER_PAD * 2.0).ceil() as u32).clamp(96, 1080);
+
+    let mut pixmap = Pixmap::new(width, height).expect("Failed to create table card pixmap");
+    pixmap.fill(Color::from_rgba8(248, 247, 243, 255));
+
+    // Inner porcelain table card fill
+    if let Some(card) = Rect::from_xywh(OUTER_PAD, OUTER_PAD, grid_w, grid_h) {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+        pixmap.fill_rect(card, &paint, Transform::identity(), None);
+    }
+
+    for r in 0..rows {
+        let y = OUTER_PAD + r as f32 * ROW_H;
+        let is_header = table.has_header && r == 0;
+        let row_fill = if is_header {
+            Some(Color::from_rgba8(242, 240, 234, 255))
+        } else if r % 2 == 1 {
+            Some(Color::from_rgba8(251, 250, 247, 255))
+        } else {
+            None
+        };
+        if let (Some(color), Some(rect)) = (row_fill, Rect::from_xywh(OUTER_PAD, y, grid_w, ROW_H))
+        {
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+
+        // Row bottom hairline
+        if r + 1 < rows
+            && let Some(line) = Rect::from_xywh(OUTER_PAD, y + ROW_H - 1.0, grid_w, 1.0)
+        {
+            let mut paint = Paint::default();
+            paint.set_color(if is_header {
+                Color::from_rgba8(212, 209, 200, 255)
+            } else {
+                Color::from_rgba8(233, 231, 225, 255)
+            });
+            pixmap.fill_rect(line, &paint, Transform::identity(), None);
+        }
+
+        let mut x = OUTER_PAD;
+        for (c, &col_w) in col_widths.iter().enumerate().take(cols) {
+            if c + 1 < cols
+                && let Some(vline) = Rect::from_xywh(x + col_w - 1.0, y, 1.0, ROW_H)
+            {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(238, 236, 230, 255));
+                pixmap.fill_rect(vline, &paint, Transform::identity(), None);
+            }
+            let raw_cell = table.cell(r, c).lines().next().unwrap_or("");
+            if !raw_cell.is_empty() {
+                let text_w = measure_text_size(raw_cell, FONT_SIZE).0;
+                let align = table
+                    .alignments
+                    .get(c)
+                    .copied()
+                    .unwrap_or(crate::sticky_table::ColumnAlign::Left);
+                let tx = match align {
+                    crate::sticky_table::ColumnAlign::Right => {
+                        (x + col_w - CELL_PAD_X - text_w).max(x + CELL_PAD_X)
+                    }
+                    crate::sticky_table::ColumnAlign::Center => {
+                        x + ((col_w - text_w) * 0.5).max(CELL_PAD_X)
+                    }
+                    crate::sticky_table::ColumnAlign::Left => x + CELL_PAD_X,
+                };
+                let ty = y + (ROW_H - FONT_SIZE * 1.25) * 0.5;
+                render_text_at(
+                    &mut pixmap,
+                    raw_cell,
+                    tx,
+                    ty,
+                    FONT_SIZE,
+                    if is_header {
+                        [20, 22, 26, 255]
+                    } else {
+                        [34, 37, 42, 255]
+                    },
+                    false,
+                );
+            }
+            x += col_w;
+        }
+    }
+
+    // Crisp outer border around the table card + outer frame
+    for (bx, by, bw, bh, col) in [
+        (
+            OUTER_PAD + 0.5,
+            OUTER_PAD + 0.5,
+            grid_w - 1.0,
+            grid_h - 1.0,
+            Color::from_rgba8(216, 213, 204, 255),
+        ),
+        (
+            0.5,
+            0.5,
+            width as f32 - 1.0,
+            height as f32 - 1.0,
+            Color::from_rgba8(224, 221, 214, 255),
+        ),
+    ] {
+        if let Some(rect) = Rect::from_xywh(bx, by, bw, bh) {
+            let path = PathBuilder::from_rect(rect);
+            let mut paint = Paint::default();
+            paint.set_color(col);
+            let stroke = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
     }
 
@@ -2205,6 +2355,16 @@ mod tests {
             .pixels()
             .any(|p| p.0[0] < 60 && p.0[1] < 60 && p.0[2] < 60 && p.0[3] == 255);
         assert!(has_dark_ink, "expected rendered dark text pixels on card");
+    }
+
+    #[test]
+    fn render_text_card_renders_structured_table_card() {
+        let card = render_text_card("字段\t数值\t状态\n内存\t128\t正常\n延迟\t12\t正常");
+        assert!(card.width() >= 240 && card.height() >= 120);
+        let has_dark_ink = card
+            .pixels()
+            .any(|p| p.0[0] < 60 && p.0[1] < 60 && p.0[2] < 60 && p.0[3] == 255);
+        assert!(has_dark_ink, "expected rendered dark table ink");
     }
 
     #[test]

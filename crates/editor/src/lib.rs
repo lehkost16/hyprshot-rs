@@ -20,6 +20,8 @@ pub mod ocr;
 pub mod ocr_view;
 pub mod qr;
 pub mod renderer;
+pub mod sticky_note;
+pub mod sticky_table;
 pub mod ui;
 pub mod wayland_drag;
 #[cfg(target_os = "windows")]
@@ -95,6 +97,8 @@ pub use input_overlay::{
 };
 pub use ocr::{OcrModelPreset, OcrPreferences};
 pub use ocr_view::{OcrWindowAction, run_ocr_result_window};
+pub use sticky_note::{StickyNoteAction, StickyNoteOptions, run_sticky_note_window};
+pub use sticky_table::{ParsedTable, TableFormat, is_likely_tabular_clipboard_text};
 pub use ui::theme::{BORDER_LONGSHOT, BORDER_RECORD, BorderColor};
 
 use anyhow::Result;

@@ -372,9 +372,12 @@ fn apply_and_persist_capture_prefs(
     cfg
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_pin(
     image_path: Option<PathBuf>,
     text: Option<String>,
+    force_table: bool,
+    image_card: bool,
     target_monitor: Option<&str>,
     target_pos: Option<(i32, i32)>,
     debug: bool,
@@ -387,10 +390,26 @@ pub fn run_pin(
     if let Some(text) = text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            let rgba = hyshot_editor::renderer::render_text_card(trimmed);
-            let doc = ImageDocument::new(rgba, ImageSource::File(PathBuf::from("pin-text.png")))?;
-            return workflow::pin_document(doc, debug, config);
+            if image_card {
+                let rgba = hyshot_editor::renderer::render_text_card(trimmed);
+                let doc =
+                    ImageDocument::new(rgba, ImageSource::File(PathBuf::from("pin-text.png")))?;
+                return workflow::pin_document(doc, debug, config);
+            }
+            return run_sticky_note(Some(text), force_table, false, debug, config);
         }
+    }
+
+    let clipboard_text = hyshot_editor::clipboard::read_text_from_clipboard();
+
+    // Spreadsheets (Excel, WPS, Feishu, Sheets) place BOTH a bitmap and TSV text on the clipboard.
+    // Prioritize interactive Table Sticky Note when tabular text is detected so cells stay copyable.
+    if !image_card
+        && let Some(ref clip_text) = clipboard_text
+        && !clip_text.trim().is_empty()
+        && (force_table || hyshot_editor::is_likely_tabular_clipboard_text(clip_text))
+    {
+        return run_sticky_note(Some(clip_text.clone()), force_table, false, debug, config);
     }
 
     if let Some(bytes) = read_clipboard_image() {
@@ -401,25 +420,67 @@ pub fn run_pin(
         return workflow::pin_document_with_gif(doc, gif_bytes, debug, config);
     }
 
-    if let Some(text) = hyshot_editor::clipboard::read_text_from_clipboard() {
+    if let Some(text) = clipboard_text {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
-            let rgba = hyshot_editor::renderer::render_text_card(trimmed);
-            let doc =
-                ImageDocument::new(rgba, ImageSource::File(PathBuf::from("clipboard-text.png")))?;
-            return workflow::pin_document(doc, debug, config);
+            if image_card {
+                let rgba = hyshot_editor::renderer::render_text_card(trimmed);
+                let doc = ImageDocument::new(
+                    rgba,
+                    ImageSource::File(PathBuf::from("clipboard-text.png")),
+                )?;
+                return workflow::pin_document(doc, debug, config);
+            }
+            return run_sticky_note(Some(text), force_table, false, debug, config);
         }
     }
 
     if config.capture.notification {
         let _ = Notification::new()
             .summary("剪贴板为空")
-            .body("请先复制图片或文字后再使用贴图功能")
+            .body("请先复制图片、文本或表格后再使用贴图/便贴功能")
             .timeout(config.capture.notification_timeout as i32)
             .appname("Hyshot")
             .show();
     }
     Ok(())
+}
+
+pub fn run_sticky_note(
+    text: Option<String>,
+    force_table: bool,
+    empty: bool,
+    debug: bool,
+    config: &Config,
+) -> Result<()> {
+    let initial_text = if empty {
+        String::new()
+    } else if let Some(t) = text {
+        t
+    } else {
+        hyshot_editor::clipboard::read_text_from_clipboard().unwrap_or_default()
+    };
+    let screen_size = crate::compositor::focused_monitor()
+        .ok()
+        .map(|m| (m.width as f32, m.height as f32));
+
+    match hyshot_editor::run_sticky_note_window(hyshot_editor::StickyNoteOptions {
+        initial_text,
+        force_table,
+        screen_size,
+    })? {
+        Some(hyshot_editor::StickyNoteAction::PinAsImage(card_text)) => {
+            let trimmed = card_text.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            let rgba = hyshot_editor::renderer::render_text_card(trimmed);
+            let doc =
+                ImageDocument::new(rgba, ImageSource::File(PathBuf::from("sticky-card.png")))?;
+            workflow::pin_document(doc, debug, config)
+        }
+        None => Ok(()),
+    }
 }
 
 pub fn run_ocr_result_from_file(
@@ -469,6 +530,9 @@ pub fn run_ocr_result_from_file(
 fn run_ocr_result_action(lines: Vec<String>, debug: bool, config: &Config) -> Result<()> {
     match hyshot_editor::run_ocr_result_window(lines)? {
         Some(hyshot_editor::OcrWindowAction::PinQr(text)) => run_qr_pin(Some(text), debug, config),
+        Some(hyshot_editor::OcrWindowAction::PinNote(text)) => {
+            run_sticky_note(Some(text), false, false, debug, config)
+        }
         None => Ok(()),
     }
 }

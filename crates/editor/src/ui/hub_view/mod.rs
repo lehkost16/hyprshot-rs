@@ -1778,6 +1778,7 @@ impl Render for HubView {
                         this.dispatch_action(act, window, cx);
                     }
                     "p" | "P" => this.dispatch_action(HubAction::PinClipboard, window, cx),
+                    "n" | "N" => this.dispatch_action(HubAction::StickyNote, window, cx),
                     "r" | "R" => this.dispatch_action(HubAction::Record, window, cx),
                     "l" | "L" if this.route == Route::Overview => {
                         this.dispatch_action(HubAction::Longshot, window, cx);

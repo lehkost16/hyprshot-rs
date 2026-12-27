@@ -47,6 +47,7 @@ fn resolve_ocr_window_size(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OcrWindowAction {
     PinQr(String),
+    PinNote(String),
 }
 
 pub fn run_ocr_result_window(lines: Vec<String>) -> Result<Option<OcrWindowAction>> {
@@ -319,6 +320,7 @@ impl Render for OcrResultView {
         };
         let stack_columns = f32::from(window.viewport_size().width) < 700.0 * t.ui_scale();
         let source_copy = source_text.clone();
+        let pin_note_val = source_text.clone();
         let pin_qr_val = source_text;
         let source_editor = self.source_input.clone();
 
@@ -820,6 +822,25 @@ impl Render for OcrResultView {
                             .gap(px(8.0))
                             .when(has_text, |row| {
                                 row.child(
+                                    studio_pill_button(
+                                        "ocr-pin-note",
+                                        t,
+                                        "钉为便贴",
+                                        Some("sticky.svg"),
+                                        PillTone::Primary,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.finish_with(
+                                                Some(OcrWindowAction::PinNote(
+                                                    pin_note_val.clone(),
+                                                )),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .h(t.sp(32.0)),
+                                )
+                                .child(
                                     studio_pill_button(
                                         "ocr-pin-qr",
                                         t,

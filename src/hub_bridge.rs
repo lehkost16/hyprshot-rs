@@ -185,6 +185,9 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
         HubAction::PinText(text) => {
             cmd.args(["pin", "--text"]).arg(text);
         }
+        HubAction::StickyNote => {
+            cmd.arg("note");
+        }
         HubAction::PinFile(path) => {
             cmd.arg("pin").arg(path);
         }

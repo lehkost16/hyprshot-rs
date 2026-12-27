@@ -21,6 +21,7 @@ const ID_COLOR: i32 = 11;
 const ID_OCR: i32 = 12;
 const ID_SCAN: i32 = 14;
 const ID_PIN: i32 = 2;
+const ID_NOTE: i32 = 15;
 const ID_QR: i32 = 13;
 const ID_RECORD: i32 = 3;
 const ID_LONGSHOT: i32 = 4;
@@ -423,6 +424,11 @@ fn menu_item_props(id: i32) -> HashMap<String, OwnedValue> {
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
+        ID_NOTE => {
+            map.insert("label".into(), owned_str("文本/表格便贴"));
+            map.insert("enabled".into(), owned_bool(true));
+            map.insert("visible".into(), owned_bool(true));
+        }
         ID_QR => {
             map.insert("label".into(), owned_str("剪贴板转二维码"));
             map.insert("enabled".into(), owned_bool(true));
@@ -528,6 +534,7 @@ impl DBusMenu {
                 child_node(ID_OCR),
                 child_node(ID_SCAN),
                 child_node(ID_PIN),
+                child_node(ID_NOTE),
                 child_node(ID_QR),
                 child_node(ID_RECORD),
                 child_node(ID_LONGSHOT),
@@ -573,6 +580,7 @@ impl DBusMenu {
             ID_OCR => spawn_action(&["ocr"]),
             ID_SCAN => spawn_action(&["scan"]),
             ID_PIN => spawn_action(&["pin"]),
+            ID_NOTE => spawn_action(&["note"]),
             ID_QR => spawn_action(&["qr"]),
             ID_RECORD => spawn_action(&["record"]),
             ID_LONGSHOT => spawn_action(&["longshot"]),

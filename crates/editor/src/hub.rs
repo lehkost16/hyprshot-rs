@@ -125,6 +125,7 @@ pub enum HubAction {
     SmartCaptureDelayed(u32),
     PinClipboard,
     PinText(String),
+    StickyNote,
     Longshot,
     Record,
     AbortSession(String),
@@ -149,6 +150,7 @@ impl HubAction {
                 | Self::PinFile(_)
                 | Self::PinClipboard
                 | Self::PinText(_)
+                | Self::StickyNote
                 | Self::GenerateQr(_)
                 | Self::OcrFile(_)
                 | Self::AbortSession(_)

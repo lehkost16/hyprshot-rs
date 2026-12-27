@@ -84,6 +84,8 @@ pub struct TextEditor {
     pub placeholder: String,
     pub placeholder_color: [u8; 4],
     pub single_line: bool,
+    pub enter_inserts_newline: bool,
+    pub tab_inserts_tab: bool,
     anchor: usize,
     cursor: usize,
     is_selecting: bool,
@@ -105,6 +107,8 @@ impl TextEditor {
             placeholder: String::new(),
             placeholder_color: [142, 142, 152, 200],
             single_line: false,
+            enter_inserts_newline: false,
+            tab_inserts_tab: false,
             anchor: 0,
             cursor: 0,
             is_selecting: false,
@@ -424,12 +428,24 @@ impl TextEditor {
             }
             "enter" | "return" => {
                 cx.stop_propagation();
-                if shift && !self.single_line {
+                if self.enter_inserts_newline && !self.single_line {
+                    if ctrl {
+                        cx.emit(TextEditorEvent::Commit);
+                    } else {
+                        let range = self.selected_range.clone();
+                        self.apply_replacement(range, "\n", window, cx);
+                    }
+                } else if shift && !self.single_line {
                     let range = self.selected_range.clone();
                     self.apply_replacement(range, "\n", window, cx);
                 } else {
                     cx.emit(TextEditorEvent::Commit);
                 }
+            }
+            "tab" if self.tab_inserts_tab && !self.single_line && !ctrl => {
+                cx.stop_propagation();
+                let range = self.selected_range.clone();
+                self.apply_replacement(range, "\t", window, cx);
             }
             "escape" => {
                 cx.stop_propagation();

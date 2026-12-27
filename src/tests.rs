@@ -420,6 +420,8 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
         Some(crate::cli::Subcommands::Pin {
             image: None,
             text: None,
+            table: false,
+            image_card: false,
             monitor: None,
             x: None,
             y: None,
@@ -644,12 +646,41 @@ fn new_tool_subcommands_parse_cleanly() {
 
     let pin_text = crate::cli::Args::try_parse_from(["hyshot", "pin", "--text", "hello"]).unwrap();
     match pin_text.subcommand {
-        Some(crate::cli::Subcommands::Pin { image, text, .. }) => {
+        Some(crate::cli::Subcommands::Pin {
+            image,
+            text,
+            table,
+            image_card,
+            ..
+        }) => {
             assert!(image.is_none());
             assert_eq!(text.as_deref(), Some("hello"));
+            assert!(!table);
+            assert!(!image_card);
         }
         other => panic!("expected Pin, got {other:?}"),
     }
+
+    let note_cmd =
+        crate::cli::Args::try_parse_from(["hyshot", "note", "--table", "a\tb\n1\t2"]).unwrap();
+    match note_cmd.subcommand {
+        Some(crate::cli::Subcommands::Note { text, table, empty }) => {
+            assert_eq!(text.as_deref(), Some("a\tb\n1\t2"));
+            assert!(table);
+            assert!(!empty);
+        }
+        other => panic!("expected Note, got {other:?}"),
+    }
+
+    let note_empty = crate::cli::Args::try_parse_from(["hyshot", "note", "--empty"]).unwrap();
+    assert!(matches!(
+        note_empty.subcommand,
+        Some(crate::cli::Subcommands::Note {
+            text: None,
+            table: false,
+            empty: true,
+        })
+    ));
 
     let qr = crate::cli::Args::try_parse_from(["hyshot", "qr", "https://example.com"]).unwrap();
     match qr.subcommand {

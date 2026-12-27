@@ -203,6 +203,16 @@ impl HubView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(quick_utility_chip(
+                                        "quick-note",
+                                        t,
+                                        "便贴",
+                                        "table.svg",
+                                        "N",
+                                        cx.listener(|this, _, window, cx| {
+                                            this.dispatch_action(HubAction::StickyNote, window, cx);
+                                        }),
+                                    ))
+                                    .child(quick_utility_chip(
                                         "quick-ocr",
                                         t,
                                         "识字",

@@ -910,7 +910,7 @@ impl HubView {
                                     .child(div().flex_1().min_w_0().child(inline_input_box(
                                         t,
                                         self.card_text_input.clone(),
-                                        "输入网址或文字后按 Enter 实时预览",
+                                        "输入网址、文本或表格内容后按 Enter 实时预览",
                                         window,
                                         cx,
                                     )))
@@ -1065,7 +1065,7 @@ impl HubView {
                                                     HubAction::PinText(current_text.clone())
                                                 }
                                                 (CardMode::TextNote, true) => {
-                                                    HubAction::PinClipboard
+                                                    HubAction::StickyNote
                                                 }
                                             };
                                             this.dispatch_action(action, window, cx);

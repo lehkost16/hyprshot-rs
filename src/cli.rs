@@ -40,18 +40,36 @@ pub enum Subcommands {
     Gallery,
     #[command(about = "Open graphical application settings")]
     Settings,
-    #[command(about = "Pin clipboard image (or an image file / text card) as a floating window")]
+    #[command(
+        about = "Pin clipboard image (or interactive text / table sticky note) as a floating window"
+    )]
     Pin {
         #[arg(value_name = "IMAGE")]
         image: Option<PathBuf>,
         #[arg(long)]
         text: Option<String>,
+        #[arg(long, help = "Force table grid view when pinning text")]
+        table: bool,
+        #[arg(
+            long,
+            help = "Rasterize text as a static image card instead of an interactive sticky note"
+        )]
+        image_card: bool,
         #[arg(long, hide = true)]
         monitor: Option<String>,
         #[arg(long, hide = true, allow_negative_numbers = true)]
         x: Option<i32>,
         #[arg(long, hide = true, allow_negative_numbers = true)]
         y: Option<i32>,
+    },
+    #[command(about = "Open an interactive floating text or table sticky note")]
+    Note {
+        #[arg(value_name = "TEXT")]
+        text: Option<String>,
+        #[arg(long, help = "Force table grid view")]
+        table: bool,
+        #[arg(long, help = "Open a blank sticky note ready for typing or pasting")]
+        empty: bool,
     },
     #[command(about = "Open images in the built-in annotation window")]
     Edit {

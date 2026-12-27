@@ -136,6 +136,8 @@ pub fn run_tray(debug: bool) -> Result<()> {
     let item_record = MenuItem::new("区域录屏", true, None);
     let item_longshot = MenuItem::new("滚动长截图", true, None);
     let item_ocr = MenuItem::new("文字识别 (OCR)", true, None);
+    let item_pin = MenuItem::new("贴图剪贴板", true, None);
+    let item_note = MenuItem::new("文本/表格便贴", true, None);
     let item_studio = MenuItem::new("打开工作台", true, None);
     let item_settings = MenuItem::new("设置…", true, None);
     let item_quit = MenuItem::new("退出 Hyshot", true, None);
@@ -144,6 +146,8 @@ pub fn run_tray(debug: bool) -> Result<()> {
     menu.append(&item_record)?;
     menu.append(&item_longshot)?;
     menu.append(&item_ocr)?;
+    menu.append(&item_pin)?;
+    menu.append(&item_note)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_studio)?;
     menu.append(&item_settings)?;
@@ -175,6 +179,8 @@ pub fn run_tray(debug: bool) -> Result<()> {
     let id_record = item_record.id().clone();
     let id_longshot = item_longshot.id().clone();
     let id_ocr = item_ocr.id().clone();
+    let id_pin = item_pin.id().clone();
+    let id_note = item_note.id().clone();
     let id_studio = item_studio.id().clone();
     let id_settings = item_settings.id().clone();
     let id_quit = item_quit.id().clone();
@@ -187,6 +193,10 @@ pub fn run_tray(debug: bool) -> Result<()> {
             spawn_action("longshot");
         } else if ev.id == id_ocr {
             spawn_action("ocr");
+        } else if ev.id == id_pin {
+            spawn_action("pin");
+        } else if ev.id == id_note {
+            spawn_action("note");
         } else if ev.id == id_studio {
             spawn_action("studio");
         } else if ev.id == id_settings {

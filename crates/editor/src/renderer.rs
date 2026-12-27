@@ -1424,7 +1424,7 @@ fn render_table_card(table: &crate::sticky_table::ParsedTable) -> RgbaImage {
     const MAX_COLS: usize = 10;
 
     let rows = table.row_count().min(MAX_ROWS);
-    let cols = table.col_count().min(MAX_COLS).max(1);
+    let cols = table.col_count().clamp(1, MAX_COLS);
 
     let mut col_widths = vec![68.0f32; cols];
     for r in 0..rows {

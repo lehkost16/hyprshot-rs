@@ -1081,7 +1081,6 @@ impl StickyNoteView {
                     })
                     .flex()
                     .flex_row()
-                    .items_stretch()
                     .child(
                         div()
                             .id(("sticky-tbl-row-num", row_idx))

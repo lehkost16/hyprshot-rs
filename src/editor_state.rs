@@ -1,6 +1,6 @@
 //! Host-owned style memory. Editing never rewrites explicit config.toml.
 use anyhow::{Context, Result};
-use hyshot_editor::EditorToolState;
+use slate_ui::EditorToolState;
 use std::{
     fs,
     io::Write,
@@ -32,7 +32,7 @@ pub fn save_changes(
     }
     let parent = path.parent().context("Editor state path has no parent")?;
     fs::create_dir_all(parent)?;
-    let _lock = crate::capture_session::SessionLock::acquire(path)?;
+    let _lock = crate::capture::session::SessionLock::acquire(path)?;
     // Merge only tools changed in this session, preserving other open editors' changes.
     let mut current = load(path)?;
     for (name, style) in &updated.tool_settings {
@@ -51,7 +51,7 @@ pub fn save_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyshot_editor::ToolSettings;
+    use slate_ui::ToolSettings;
 
     #[test]
     fn style_updates_merge_without_touching_explicit_config() {

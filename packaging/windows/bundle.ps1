@@ -1,5 +1,5 @@
 param(
-    [string]$Binary = "target/release/hyshot.exe",
+    [string]$Binary = "target/release/slate.exe",
     [string]$OutDir = "target/windows"
 )
 
@@ -21,16 +21,16 @@ if (-not (Test-Path $BinPath)) {
 $OutPath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $Root $OutDir }
 New-Item -ItemType Directory -Force -Path $OutPath | Out-Null
 
-$StageDir = Join-Path $OutPath "Hyshot-$Version-x86_64-windows"
+$StageDir = Join-Path $OutPath "Slate-$Version-x86_64-windows"
 if (Test-Path $StageDir) {
     Remove-Item -Recurse -Force $StageDir
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-Copy-Item $BinPath (Join-Path $StageDir "hyshot.exe")
-$IcoPath = Join-Path $Root "resources/hyshot.ico"
+Copy-Item $BinPath (Join-Path $StageDir "slate.exe")
+$IcoPath = Join-Path $Root "resources/slate.ico"
 if (Test-Path $IcoPath) {
-    Copy-Item $IcoPath (Join-Path $StageDir "hyshot.ico")
+    Copy-Item $IcoPath (Join-Path $StageDir "slate.ico")
 }
 foreach ($doc in @("README.md", "LICENSE.md", "NOTICE.md", "config.example.toml")) {
     $src = Join-Path $Root $doc
@@ -39,7 +39,7 @@ foreach ($doc in @("README.md", "LICENSE.md", "NOTICE.md", "config.example.toml"
     }
 }
 
-$ZipPath = Join-Path $OutPath "Hyshot-$Version-x86_64-windows.zip"
+$ZipPath = Join-Path $OutPath "Slate-$Version-x86_64-windows.zip"
 if (Test-Path $ZipPath) {
     Remove-Item -Force $ZipPath
 }

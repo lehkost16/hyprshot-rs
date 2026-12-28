@@ -1,15 +1,16 @@
 use anyhow::Result;
-use hyshot_editor::{CaptureMode, HubTab, PillKind};
+use slate_capture::{CaptureMode, PillKind};
+use slate_hub::HubTab;
 use std::sync::Arc;
 
-use crate::capture_studio;
+use crate::capture;
+use crate::capture::longshot;
+use crate::capture::record;
 use crate::cli::{Args, Subcommands};
 use crate::config;
-use crate::hub_bridge;
-use crate::longshot;
-use crate::record;
-use crate::tray;
-use crate::workflow;
+use crate::hub;
+use crate::platform::tray;
+use crate::stage;
 
 pub fn run(mut args: Args) -> Result<()> {
     let debug = args.debug;
@@ -25,7 +26,14 @@ pub fn run(mut args: Args) -> Result<()> {
             monitor,
             ox,
             oy,
+            ow,
+            oh,
             kind,
+            state_file,
+            status_file,
+            pill_monitor,
+            pill_x,
+            pill_y,
             debug,
         }) => {
             return longshot::overlay::run_overlay(longshot::overlay::OverlayOptions {
@@ -37,6 +45,14 @@ pub fn run(mut args: Args) -> Result<()> {
                 monitor: monitor.clone(),
                 output_x: *ox,
                 output_y: *oy,
+                output_w: *ow,
+                output_h: *oh,
+                kind: kind.clone(),
+                state_file: state_file.clone(),
+                status_file: status_file.clone(),
+                pill_monitor: pill_monitor.clone(),
+                pill_x: *pill_x,
+                pill_y: *pill_y,
                 color: longshot::overlay::BorderColor::for_kind_desktop(kind),
                 debug: *debug,
             });
@@ -62,7 +78,7 @@ pub fn run(mut args: Args) -> Result<()> {
                 monitor: monitor.clone(),
                 output_x: *ox,
                 output_y: *oy,
-                position: hyshot_editor::KeyOverlayPosition::from_key(position),
+                position: slate_capture::KeyOverlayPosition::from_key(position),
                 debug: *debug,
             });
         }
@@ -95,7 +111,7 @@ pub fn run(mut args: Args) -> Result<()> {
                     #[cfg(target_os = "windows")]
                     {
                         use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(crate::windows::process::CREATE_NO_WINDOW);
+                        cmd.creation_flags(crate::platform::windows::process::CREATE_NO_WINDOW);
                     }
                     let _ = cmd.spawn();
                 }
@@ -110,13 +126,13 @@ pub fn run(mut args: Args) -> Result<()> {
                     #[cfg(target_os = "windows")]
                     {
                         use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(crate::windows::process::CREATE_NO_WINDOW);
+                        cmd.creation_flags(crate::platform::windows::process::CREATE_NO_WINDOW);
                     }
                     let _ = cmd.spawn();
                 }
             });
             let target_pos = x.zip(*y);
-            return hyshot_editor::run_control_pill(hyshot_editor::ControlPillOptions {
+            return slate_capture::run_control_pill(slate_capture::ControlPillOptions {
                 kind: pill_kind,
                 state_file: state_file.clone(),
                 status_file: status_file.clone(),
@@ -127,11 +143,11 @@ pub fn run(mut args: Args) -> Result<()> {
             });
         }
         Some(Subcommands::ClipboardServe { mime }) => {
-            return hyshot_editor::clipboard::serve_from_stdin(mime.as_deref());
+            return slate_ui::clipboard::serve_from_stdin(mime.as_deref());
         }
         Some(Subcommands::OcrResult { file, delete_after }) => {
             let cfg = config::Config::load().unwrap_or_default();
-            return capture_studio::run_ocr_result_from_file(file, *delete_after, debug, &cfg);
+            return capture::run_ocr_result_from_file(file, *delete_after, debug, &cfg);
         }
         Some(Subcommands::NotifyWait {
             summary,
@@ -142,11 +158,11 @@ pub fn run(mut args: Args) -> Result<()> {
             ocr_file,
         }) => {
             if let Some(path) = file {
-                crate::save::run_file_action_notification(summary, body, *timeout, path);
+                crate::stage::save::run_file_action_notification(summary, body, *timeout, path);
             } else if let Some(ocr_path) = ocr_file {
-                crate::save::run_ocr_action_notification(summary, body, *timeout, ocr_path);
+                crate::stage::save::run_ocr_action_notification(summary, body, *timeout, ocr_path);
             } else if let Some(url) = url {
-                hyshot_editor::notify::wait_url_notification(summary, body, url, *timeout);
+                slate_ui::notify::wait_url_notification(summary, body, url, *timeout);
             }
             return Ok(());
         }
@@ -167,9 +183,9 @@ pub fn run(mut args: Args) -> Result<()> {
             direction,
             debug,
         }) => {
-            let geometry = crate::geometry::Geometry::new(*x, *y, *w, *h)?;
+            let geometry = crate::platform::geometry::Geometry::new(*x, *y, *w, *h)?;
             let monitor_geometry = (*ow > 0 && *oh > 0)
-                .then(|| crate::geometry::Geometry::new(*ox, *oy, *ow, *oh))
+                .then(|| crate::platform::geometry::Geometry::new(*ox, *oy, *ow, *oh))
                 .transpose()?;
             return longshot::worker::run_longshot_worker(
                 longshot::worker::LongshotWorkerOptions {
@@ -205,9 +221,9 @@ pub fn run(mut args: Args) -> Result<()> {
             audio,
             debug,
         }) => {
-            let geometry = crate::geometry::Geometry::new(*x, *y, *w, *h)?;
+            let geometry = crate::platform::geometry::Geometry::new(*x, *y, *w, *h)?;
             let monitor_geometry = (*ow > 0 && *oh > 0)
-                .then(|| crate::geometry::Geometry::new(*ox, *oy, *ow, *oh))
+                .then(|| crate::platform::geometry::Geometry::new(*ox, *oy, *ow, *oh))
                 .transpose()?;
             return record::run_record_worker(record::RecordWorkerOptions {
                 output: output.clone(),
@@ -244,7 +260,7 @@ pub fn run(mut args: Args) -> Result<()> {
         Err(err) => return Err(err),
     };
 
-    // Ensure the background tray icon is running whenever the user invokes Hyshot.
+    // Ensure the background tray icon is running whenever the user invokes Slate.
     if !matches!(args.subcommand, Some(Subcommands::AbortSession { .. })) {
         tray::spawn_tray_detached();
     }
@@ -254,61 +270,90 @@ pub fn run(mut args: Args) -> Result<()> {
         Some(cmd) => cmd,
         None => {
             if !args.files.is_empty() {
-                return workflow::view_files(args.files, debug, &config);
+                return stage::view_files(args.files, debug, &config);
             }
             if config.app.launch_to_tray() {
                 // The tray was ensured above; nothing else to show.
                 return Ok(());
             }
-            return hub_bridge::run(HubTab::Capture, debug, &config);
+            return hub::run(HubTab::Capture, debug, &config);
         }
     };
 
     match subcommand {
         Subcommands::Capture { delay } => {
             let secs = delay.unwrap_or(config.capture.self_timer_seconds);
-            if secs > 0 && !crate::countdown::run_countdown(secs)? {
+            if secs > 0 && !crate::platform::countdown::run_countdown(secs)? {
                 return Ok(());
             }
-            capture_studio::run_smart_capture(CaptureMode::Full, debug, &config)
+            capture::run_smart_capture(CaptureMode::Full, debug, &config)
         }
-        Subcommands::Studio => hub_bridge::run(HubTab::Capture, debug, &config),
-        Subcommands::Gallery => hub_bridge::run(HubTab::History, debug, &config),
-        Subcommands::Settings => hub_bridge::run(HubTab::Settings, debug, &config),
+        Subcommands::Studio => hub::run(HubTab::Capture, debug, &config),
+        Subcommands::Gallery => hub::run(HubTab::History, debug, &config),
+        Subcommands::Settings => hub::run(HubTab::Settings, debug, &config),
         Subcommands::Pin {
             image,
             text,
             table,
             image_card,
+            raw_image,
             monitor,
             x,
             y,
-        } => capture_studio::run_pin(
+        } => capture::run_pin(
             image,
             text,
             table,
             image_card,
+            raw_image,
             monitor.as_deref(),
             x.zip(y),
             debug,
             &config,
         ),
-        Subcommands::Note { text, table, empty } => {
-            capture_studio::run_sticky_note(text, table, empty, debug, &config)
-        }
-        Subcommands::Edit { images } => workflow::edit_files(images, debug, &config),
-        Subcommands::Color => {
-            capture_studio::run_smart_capture(CaptureMode::ColorPicker, debug, &config)
-        }
+        Subcommands::Note {
+            text,
+            clipboard,
+            append,
+            table,
+            empty,
+            tab,
+            resume: _,
+            serve,
+        } => capture::run_sticky_note(
+            text, clipboard, append, table, empty, tab, serve, debug, &config,
+        ),
+        Subcommands::Voice {
+            lang,
+            copy,
+            pin,
+            stdout,
+        } => capture::voice::run_voice_quick_note(
+            capture::voice::VoiceRunOptions {
+                lang: lang.as_deref().map(slate_ui::AsrLanguage::from_code),
+                target: if copy {
+                    Some(slate_capture::VoiceAction::CopyOnly)
+                } else if pin {
+                    Some(slate_capture::VoiceAction::PinCard)
+                } else {
+                    None
+                },
+                print_stdout: stdout,
+            },
+            debug,
+            &config,
+        ),
+        Subcommands::Edit { images } => stage::edit_files(images, debug, &config),
+        Subcommands::Color => capture::run_smart_capture(CaptureMode::ColorPicker, debug, &config),
         Subcommands::Ocr {
             window,
             no_window,
             stdout,
-        } => capture_studio::run_smart_capture_with_options(
+        } => capture::run_smart_capture_with_options(
             CaptureMode::Ocr,
             debug,
             &config,
-            capture_studio::OcrRunOptions {
+            capture::OcrRunOptions {
                 open_window: if window {
                     Some(true)
                 } else if no_window {
@@ -319,10 +364,10 @@ pub fn run(mut args: Args) -> Result<()> {
                 print_stdout: stdout,
             },
         ),
-        Subcommands::Scan => capture_studio::run_smart_capture(CaptureMode::ScanQr, debug, &config),
-        Subcommands::Qr { text } => capture_studio::run_qr_pin(text, debug, &config),
+        Subcommands::Scan => capture::run_smart_capture(CaptureMode::ScanQr, debug, &config),
+        Subcommands::Qr { text } => capture::run_qr_pin(text, debug, &config),
         Subcommands::External { name } => {
-            capture_studio::run_smart_capture(CaptureMode::External(name), debug, &config)
+            capture::run_smart_capture(CaptureMode::External(name), debug, &config)
         }
         Subcommands::Longshot {
             geometry,
@@ -330,19 +375,19 @@ pub fn run(mut args: Args) -> Result<()> {
         } => {
             let preselected = geometry
                 .as_deref()
-                .map(|g| g.parse::<crate::geometry::Geometry>())
+                .map(|g| g.parse::<crate::platform::geometry::Geometry>())
                 .transpose()?;
             let mut effective_cfg = config.clone();
             if let Some(dir) = direction.as_deref() {
                 effective_cfg.longshot.direction =
-                    hyshot_editor::normalize_longshot_direction_key(dir).to_string();
+                    slate_ui::normalize_longshot_direction_key(dir).to_string();
             }
             longshot::handle_longshot(debug, &effective_cfg, preselected)
         }
         Subcommands::Record { geometry } => {
             let preselected = geometry
                 .as_deref()
-                .map(|g| g.parse::<crate::geometry::Geometry>())
+                .map(|g| g.parse::<crate::platform::geometry::Geometry>())
                 .transpose()?;
             record::handle_record(debug, &config, preselected)
         }

@@ -1,4 +1,4 @@
-# Hyshot Project Rules
+# Slate Project Rules
 
 - Read `doc/ARCHITECTURE.md` before changing Wayland surface, scaling, or session logic.
 - Do not modify `patches/gpui-0.2.2` or `patches/xattr-0.2.3` unless fixing a confirmed upstream crate defect.

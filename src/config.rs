@@ -5,14 +5,16 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-/// Main configuration structure for Hyshot.
+/// Main configuration structure for Slate.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub app: AppConfig,
     pub capture: CaptureConfig,
-    pub editor: hyshot_editor::EditorPreferences,
-    pub ocr: hyshot_editor::OcrPreferences,
+    pub stage: slate_ui::StagePreferences,
+    pub editor: slate_ui::EditorPreferences,
+    pub ocr: slate_ui::OcrPreferences,
+    pub voice: slate_ui::VoicePreferences,
     pub external: BTreeMap<String, ExternalToolConfig>,
     pub longshot: LongshotConfig,
     pub record: RecordConfig,
@@ -49,7 +51,7 @@ impl HotkeysConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// What bare `hyshot` (app launcher) does: "studio" opens the main window, "tray" only ensures the tray icon.
+    /// What bare `slate` (app launcher) does: "studio" opens the main window, "tray" only ensures the tray icon.
     pub launch: String,
 }
 
@@ -77,6 +79,18 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_auto_cleanup_days() -> u32 {
+    7
+}
+
+fn is_default_auto_cleanup_days(v: &u32) -> bool {
+    *v == default_auto_cleanup_days()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CaptureConfig {
@@ -89,6 +103,13 @@ pub struct CaptureConfig {
     pub filename_template: String,
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub self_timer_seconds: u32,
+    #[serde(skip_serializing_if = "is_false")]
+    pub auto_cleanup: bool,
+    #[serde(
+        default = "default_auto_cleanup_days",
+        skip_serializing_if = "is_default_auto_cleanup_days"
+    )]
+    pub auto_cleanup_days: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -133,12 +154,11 @@ pub struct RecordConfig {
 
 impl RecordConfig {
     pub fn sanitize(&mut self) {
-        self.format = hyshot_editor::normalize_record_format_key(&self.format).to_string();
-        self.quality = hyshot_editor::normalize_record_quality_key(&self.quality).to_string();
-        self.after_save =
-            hyshot_editor::normalize_record_after_save_key(&self.after_save).to_string();
+        self.format = slate_ui::normalize_record_format_key(&self.format).to_string();
+        self.quality = slate_ui::normalize_record_quality_key(&self.quality).to_string();
+        self.after_save = slate_ui::normalize_record_after_save_key(&self.after_save).to_string();
         self.keys_position =
-            hyshot_editor::normalize_record_keys_position_key(&self.keys_position).to_string();
+            slate_ui::normalize_record_keys_position_key(&self.keys_position).to_string();
     }
 
     pub fn resolved_bitrate(&self) -> &'static str {
@@ -160,6 +180,8 @@ impl Default for CaptureConfig {
             png_level: 6,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
             self_timer_seconds: 0,
+            auto_cleanup: false,
+            auto_cleanup_days: default_auto_cleanup_days(),
         }
     }
 }
@@ -310,7 +332,7 @@ pub fn ensure_directory(path: &str) -> Result<PathBuf> {
     }
 
     if !existed {
-        let test_file = expanded_path.join(".hyshot_test");
+        let test_file = expanded_path.join(".slate_test");
         match fs::write(&test_file, b"test") {
             Ok(_) => {
                 let _ = fs::remove_file(&test_file);
@@ -327,32 +349,24 @@ pub fn ensure_directory(path: &str) -> Result<PathBuf> {
     }
 }
 
-/// Root application data directory (`$XDG_DATA_HOME/hyshot`, default `~/.local/share/hyshot`).
+/// Root application data directory (`$SLATE_DATA_DIR`, default `~/.local/share/slate`).
 pub fn app_data_dir() -> Result<PathBuf> {
-    if let Ok(explicit) = env::var("HYSHOT_DATA_DIR")
-        && !explicit.trim().is_empty()
-    {
-        return expand_path(&explicit);
-    }
-    Ok(dirs::data_local_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share")))
-        .context("Failed to determine local data directory")?
-        .join("hyshot"))
+    slate_core::paths::data_dir().context("Failed to determine local data directory")
 }
 
-/// Managed media root (`~/.local/share/hyshot/media`).
+/// Managed media root (`~/.local/share/slate/media`).
 pub fn app_media_dir() -> Result<PathBuf> {
     Ok(app_data_dir()?.join("media"))
 }
 
-/// Resolve screenshots directory inside Hyshot's managed data dir (`HYSHOT_DIR` overrides for scripts/tests).
+/// Resolve screenshots directory inside Slate's managed data dir (`SLATE_DIR` overrides for scripts/tests).
 pub fn get_screenshots_dir(_config: &Config, debug: bool) -> Result<PathBuf> {
-    resolve_managed_media_dir(env::var("HYSHOT_DIR").ok().as_deref(), "screenshots", debug)
+    resolve_managed_media_dir(env::var("SLATE_DIR").ok().as_deref(), "screenshots", debug)
 }
 
-/// Resolve recordings directory inside Hyshot's managed data dir (`HYSHOT_DIR` overrides for scripts/tests).
+/// Resolve recordings directory inside Slate's managed data dir (`SLATE_DIR` overrides for scripts/tests).
 pub fn get_recordings_dir(_config: &Config, debug: bool) -> Result<PathBuf> {
-    resolve_managed_media_dir(env::var("HYSHOT_DIR").ok().as_deref(), "recordings", debug)
+    resolve_managed_media_dir(env::var("SLATE_DIR").ok().as_deref(), "recordings", debug)
 }
 
 pub(crate) fn resolve_managed_media_dir(
@@ -364,7 +378,7 @@ pub(crate) fn resolve_managed_media_dir(
         let expanded = expand_path(env_path)?;
         if debug {
             eprintln!(
-                "Using {subdir} directory from HYSHOT_DIR: {}",
+                "Using {subdir} directory from SLATE_DIR: {}",
                 expanded.display()
             );
         }
@@ -379,9 +393,7 @@ pub(crate) fn resolve_managed_media_dir(
 
 impl Config {
     pub fn config_dir() -> Result<PathBuf> {
-        Ok(dirs::config_dir()
-            .context("Failed to determine config directory")?
-            .join("hyshot"))
+        slate_core::paths::config_dir().context("Failed to determine config directory")
     }
 
     pub fn config_path() -> Result<PathBuf> {
@@ -401,13 +413,13 @@ impl Config {
 
         let mut config: Config =
             toml::from_str(&content).context("Failed to parse config file. Check TOML syntax.")?;
+        config.stage.sanitize();
         config.record.sanitize();
         config.ocr.sanitize();
         config.longshot.after_save =
-            hyshot_editor::normalize_longshot_after_save_key(&config.longshot.after_save)
-                .to_string();
+            slate_ui::normalize_longshot_after_save_key(&config.longshot.after_save).to_string();
         config.longshot.direction =
-            hyshot_editor::normalize_longshot_direction_key(&config.longshot.direction).to_string();
+            slate_ui::normalize_longshot_direction_key(&config.longshot.direction).to_string();
         // Clamp longshot thresholds on load so invalid user edits never fail post-scroll.
         let ls_defaults = LongshotConfig::default();
         config.longshot.fps = config.longshot.fps.clamp(2, 60);
@@ -452,8 +464,8 @@ impl Config {
     }
 
     fn add_comments(toml: &str) -> String {
-        let header = "# Hyshot configuration file\n\
-                      # Edit via GUI (`hyshot settings`) or directly in this file.\n\n";
+        let header = "# Slate configuration file\n\
+                      # Edit via GUI (`slate settings`) or directly in this file.\n\n";
         let mut result = String::from(header);
 
         for line in toml.lines() {
@@ -461,6 +473,8 @@ impl Config {
                 result.push_str("# Launch behaviour: \"studio\" opens the main window, \"tray\" stays in the tray\n");
             } else if line.starts_with("[capture]") {
                 result.push_str("\n# Screenshot format and notification settings\n");
+            } else if line.starts_with("[stage]") {
+                result.push_str("\n# Floating stage card and sticky note defaults\n");
             } else if line.starts_with("[editor]") {
                 result.push_str("\n# Inline annotation & floating Pin window preferences\n");
             } else if line.starts_with("[ocr]") {

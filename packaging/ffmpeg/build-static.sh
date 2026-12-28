@@ -4,7 +4,7 @@ set -euo pipefail
 # Builds a minimal static x264 + FFmpeg prefix for release Linux binaries (FFMPEG_DIR).
 # Runtime only dynamically loads system libva (GPU) and libpulse (PipeWire/Pulse audio).
 PREFIX="${1:-${FFMPEG_DIR:-$PWD/target/ffmpeg-static}}"
-WORK="${TMPDIR:-/tmp}/hyshot-ffmpeg-build"
+WORK="${TMPDIR:-/tmp}/slate-ffmpeg-build"
 JOBS="${JOBS:-$(nproc)}"
 
 X264_COMMIT="31e19f92f00c7003fa115047ce50978bc98c3a0d"

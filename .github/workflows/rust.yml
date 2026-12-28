@@ -62,9 +62,9 @@ jobs:
         id: pkg
         run: |
           VERSION="${GITHUB_REF#refs/tags/v}"
-          ARCHIVE="hyshot-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          ARCHIVE="slate-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           ROOT="$PWD"
-          tar -czf "$ARCHIVE" -C target/release hyshot -C "$ROOT" LICENSE.md NOTICE.md README.md
+          tar -czf "$ARCHIVE" -C target/release slate -C "$ROOT" LICENSE.md NOTICE.md README.md
           echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,11 +94,11 @@ jobs:
       - name: Package macOS App & DMG
         run: |
           chmod +x packaging/macos/bundle.sh
-          ./packaging/macos/bundle.sh target/release/hyshot target/macos
+          ./packaging/macos/bundle.sh target/release/slate target/macos
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hyshot-macos-dmg
+          name: slate-macos-dmg
           path: target/macos/*.dmg
       - name: Attach macOS DMG to Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -136,11 +136,11 @@ jobs:
           cargo build --release
       - name: Package Windows ZIP
         shell: pwsh
-        run: ./packaging/windows/bundle.ps1 -Binary target/release/hyshot.exe -OutDir target/windows
+        run: ./packaging/windows/bundle.ps1 -Binary target/release/slate.exe -OutDir target/windows
       - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hyshot-windows-zip
+          name: slate-windows-zip
           path: target/windows/*.zip
       - name: Attach Windows ZIP to Release
         if: startsWith(github.ref, 'refs/tags/v')

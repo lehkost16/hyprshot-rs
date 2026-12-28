@@ -5,6 +5,23 @@ use std::str::FromStr;
 use std::{env, path::PathBuf};
 
 #[test]
+fn cli_exposes_version_and_stage_vault_aliases() {
+    use clap::{CommandFactory, Parser};
+
+    assert_eq!(crate::cli::Args::command().get_version(), Some("1.0.0"));
+    let stage = crate::cli::Args::try_parse_from(["slate", "stage"]).unwrap();
+    assert!(matches!(
+        stage.subcommand,
+        Some(crate::cli::Subcommands::Studio)
+    ));
+    let vault = crate::cli::Args::try_parse_from(["slate", "vault"]).unwrap();
+    assert!(matches!(
+        vault.subcommand,
+        Some(crate::cli::Subcommands::Gallery)
+    ));
+}
+
+#[test]
 fn filename_includes_milliseconds() {
     let now = match chrono::Local
         .timestamp_millis_opt(1_700_000_000_123)
@@ -41,7 +58,7 @@ fn filenames_differ_for_distinct_timestamps() {
 
 #[test]
 fn geometry_parses_and_validates() {
-    let geometry = match crate::geometry::Geometry::from_str("10,20 300x400") {
+    let geometry = match crate::platform::geometry::Geometry::from_str("10,20 300x400") {
         Ok(v) => v,
         Err(err) => panic!("Failed to parse geometry: {}", err),
     };
@@ -50,9 +67,9 @@ fn geometry_parses_and_validates() {
     assert_eq!(geometry.width, 300);
     assert_eq!(geometry.height, 400);
 
-    assert!(crate::geometry::Geometry::from_str("10,20 0x400").is_err());
-    assert!(crate::geometry::Geometry::from_str("10,20 -1x400").is_err());
-    assert!(crate::geometry::Geometry::from_str("10,20 300x0").is_err());
+    assert!(crate::platform::geometry::Geometry::from_str("10,20 0x400").is_err());
+    assert!(crate::platform::geometry::Geometry::from_str("10,20 -1x400").is_err());
+    assert!(crate::platform::geometry::Geometry::from_str("10,20 300x0").is_err());
 }
 
 #[test]
@@ -75,18 +92,15 @@ fn test_default_config() {
 
 #[test]
 fn record_config_normalizes_simple_options() {
+    assert_eq!(slate_ui::normalize_record_quality_key("COMPACT"), "compact");
+    assert_eq!(slate_ui::normalize_record_quality_key("high"), "high");
     assert_eq!(
-        hyshot_editor::normalize_record_quality_key("COMPACT"),
-        "compact"
-    );
-    assert_eq!(hyshot_editor::normalize_record_quality_key("high"), "high");
-    assert_eq!(
-        hyshot_editor::normalize_record_quality_key("whatever"),
+        slate_ui::normalize_record_quality_key("whatever"),
         "balanced"
     );
-    assert_eq!(hyshot_editor::normalize_record_format_key("GIF"), "gif");
-    assert_eq!(hyshot_editor::normalize_record_format_key("webm"), "mp4");
-    assert_eq!(hyshot_editor::normalize_record_format_key("strange"), "mp4");
+    assert_eq!(slate_ui::normalize_record_format_key("GIF"), "gif");
+    assert_eq!(slate_ui::normalize_record_format_key("webm"), "mp4");
+    assert_eq!(slate_ui::normalize_record_format_key("strange"), "mp4");
 }
 
 #[test]
@@ -96,6 +110,7 @@ fn test_config_serialization() {
     assert!(!toml_str.contains("[paths]"));
     assert!(!toml_str.contains("save_dir"));
     assert!(toml_str.contains("[capture]"));
+    assert!(toml_str.contains("[stage]"));
     assert!(toml_str.contains("[editor]"));
     assert!(!toml_str.contains("[advanced]"));
 }
@@ -267,7 +282,7 @@ fn test_managed_media_dir_respects_env_override_and_defaults_to_app_data() {
 fn built_in_editor_cli_and_default() {
     use clap::Parser;
     let args =
-        crate::cli::Args::try_parse_from(["hyshot", "edit", "/tmp/image with spaces.png"]).unwrap();
+        crate::cli::Args::try_parse_from(["slate", "edit", "/tmp/image with spaces.png"]).unwrap();
     match args.subcommand.unwrap() {
         crate::cli::Subcommands::Edit { images } => {
             assert_eq!(
@@ -318,7 +333,7 @@ fn config_save_replaces_complete_document() {
 fn overlay_subcommand_accepts_negative_monitor_and_selection_coords() {
     use clap::Parser;
     let args = crate::cli::Args::try_parse_from([
-        "hyshot",
+        "slate",
         "overlay",
         "--x",
         "-100",
@@ -364,24 +379,24 @@ fn overlay_subcommand_accepts_negative_monitor_and_selection_coords() {
 #[test]
 fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
     use clap::Parser;
-    let empty = crate::cli::Args::try_parse_from(["hyshot"]).unwrap();
+    let empty = crate::cli::Args::try_parse_from(["slate"]).unwrap();
     assert!(empty.subcommand.is_none());
     assert!(empty.files.is_empty());
 
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "capture"])
+        crate::cli::Args::try_parse_from(["slate", "capture"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Capture { delay: None })
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "capture", "--delay", "5"])
+        crate::cli::Args::try_parse_from(["slate", "capture", "--delay", "5"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Capture { delay: Some(5) })
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "longshot"])
+        crate::cli::Args::try_parse_from(["slate", "longshot"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Longshot {
@@ -390,31 +405,31 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
         })
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "tray"])
+        crate::cli::Args::try_parse_from(["slate", "tray"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Tray)
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "studio"])
+        crate::cli::Args::try_parse_from(["slate", "studio"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Studio)
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "gallery"])
+        crate::cli::Args::try_parse_from(["slate", "gallery"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Gallery)
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "settings"])
+        crate::cli::Args::try_parse_from(["slate", "settings"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Settings)
     ));
     assert!(matches!(
-        crate::cli::Args::try_parse_from(["hyshot", "pin"])
+        crate::cli::Args::try_parse_from(["slate", "pin"])
             .unwrap()
             .subcommand,
         Some(crate::cli::Subcommands::Pin {
@@ -422,13 +437,14 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
             text: None,
             table: false,
             image_card: false,
+            raw_image: false,
             monitor: None,
             x: None,
             y: None,
         })
     ));
 
-    let open_img = crate::cli::Args::try_parse_from(["hyshot", "/tmp/demo.png"]).unwrap();
+    let open_img = crate::cli::Args::try_parse_from(["slate", "/tmp/demo.png"]).unwrap();
     assert!(open_img.subcommand.is_none());
     assert_eq!(
         open_img.files,
@@ -436,7 +452,7 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
     );
 
     let rec_geom =
-        crate::cli::Args::try_parse_from(["hyshot", "record", "--geometry", "-100,-500 300x200"])
+        crate::cli::Args::try_parse_from(["slate", "record", "--geometry", "-100,-500 300x200"])
             .unwrap();
     match rec_geom.subcommand.unwrap() {
         crate::cli::Subcommands::Record { geometry } => {
@@ -446,7 +462,7 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
     }
 
     let pill = crate::cli::Args::try_parse_from([
-        "hyshot",
+        "slate",
         "control-pill",
         "--kind",
         "record",
@@ -479,15 +495,15 @@ fn app_subcommands_and_direct_file_dispatch_parse_cleanly() {
     }
 
     // Legacy CLI flags and terminal-only subcommands are removed.
-    assert!(crate::cli::Args::try_parse_from(["hyshot", "longshot", "--edit"]).is_err());
-    assert!(crate::cli::Args::try_parse_from(["hyshot", "--raw", "now"]).is_err());
+    assert!(crate::cli::Args::try_parse_from(["slate", "longshot", "--edit"]).is_err());
+    assert!(crate::cli::Args::try_parse_from(["slate", "--raw", "now"]).is_err());
 }
 
 #[test]
 fn internal_clipboard_and_notify_helpers_parse_cleanly() {
     use clap::Parser;
     let clip =
-        crate::cli::Args::try_parse_from(["hyshot", "clipboard-serve", "--mime", "image/png"])
+        crate::cli::Args::try_parse_from(["slate", "clipboard-serve", "--mime", "image/png"])
             .unwrap();
     match clip.subcommand.unwrap() {
         crate::cli::Subcommands::ClipboardServe { mime } => {
@@ -497,7 +513,7 @@ fn internal_clipboard_and_notify_helpers_parse_cleanly() {
     }
 
     let notify = crate::cli::Args::try_parse_from([
-        "hyshot",
+        "slate",
         "notify-wait",
         "--summary",
         "-leading-hyphen",
@@ -534,29 +550,30 @@ fn native_capture_encoder_handles_png_jpeg_and_ppm() {
     let rgba = vec![
         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
     ];
-    let png = crate::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 6).unwrap();
+    let png = crate::platform::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 6).unwrap();
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
 
-    let fast_png = crate::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 1).unwrap();
+    let fast_png =
+        crate::platform::utils::encode_captured_rgba(&rgba, 2, 2, "png", 100, 1).unwrap();
     assert_eq!(&fast_png[..8], b"\x89PNG\r\n\x1a\n");
 
-    let jpg = crate::utils::encode_captured_rgba(&rgba, 2, 2, "jpeg", 90, 6).unwrap();
+    let jpg = crate::platform::utils::encode_captured_rgba(&rgba, 2, 2, "jpeg", 90, 6).unwrap();
     assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
 
-    let ppm = crate::utils::encode_captured_rgba(&rgba, 2, 2, "ppm", 100, 6).unwrap();
+    let ppm = crate::platform::utils::encode_captured_rgba(&rgba, 2, 2, "ppm", 100, 6).unwrap();
     assert!(ppm.starts_with(b"P6"));
 }
 
 #[test]
 fn new_tool_subcommands_parse_cleanly() {
     use clap::Parser;
-    let color = crate::cli::Args::try_parse_from(["hyshot", "color"]).unwrap();
+    let color = crate::cli::Args::try_parse_from(["slate", "color"]).unwrap();
     assert!(matches!(
         color.subcommand,
         Some(crate::cli::Subcommands::Color)
     ));
 
-    let ocr = crate::cli::Args::try_parse_from(["hyshot", "ocr"]).unwrap();
+    let ocr = crate::cli::Args::try_parse_from(["slate", "ocr"]).unwrap();
     match ocr.subcommand {
         Some(crate::cli::Subcommands::Ocr {
             window,
@@ -569,7 +586,7 @@ fn new_tool_subcommands_parse_cleanly() {
     }
 
     let ocr_stdout_win =
-        crate::cli::Args::try_parse_from(["hyshot", "ocr", "--stdout", "--window"]).unwrap();
+        crate::cli::Args::try_parse_from(["slate", "ocr", "--stdout", "--window"]).unwrap();
     match ocr_stdout_win.subcommand {
         Some(crate::cli::Subcommands::Ocr {
             window,
@@ -581,7 +598,7 @@ fn new_tool_subcommands_parse_cleanly() {
         other => panic!("expected Ocr, got {other:?}"),
     }
 
-    let ocr_no_win = crate::cli::Args::try_parse_from(["hyshot", "ocr", "--no-window"]).unwrap();
+    let ocr_no_win = crate::cli::Args::try_parse_from(["slate", "ocr", "--no-window"]).unwrap();
     match ocr_no_win.subcommand {
         Some(crate::cli::Subcommands::Ocr {
             window,
@@ -593,12 +610,10 @@ fn new_tool_subcommands_parse_cleanly() {
         other => panic!("expected Ocr, got {other:?}"),
     }
 
-    assert!(
-        crate::cli::Args::try_parse_from(["hyshot", "ocr", "--window", "--no-window"]).is_err()
-    );
+    assert!(crate::cli::Args::try_parse_from(["slate", "ocr", "--window", "--no-window"]).is_err());
 
     let notify_ocr = crate::cli::Args::try_parse_from([
-        "hyshot",
+        "slate",
         "notify-wait",
         "--summary",
         "已复制",
@@ -624,7 +639,7 @@ fn new_tool_subcommands_parse_cleanly() {
 
     assert!(
         crate::cli::Args::try_parse_from([
-            "hyshot",
+            "slate",
             "notify-wait",
             "--summary",
             "s",
@@ -638,51 +653,125 @@ fn new_tool_subcommands_parse_cleanly() {
         .is_err()
     );
 
-    let scan = crate::cli::Args::try_parse_from(["hyshot", "scan"]).unwrap();
+    let scan = crate::cli::Args::try_parse_from(["slate", "scan"]).unwrap();
     assert!(matches!(
         scan.subcommand,
         Some(crate::cli::Subcommands::Scan)
     ));
 
-    let pin_text = crate::cli::Args::try_parse_from(["hyshot", "pin", "--text", "hello"]).unwrap();
+    let pin_text = crate::cli::Args::try_parse_from(["slate", "pin", "--text", "hello"]).unwrap();
     match pin_text.subcommand {
         Some(crate::cli::Subcommands::Pin {
             image,
             text,
             table,
             image_card,
+            raw_image,
             ..
         }) => {
             assert!(image.is_none());
             assert_eq!(text.as_deref(), Some("hello"));
             assert!(!table);
             assert!(!image_card);
+            assert!(!raw_image);
         }
         other => panic!("expected Pin, got {other:?}"),
     }
 
+    let pin_raw = crate::cli::Args::try_parse_from(["slate", "pin", "--raw-image"]).unwrap();
+    assert!(matches!(
+        pin_raw.subcommand,
+        Some(crate::cli::Subcommands::Pin {
+            raw_image: true,
+            ..
+        })
+    ));
+
     let note_cmd =
-        crate::cli::Args::try_parse_from(["hyshot", "note", "--table", "a\tb\n1\t2"]).unwrap();
+        crate::cli::Args::try_parse_from(["slate", "note", "--table", "a\tb\n1\t2"]).unwrap();
     match note_cmd.subcommand {
-        Some(crate::cli::Subcommands::Note { text, table, empty }) => {
+        Some(crate::cli::Subcommands::Note {
+            text,
+            clipboard,
+            append,
+            table,
+            empty,
+            tab,
+            resume,
+            serve,
+        }) => {
             assert_eq!(text.as_deref(), Some("a\tb\n1\t2"));
+            assert!(!clipboard);
+            assert!(!append);
             assert!(table);
             assert!(!empty);
+            assert!(tab.is_none());
+            assert!(!resume);
+            assert!(!serve);
         }
         other => panic!("expected Note, got {other:?}"),
     }
 
-    let note_empty = crate::cli::Args::try_parse_from(["hyshot", "note", "--empty"]).unwrap();
+    let note_clip = crate::cli::Args::try_parse_from(["slate", "note", "--clipboard"]).unwrap();
+    assert!(matches!(
+        note_clip.subcommand,
+        Some(crate::cli::Subcommands::Note {
+            text: None,
+            clipboard: true,
+            append: false,
+            table: false,
+            empty: false,
+            tab: None,
+            resume: false,
+            serve: false,
+        })
+    ));
+
+    let note_append = crate::cli::Args::try_parse_from(["slate", "note", "-a"]).unwrap();
+    assert!(matches!(
+        note_append.subcommand,
+        Some(crate::cli::Subcommands::Note {
+            text: None,
+            clipboard: false,
+            append: true,
+            table: false,
+            empty: false,
+            tab: None,
+            resume: false,
+            serve: false,
+        })
+    ));
+
+    let note_tab = crate::cli::Args::try_parse_from(["slate", "note", "--tab", "tab-1"]).unwrap();
+    match note_tab.subcommand {
+        Some(crate::cli::Subcommands::Note { tab, .. }) => {
+            assert_eq!(tab.as_deref(), Some("tab-1"));
+        }
+        other => panic!("expected Note --tab, got {other:?}"),
+    }
+
+    let note_empty = crate::cli::Args::try_parse_from(["slate", "note", "--empty"]).unwrap();
     assert!(matches!(
         note_empty.subcommand,
         Some(crate::cli::Subcommands::Note {
             text: None,
+            clipboard: false,
+            append: false,
             table: false,
             empty: true,
+            tab: None,
+            resume: false,
+            serve: false,
         })
     ));
 
-    let qr = crate::cli::Args::try_parse_from(["hyshot", "qr", "https://example.com"]).unwrap();
+    let note_serve = crate::cli::Args::try_parse_from(["slate", "note", "--serve"]).unwrap();
+    assert!(matches!(
+        note_serve.subcommand,
+        Some(crate::cli::Subcommands::Note { serve: true, .. })
+    ));
+
+    let qr = crate::cli::Args::try_parse_from(["slate", "qr", "https://example.com"]).unwrap();
     match qr.subcommand {
         Some(crate::cli::Subcommands::Qr { text }) => {
             assert_eq!(text.as_deref(), Some("https://example.com"));
@@ -691,7 +780,7 @@ fn new_tool_subcommands_parse_cleanly() {
     }
 
     let ocr_keep =
-        crate::cli::Args::try_parse_from(["hyshot", "ocr-result", "--file", "/tmp/a.png"]).unwrap();
+        crate::cli::Args::try_parse_from(["slate", "ocr-result", "--file", "/tmp/a.png"]).unwrap();
     match ocr_keep.subcommand {
         Some(crate::cli::Subcommands::OcrResult { file, delete_after }) => {
             assert_eq!(file, std::path::PathBuf::from("/tmp/a.png"));
@@ -701,7 +790,7 @@ fn new_tool_subcommands_parse_cleanly() {
     }
 
     let ocr_del = crate::cli::Args::try_parse_from([
-        "hyshot",
+        "slate",
         "ocr-result",
         "--delete-after",
         "--file",

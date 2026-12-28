@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "hyshot",
-    about = "Hyshot Studio — native Wayland screenshot, annotation, pin, longshot, and screen recording app"
+    name = "slate",
+    version,
+    about = "Slate — Desktop Ephemeral Stage: capture, floating cards, structured notes, and offline workshop"
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -33,10 +34,11 @@ pub enum Subcommands {
     #[command(about = "Run the native Wayland system tray icon and menu")]
     Tray,
     #[command(
-        about = "Open the Hyshot Studio dashboard (default without arguments; [app] launch = \"tray\" keeps it in the tray)"
+        alias = "stage",
+        about = "Open the Slate dashboard (default without arguments; [app] launch = \"tray\" keeps it in the tray)"
     )]
     Studio,
-    #[command(about = "Open the Hyshot media gallery")]
+    #[command(alias = "vault", about = "Open the Slate stage vault")]
     Gallery,
     #[command(about = "Open graphical application settings")]
     Settings,
@@ -55,6 +57,11 @@ pub enum Subcommands {
             help = "Rasterize text as a static image card instead of an interactive sticky note"
         )]
         image_card: bool,
+        #[arg(
+            long,
+            help = "Always pin the raw clipboard bitmap even if tabular text is also present"
+        )]
+        raw_image: bool,
         #[arg(long, hide = true)]
         monitor: Option<String>,
         #[arg(long, hide = true, allow_negative_numbers = true)]
@@ -62,14 +69,55 @@ pub enum Subcommands {
         #[arg(long, hide = true, allow_negative_numbers = true)]
         y: Option<i32>,
     },
-    #[command(about = "Open an interactive floating text or table sticky note")]
+    #[command(about = "Toggle or open the floating multi-tab working sticky note")]
     Note {
         #[arg(value_name = "TEXT")]
         text: Option<String>,
+        #[arg(
+            short = 'c',
+            long,
+            help = "Create or replace note tab from current clipboard"
+        )]
+        clipboard: bool,
+        #[arg(
+            short = 'a',
+            long,
+            help = "Append clipboard or text to the active sticky note"
+        )]
+        append: bool,
         #[arg(long, help = "Force table grid view")]
         table: bool,
-        #[arg(long, help = "Open a blank sticky note ready for typing or pasting")]
+        #[arg(short = 'e', long, help = "Open a new blank sticky note tab")]
         empty: bool,
+        #[arg(long, hide = true)]
+        tab: Option<String>,
+        #[arg(long, hide = true)]
+        resume: bool,
+        #[arg(long, hide = true)]
+        serve: bool,
+    },
+    #[command(about = "Toggle offline voice quick-note dictation (powered by TinyASR)")]
+    Voice {
+        #[arg(
+            short = 'l',
+            long,
+            help = "Speech recognition language: zh, en, or yue (defaults to [voice].language)"
+        )]
+        lang: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "pin",
+            help = "Copy recognized text to clipboard without appending to sticky note"
+        )]
+        copy: bool,
+        #[arg(
+            long,
+            conflicts_with = "copy",
+            help = "Pin recognized text as an independent floating note card"
+        )]
+        pin: bool,
+        #[arg(long, help = "Print recognized text to stdout when finished")]
+        stdout: bool,
     },
     #[command(about = "Open images in the built-in annotation window")]
     Edit {
@@ -185,8 +233,22 @@ pub enum Subcommands {
         ox: i32,
         #[arg(long, allow_negative_numbers = true)]
         oy: i32,
+        #[arg(long, default_value_t = 0)]
+        ow: i32,
+        #[arg(long, default_value_t = 0)]
+        oh: i32,
         #[arg(long, default_value = "record")]
         kind: String,
+        #[arg(long)]
+        state_file: Option<PathBuf>,
+        #[arg(long)]
+        status_file: Option<PathBuf>,
+        #[arg(long)]
+        pill_monitor: Option<String>,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        pill_x: i32,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        pill_y: i32,
         #[arg(long)]
         debug: bool,
     },
@@ -299,13 +361,26 @@ pub fn default_filename_for(
     window_title: &str,
     save_dir: Option<&std::path::Path>,
 ) -> String {
-    use chrono::{Datelike, Timelike};
     let ext = match capture.file_type.as_str() {
         "jpeg" => "jpeg",
         "jpg" => "jpg",
         "ppm" => "ppm",
         _ => "png",
     };
+    default_filename_for_ext(now, capture, ext, app_name, window_title, save_dir)
+}
+
+pub fn default_filename_for_ext(
+    now: DateTime<Local>,
+    capture: &crate::config::CaptureConfig,
+    ext: &str,
+    app_name: &str,
+    window_title: &str,
+    save_dir: Option<&std::path::Path>,
+) -> String {
+    use chrono::{Datelike, Timelike};
+    let ext = ext.trim().trim_start_matches('.');
+    let ext = if ext.is_empty() { "png" } else { ext };
     let template = if capture.filename_template.trim().is_empty() {
         crate::config::DEFAULT_FILENAME_TEMPLATE
     } else {
@@ -317,9 +392,9 @@ pub fn default_filename_for(
     );
     let mut increment = 1u64;
     loop {
-        let stem = hyshot_kernels::naming::expand_template(
+        let stem = slate_kernels::naming::expand_template(
             template,
-            &hyshot_kernels::naming::NamingInputs {
+            &slate_kernels::naming::NamingInputs {
                 year: now.year(),
                 month: now.month(),
                 day: now.day(),

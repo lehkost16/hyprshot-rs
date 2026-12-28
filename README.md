@@ -1,161 +1,90 @@
-# Hyshot
+# Slate
 
 <p align="center">
-  <img src="img/logo.svg" alt="Hyshot Logo" width="72" />
+  <img src="img/logo.svg" alt="Slate Logo" width="72" />
 </p>
 
-Hyshot is a native Rust + GPUI Wayland desktop application for screenshots, inline annotation, floating image pinning, scrolling screenshots, and region screen recording. Built for Hyprland and Sway, it unifies capture and editing into one Snipaste-style workflow with a light porcelain interface and hand-drawn ink icons.
+**Slate** is a cross-platform Rust + GPUI **Desktop Ephemeral Stage** designed for the fast screen-to-action loop: **Capture → Stage (floating cards & structured notes) → Deliver & Hub**. Built natively for Linux Wayland (Hyprland / Sway), macOS 14+, and Windows, it preserves exact 1:1 physical-pixel accuracy under fractional scaling (`1.25x` / `1.5x` / `2.0x`).
 
-This project is a derivative work of `hyprshot-rs` and `annotator`. Their copyright notices and GPL-3.0 terms are preserved; see [NOTICE.md](NOTICE.md).
+This project is a GPL-3.0 derivative work incorporating `hyprshot-rs` and `annotator`; see [NOTICE.md](NOTICE.md).
 
-## Showcase
+## Core Capabilities
 
-### Inline Capture & Floating Annotation
+- **Capture (`slate capture`, `slate record`, `slate longshot`, `slate color`, `slate ocr`, `slate scan`)**: Fullscreen frozen capture with window/element hover snapping, pixel loupe, 12 inline annotation tools, scrolling screenshots (`Auto`/`Vertical`/`Horizontal`), in-process MP4/GIF recording (`libav` + `gifski`) with keystroke/click overlay, screen color picker, offline PP-OCRv6, and QR scanning.
+- **Stage (`slate pin`, `slate note`, `slate qr`)**: Unified desktop floating cards:
+  - Image & annotation cards at exact 1:1 physical pixels with scroll zoom and drag-out.
+  - Independent ephemeral formatted text/table/key-value/checklist/code pin cards (`slate pin`) with toggleable pushpin promotion.
+  - Persistent multi-tab working scratchpad (`slate note`, `slate note -a` append, `slate note -c` clipboard capture) backed by local Unix-socket IPC (`stage-note.sock`), card-image drag-out, QR export, and send-to-translate.
+- **Hub & Workshop (`slate studio`, `slate gallery`, `slate settings`)**: Unified search across screenshots, recordings, and sticky notes, plus integrated OCR/translation, color palette history, QR encoder/decoder, and GUI settings.
+- **Native System Tray (`slate tray`)**: `StatusNotifierItem` + `DBusMenu` tray icon (Linux) and menu bar / notification-area trays (macOS / Windows) with quick stage actions and autostart.
 
-Select a region or hover-snap any window, annotate directly on the frozen screen (rectangle, ellipse, arrow, line, freehand, highlighter, mosaic, blur, text, step badges, eraser), or pin the result at true 1:1 physical pixels on HiDPI monitors.
+## Workspace Architecture
 
-![Hyshot Inline Annotation Editor](img/inline-editor.png)
-
-### Studio & Media Gallery
-
-Open the Studio dashboard (`hyshot studio`) or press `G` inside Smart Capture to browse recent screenshots and recordings, annotate or pin existing captures, or trigger workflows with one click.
-
-![Hyshot Studio Home](img/studio-home.png)
-
-### Graphical Settings & Floating Control Pill
-
-Configure directories, image format, system tray autostart, default tools, recording presets, and external OCR commands directly in `hyshot settings` (or press `,` in Smart Capture). Active recordings and scrolling captures show a compact floating control pill that automatically positions itself outside the capture region.
-
-| General Settings | Annotation & Tool Settings |
-| :---: | :---: |
-| ![General Settings](img/settings-general.png) | ![Annotation and Tool Settings](img/settings-tools.png) |
-
-<p align="center">
-  <img src="img/control-pill.png" alt="Hyshot Recording Control Pill" width="248" />
-</p>
-
-## Features
-
-- **Unified Smart Capture (`hyshot`)**: Freezes the active output in true fullscreen, snaps to windows on hover, provides a pixel magnifier with HEX/RGB/HSL color picker (`C`) and built-in offline OCR (`O`), and opens inline annotation tools immediately after selection.
-- **12 Inline Annotation Tools**: Rectangle, ellipse, arrow, straight line, freehand pen, straight/free highlighter, mosaic, Gaussian blur, inline CJK-capable text, sequential step badges, and eraser with full undo/redo and continuous tool retention.
-- **Standalone Color Picker & Offline OCR (`hyshot color`, `hyshot ocr`)**: Built-in `hyprpicker` and `nbocr` replacements powered by MNN PP-OCR models, with an interactive OCR result window (per-line copy, optional `trans` translation, pin text card, or pin QR card).
-- **DPI-Aware Floating Pin Windows (`hyshot pin`, `hyshot qr`)**: Pin a selection, clipboard image, clipboard text card, or generated QR code on top of other windows at exact 1:1 physical pixel size (compensating for fractional Wayland scaling such as `1.25x` / `1.5x` / `2.0x`), scroll to zoom, and double-click or press `E` to expand annotation tools.
-- **Lightweight Image Viewer (`hyshot <image.png>`)**: Browse images in the same folder with `←` / `→`, copy, OCR, pin, or jump straight into inline annotations.
-- **Scrolling Screenshots (`hyshot longshot`)**: Records a selected region while you scroll, skips static headers, footers, and right-edge scrollbars, and stitches frames into a single crisp PNG.
-- **Region Screen Recording (`hyshot record`)**: Captures any selected region to `webm`, `mp4`, `gif`, or `mkv` via `wl-screenrec` with a colored selection border overlay, safe non-overlapping control pill, and one-click GIF conversion in Studio Gallery.
-- **Native Wayland System Tray (`hyshot tray`)**: Provides a `StatusNotifierItem` + `DBusMenu` tray icon with quick actions (capture, color picker, OCR, pin, QR) and optional XDG autostart managed from Settings.
-- **Extensible External Tools (`hyshot external <name>`)**: Pipe a selected PNG into custom commands and copy cleaned output to the clipboard.
-
-## Runtime Dependencies
-
-Zero external `wl-screenrec`, `ffmpeg`, `ffprobe`, `grim`, `slurp`, `hyprpicker`, `wl-clipboard`, or `notify-send` CLI binaries are required at runtime:
-
-- **Linux (Wayland)**: Compositor with `ext-image-copy-capture-v1` or `zwlr_screencopy_manager_v1` (tested on Hyprland and Sway). Video recording and MP4 thumbnails run in-process via `libavcodec`/`libavformat` (VAAPI hardware encoding with automatic `libx264` fallback) and `gifski`. Release builds can statically link a trimmed FFmpeg via `packaging/ffmpeg/build-static.sh` + `--features static-ffmpeg`.
-- **macOS 14+ (Sonoma or newer)**: Uses built-in ScreenCaptureKit, VideoToolbox (`AVAssetWriter`), `NSPasteboard`, menu bar tray (`LSUIElement`), and global hotkeys (`⌥⇧A` / `⌥⇧R` / `⌥⇧L` / `⌥⇧O`). Package an app bundle and `.dmg` on macOS via `packaging/macos/bundle.sh`; grant **Screen Recording** and **Input Monitoring** (for keystroke overlay) in System Settings.
-- **Built-in OCR**: Defaults to `v6-medium` (`[ocr].model_priority`) and loads MNN PP-OCR models from `$HYSHOT_OCR_MODELS_DIR` or the application data directory (`~/.local/share/hyshot/models` on Linux, `~/Library/Application Support/hyshot/models` on macOS).
-
-## Build & Install
-
-```bash
-cargo build --release
-install -Dm755 target/release/hyshot ~/.local/bin/hyshot
-install -Dm644 resources/hyshot.desktop ~/.local/share/applications/hyshot.desktop
-install -Dm644 resources/hyshot.svg ~/.local/share/icons/hicolor/scalable/apps/hyshot.svg
-install -Dm644 resources/hyshot-symbolic.svg ~/.local/share/icons/hicolor/symbolic/apps/hyshot-symbolic.svg
+```text
+slate (src/)               # CLI, domain orchestration: capture/, stage/, hub/, platform/
+├── crates/core            # slate-core: paths, StageItem/IPC, ImageDocument, note_store, note_format, table, color_history
+├── crates/kernels         # slate-kernels: pure codec, naming, redact, scroll, shadow kernels
+├── crates/ui              # slate-ui: shared GPUI kit, SlateAssets, annotations, renderer, ocr, qr, clipboard, drag
+├── crates/capture         # slate-capture: fullscreen overlay, control_pill, input_overlay
+├── crates/stage           # slate-stage: image_card & note_card floating windows
+└── crates/hub             # slate-hub: Studio Hub & Workshop (model + view)
 ```
+
+See [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) for the full dependency graph, surface classes, and invariants.
 
 ## Usage & Shortcuts
 
-### Entry Commands
-
 ```bash
-hyshot                     # Launch fullscreen Smart Capture (default)
-hyshot image.png           # Open an image in lightweight viewer mode
-hyshot color               # Standalone screen color picker (HEX/RGB/HSL)
-hyshot ocr                 # Built-in offline OCR region capture
-hyshot pin                 # Pin clipboard image or text card as a floating window
-hyshot pin image.png       # Pin an existing image file
-hyshot qr [TEXT]           # Pin a QR code from TEXT or clipboard text
-hyshot edit image.png      # Open an image in the built-in annotation editor
-hyshot studio              # Open Hyshot Studio dashboard
-hyshot gallery             # Open the media gallery directly
-hyshot settings            # Open graphical settings
-hyshot tray                # Start the native Wayland system tray daemon
-hyshot record              # Start or stop region screen recording
-hyshot longshot            # Start or stop scrolling screenshot capture
-hyshot external <name>     # Run a configured external tool on a selected region
+slate                     # Open Slate Hub (or tray-only if [app] launch = "tray")
+slate capture             # Fullscreen Smart Capture
+slate pin [IMAGE]         # Pin clipboard image/formatted card or file as an independent floating card
+slate note                # Toggle persistent working sticky note
+slate note -c             # Seed a working note tab from clipboard text
+slate note -a             # Append clipboard text to the active note tab
+slate record              # Start or stop region screen recording
+slate longshot            # Start or stop scrolling screenshot capture
+slate color               # Standalone screen color picker (HEX/RGB/HSL)
+slate ocr                 # Offline OCR region capture & result workbench
+slate qr [TEXT]           # Pin a QR code card from text or clipboard
+slate scan                # Scan QR/barcode on screen
+slate gallery             # Open the unified Media & Notes Gallery
+slate settings            # Open graphical settings
+slate tray                # Start the native system tray daemon
 ```
 
 ### Recommended Hyprland Keybindings
 
-Two shortcuts cover the full Snipaste-style workflow:
-
-```conf
-bind = SUPER, S, exec, hyshot
-bind = SUPER SHIFT, S, exec, hyshot pin
+```lua
+hl.bind("SUPER + S",         hl.dsp.exec_cmd("slate capture"))
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("slate pin"))
+hl.bind("SUPER + A",         hl.dsp.exec_cmd("slate note"))
+hl.bind("SUPER + SHIFT + A", hl.dsp.exec_cmd("slate note -c"))
+hl.bind("SUPER + R",         hl.dsp.exec_cmd("slate record"))
+hl.bind("SUPER + I",         hl.dsp.exec_cmd("slate gallery"))
 ```
 
-### Smart Capture Keyboard Controls
+## XDG Paths
 
-| State | Keys | Action |
-| :--- | :--- | :--- |
-| Before selection | `F` / `Ctrl+A` | Select full monitor |
-| Before selection | `C` | Copy cursor pixel hex color |
-| Before selection | `P` / `G` / `,` | Pin clipboard / Open Gallery / Open Settings |
-| After selection | `1`..`0`, `X` | Toggle Rectangle, Ellipse, Arrow, Line, Freehand, Highlight, Mosaic, Blur, Text, Step Badge, Eraser |
-| After selection | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
-| After selection | `P` / `R` / `L` | Pin selection / Start Recording / Start Longshot |
-| After selection | `Enter` / Double-click / `Ctrl+C` | Copy annotated capture to clipboard |
-| After selection | `Ctrl+S` | Save to disk and copy to clipboard |
-| After selection | Arrow keys (`Shift` = 10px) | Nudge selection bounds |
-| Any time | Right-click / `Esc` | Step back (cancel tool, clear selection, or close) |
+| Kind | Path |
+| :--- | :--- |
+| Config & tool memory | `~/.config/slate/{config,editor-state}.toml` |
+| Media, notes, palette, OCR models | `~/.local/share/slate/` |
+| Thumbnails & video posters | `~/.cache/slate/` |
+| Runtime sockets & staging | `$XDG_RUNTIME_DIR/slate/` |
 
-## Configuration
+Environment overrides: `SLATE_DATA_DIR`, `SLATE_DIR`, `SLATE_OCR_MODELS_DIR`, `SLATE_OCR_BASE_URL`.
 
-Hyshot reads `~/.config/hyshot/config.toml` and persists per-tool remembered brush widths and colors separately in `~/.config/hyshot/editor-state.toml`. You can edit settings visually via `hyshot settings` or directly in TOML. See [config.example.toml](config.example.toml) for a complete documented template.
+## Build & Verify
 
-```toml
-[paths]
-screenshots_dir = "~/Pictures/Screenshots"
-
-[capture]
-notification = true
-notification_timeout = 3000
-file_type = "png"
-jpeg_quality = 100
-png_level = 6
-
-[editor]
-active_tool = "Rectangle"
-marker_pen_straight_mode = true
-auto_deactivate_tool_after_draw = false
-exit_after_copy = false
-exit_after_save = false
-
-[longshot]
-fps = 24
-sad_threshold = 8.0
-max_skip = 6
-target_overlap = 0.3
-after_save = "save" # "save" | "copy" | "edit" | "open"
-
-[record]
-save_dir = "~/Videos/Screenrecords"
-format = "webm"     # "webm" | "mp4" | "gif" | "mkv"
-quality = "balanced" # "compact" | "balanced" | "high"
-fps = 30
-hide_cursor = false
-audio = false
-after_save = "save" # "save" | "copy" | "open"
-
-[external.ocr]
-command = "tesseract {path} stdout -l chi_sim+eng"
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release
 ```
 
-## Architecture
+Arch packaging:
 
-See [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) for the workspace layout, Wayland surface contracts, fractional-DPI scaling math, session safety invariants, and verification commands.
-
-## License
-
-Hyshot is distributed under [GPL-3.0](LICENSE.md). When distributing binaries, make the corresponding source available under the same license.
+```bash
+cd packaging && makepkg -f
+```

@@ -3290,104 +3290,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyshot"
-version = "0.1.12"
-dependencies = [
- "anyhow",
- "block2",
- "chrono",
- "clap",
- "dirs 7.0.0",
- "dispatch2",
- "embed-resource",
- "env_logger 0.11.11",
- "ffmpeg-next",
- "gifski",
- "global-hotkey",
- "gpui",
- "grim-rs",
- "hyshot-core",
- "hyshot-editor",
- "hyshot-kernels",
- "image",
- "libc",
- "memmap2",
- "notify-rust",
- "objc2",
- "objc2-app-kit",
- "objc2-av-foundation",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation",
- "objc2-screen-capture-kit",
- "objc2-service-management",
- "rayon",
- "serde",
- "serde_json",
- "tempfile",
- "toml 1.1.8+spec-1.1.0",
- "tray-icon",
- "wayland-client",
- "wayland-protocols 0.32.13",
- "wayland-protocols-wlr",
- "windows 0.61.3",
- "windows-sys 0.59.0",
- "zbus",
-]
-
-[[package]]
-name = "hyshot-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "image",
- "tempfile",
-]
-
-[[package]]
-name = "hyshot-editor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cosmic-text",
- "dirs 7.0.0",
- "gpui",
- "hyshot-core",
- "hyshot-kernels",
- "image",
- "libc",
- "notify-rust",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "ocr-rs",
- "raw-window-handle",
- "rfd",
- "rust-embed",
- "rxing",
- "serde",
- "serde_json",
- "tempfile",
- "tiny-skia 0.12.0",
- "unicode-script",
- "wayland-client",
- "wayland-protocols 0.32.13",
- "wayland-protocols-wlr",
- "windows-sys 0.59.0",
- "wl-clipboard-rs",
-]
-
-[[package]]
-name = "hyshot-kernels"
-version = "0.1.0"
-dependencies = [
- "image",
-]
-
-[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6469,6 +6371,161 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slate"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "block2",
+ "chrono",
+ "clap",
+ "dirs 7.0.0",
+ "dispatch2",
+ "embed-resource",
+ "env_logger 0.11.11",
+ "ffmpeg-next",
+ "gifski",
+ "global-hotkey",
+ "gpui",
+ "grim-rs",
+ "image",
+ "libc",
+ "memmap2",
+ "notify-rust",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-av-foundation",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "objc2-service-management",
+ "rayon",
+ "serde",
+ "serde_json",
+ "slate-capture",
+ "slate-core",
+ "slate-hub",
+ "slate-kernels",
+ "slate-stage",
+ "slate-ui",
+ "tempfile",
+ "toml 1.1.8+spec-1.1.0",
+ "tray-icon",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
+ "wayland-protocols-wlr",
+ "windows 0.61.3",
+ "windows-sys 0.59.0",
+ "zbus",
+]
+
+[[package]]
+name = "slate-capture"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "image",
+ "serde",
+ "serde_json",
+ "slate-core",
+ "slate-kernels",
+ "slate-ui",
+ "tempfile",
+ "tiny-skia 0.12.0",
+]
+
+[[package]]
+name = "slate-core"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "image",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "slate-hub"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "gpui",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "slate-core",
+ "slate-kernels",
+ "slate-ui",
+]
+
+[[package]]
+name = "slate-kernels"
+version = "1.0.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
+name = "slate-stage"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "gpui",
+ "image",
+ "rfd",
+ "serde",
+ "serde_json",
+ "slate-core",
+ "slate-kernels",
+ "slate-ui",
+ "tempfile",
+ "tiny-skia 0.12.0",
+]
+
+[[package]]
+name = "slate-ui"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "cosmic-text",
+ "dirs 7.0.0",
+ "flate2",
+ "gpui",
+ "image",
+ "libc",
+ "notify-rust",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "ocr-rs",
+ "raw-window-handle",
+ "rust-embed",
+ "rxing",
+ "serde",
+ "serde_json",
+ "slate-core",
+ "slate-kernels",
+ "tempfile",
+ "tiny-skia 0.12.0",
+ "tinyasr",
+ "unicode-script",
+ "wayland-client",
+ "wayland-protocols 0.32.13",
+ "wayland-protocols-wlr",
+ "windows-sys 0.59.0",
+ "wl-clipboard-rs",
+]
+
+[[package]]
 name = "slotmap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7082,6 +7139,12 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
 
 [[package]]
 name = "tinystr"

@@ -1,0 +1,75 @@
+[Desktop Entry]
+Name=Slate
+GenericName=Desktop Ephemeral Stage
+GenericName[zh_CN]=桌面瞬时工作台
+Comment=Capture, floating cards, structured notes, and offline workshop for Wayland
+Comment[zh_CN]=采集、桌面浮卡、结构化便贴与离线工坊
+Exec=slate %F
+TryExec=slate
+Icon=slate
+Terminal=false
+Type=Application
+Categories=Graphics;Utility;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;image/gif;image/tiff;image/x-icon;
+StartupWMClass=slate
+Actions=Studio;Gallery;Tray;Pin;Note;Color;Ocr;Scan;Qr;Record;Longshot;Settings;
+
+[Desktop Action Studio]
+Name=Open Studio
+Name[zh_CN]=打开工作台
+Exec=slate studio
+
+[Desktop Action Gallery]
+Name=Media Gallery
+Name[zh_CN]=媒体与便贴库
+Exec=slate gallery
+
+[Desktop Action Tray]
+Name=Start System Tray
+Name[zh_CN]=启动系统托盘
+Exec=slate tray
+
+[Desktop Action Pin]
+Name=Pin Clipboard Card
+Name[zh_CN]=剪贴板贴成浮卡
+Exec=slate pin
+
+[Desktop Action Note]
+Name=Working Sticky Note
+Name[zh_CN]=桌面工作便贴
+Exec=slate note
+
+[Desktop Action Color]
+Name=Screen Color Picker
+Name[zh_CN]=屏幕取色
+Exec=slate color
+
+[Desktop Action Ocr]
+Name=Screen OCR
+Name[zh_CN]=文字识别 (OCR)
+Exec=slate ocr
+
+[Desktop Action Scan]
+Name=Scan QR Code
+Name[zh_CN]=扫码识别
+Exec=slate scan
+
+[Desktop Action Qr]
+Name=Generate QR Code
+Name[zh_CN]=剪贴板转二维码
+Exec=slate qr
+
+[Desktop Action Record]
+Name=Record Region
+Name[zh_CN]=区域录屏
+Exec=slate record
+
+[Desktop Action Longshot]
+Name=Scrolling Screenshot
+Name[zh_CN]=滚动长截图
+Exec=slate longshot
+
+[Desktop Action Settings]
+Name=Settings
+Name[zh_CN]=应用设置
+Exec=slate settings

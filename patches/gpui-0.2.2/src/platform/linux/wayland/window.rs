@@ -367,6 +367,10 @@ impl WaylandWindow {
                 .get_xdg_surface(&surface, &globals.qh, surface.id());
             let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
 
+            if let Some(title) = params.titlebar.as_ref().and_then(|t| t.title.as_deref()) {
+                toplevel.set_title(title.to_string());
+            }
+
             if params.kind == WindowKind::Floating {
                 toplevel.set_parent(parent.as_ref());
             }
@@ -760,7 +764,11 @@ impl WaylandWindowStatePtr {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Server;
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.decorations = WindowDecorations::Server;
+                        update_window(state);
+                    }
                     if let Some(mut appearance_changed) =
                         self.callbacks.borrow_mut().appearance_changed.as_mut()
                     {
@@ -768,8 +776,11 @@ impl WaylandWindowStatePtr {
                     }
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
-                    self.state.borrow_mut().decorations = WindowDecorations::Client;
-                    // Update background to be transparent
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.decorations = WindowDecorations::Client;
+                        update_window(state);
+                    }
                     if let Some(mut appearance_changed) =
                         self.callbacks.borrow_mut().appearance_changed.as_mut()
                     {
@@ -1026,8 +1037,12 @@ impl WaylandWindowStatePtr {
         {
             let state = self.state.borrow();
             if let Some(viewport) = &state.viewport {
-                viewport.set_destination(size.width.0 as i32, size.height.0 as i32);
+                viewport.set_destination(
+                    size.width.0.round().max(1.0) as i32,
+                    size.height.0.round().max(1.0) as i32,
+                );
             }
+            sync_opaque_region(&state);
         }
     }
 
@@ -1555,36 +1570,33 @@ impl PlatformWindow for WaylandWindow {
     }
 }
 
-fn update_window(mut state: RefMut<WaylandWindowState>) {
-    let opaque = !state.is_transparent();
-
-    state.renderer.update_transparency(!opaque);
-    let mut opaque_area = state.window_bounds.map(|v| v.0 as i32);
-    opaque_area.inset(state.inset().0 as i32);
-
-    let region = state
-        .globals
-        .compositor
-        .create_region(&state.globals.qh, ());
-    region.add(
-        opaque_area.origin.x,
-        opaque_area.origin.y,
-        opaque_area.size.width,
-        opaque_area.size.height,
-    );
-
+fn sync_opaque_region(state: &WaylandWindowState) {
     // Note that rounded corners make this rectangle API hard to work with.
     // As this is common when using CSD, let's just disable this API.
     if state.background_appearance == WindowBackgroundAppearance::Opaque
         && state.decorations == WindowDecorations::Server
     {
-        // Promise the compositor that this region of the window surface
-        // contains no transparent pixels. This allows the compositor to skip
-        // updating whatever is behind the surface for better performance.
+        let inset = state.inset().0.round().max(0.0) as i32;
+        let width = (state.bounds.size.width.0.round() as i32 - inset * 2).max(1);
+        let height = (state.bounds.size.height.0.round() as i32 - inset * 2).max(1);
+        let region = state
+            .globals
+            .compositor
+            .create_region(&state.globals.qh, ());
+        // wl_surface.set_opaque_region uses surface-local coordinates, never screen origin.
+        region.add(inset, inset, width, height);
         state.surface.set_opaque_region(Some(&region));
+        region.destroy();
     } else {
         state.surface.set_opaque_region(None);
     }
+}
+
+fn update_window(mut state: RefMut<WaylandWindowState>) {
+    let opaque = !state.is_transparent();
+
+    state.renderer.update_transparency(!opaque);
+    sync_opaque_region(&state);
 
     if let Some(ref blur_manager) = state.globals.blur_manager {
         if state.background_appearance == WindowBackgroundAppearance::Blurred {
@@ -1601,8 +1613,6 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
             }
         }
     }
-
-    region.destroy();
 }
 
 impl LayerShellLayer {

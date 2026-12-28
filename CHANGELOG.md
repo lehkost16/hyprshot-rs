@@ -1,9 +1,21 @@
 # Changelog
 
-All notable changes to hyshot will be documented in this file.
+All notable changes to Slate (formerly `hyshot`) will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-28
+
+### Changed
+- Rebranded **Hyshot** to **Slate** — Desktop Ephemeral Stage (`slate` binary, `slate` / `slate-studio` / `slate-capture` surface classes, new layered-card mark and tray icon).
+- Split the monolithic `crates/editor` into a 6-crate acyclic workspace (`slate-core`, `slate-kernels`, `slate-ui`, `slate-capture`, `slate-stage`, `slate-hub`) and standardized internal file names (`table.rs`, `drag.rs`, `overlay.rs`, `model.rs`/`view/`).
+- Reorganized the root binary into clean domain modules: `src/{capture,stage,hub,platform/{linux,macos,windows}}/`.
+- Standardized XDG paths to `~/.config/slate/`, `~/.local/share/slate/`, `~/.cache/slate/`, and `$XDG_RUNTIME_DIR/slate/` with read-only fallback to legacy `hyshot` paths.
+- Updated CI workflows, macOS/Windows bundles, and Arch `PKGBUILD` (`provides/replaces/conflicts=('hyshot')` with `/usr/bin/hyshot -> slate` symlink).
+
+### Added
+- Unified Desktop Ephemeral Stage workflow: independent ephemeral formatted pin cards (`slate pin`), persistent multi-tab working note (`slate note`, `-c`, `-a`), `stage-note.sock` live IPC, card-image drag-out, Hub Notes tab, and Workshop OCR/Palette send-to-note actions.
 
 ## [Unreleased]
 

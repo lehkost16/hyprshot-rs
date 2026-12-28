@@ -1,6 +1,6 @@
-# Hyshot 推荐配置文件 (config.example.toml)
-# 实际配置路径: ~/.config/hyshot/config.toml
-# 也可直接通过图形界面 `hyshot settings`（或在智能截图顶栏按 `,`）修改。
+# Slate 推荐配置文件 (config.example.toml)
+# 实际配置路径: ~/.config/slate/config.toml
+# 也可直接通过图形界面 `slate settings`（或在智能截图顶栏按 `,`）修改。
 
 [paths]
 # 截图保存目录（支持 ~ 与环境变量，如 $XDG_PICTURES_DIR）

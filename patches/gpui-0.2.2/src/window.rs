@@ -1000,6 +1000,10 @@ impl Window {
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
 
+        if let Some(app_id) = app_id.as_deref() {
+            platform_window.set_app_id(app_id);
+        }
+
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
@@ -1207,10 +1211,6 @@ impl Window {
                     .log_err();
             })
         });
-
-        if let Some(app_id) = app_id {
-            platform_window.set_app_id(&app_id);
-        }
 
         platform_window.map_window().unwrap();
 

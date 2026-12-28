@@ -1742,6 +1742,8 @@ fn render_table_card(table: &slate_core::table::ParsedTable) -> RgbaImage {
 
     let rows = table.row_count().min(MAX_ROWS);
     let cols = table.col_count().clamp(1, MAX_COLS);
+    let hidden_rows = table.row_count().saturating_sub(rows);
+    let hidden_cols = table.col_count().saturating_sub(cols);
 
     let mut col_widths = vec![68.0f32; cols];
     for r in 0..rows {

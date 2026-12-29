@@ -64,19 +64,20 @@ pub fn is_tray_running() -> bool {
     SessionLock::acquire(&lock_path).is_err()
 }
 
-pub fn spawn_tray_detached() {
+pub fn spawn_tray_detached() -> std::result::Result<(), String> {
     if is_tray_running() {
-        return;
+        return Ok(());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
-            .arg("tray")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+    Command::new(exe)
+        .arg("tray")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动托盘失败: {e}"))
 }
 
 fn spawn_action(subcmd: &str) {

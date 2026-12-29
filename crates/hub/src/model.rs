@@ -158,6 +158,7 @@ pub enum HubAction {
     PinText(String),
     VoiceNote,
     StickyNote,
+    NewEmptyStickyNote,
     StickyNoteTab(String),
     AppendClipboardToNote(String),
     AnnotateNoteCard(String),
@@ -187,6 +188,7 @@ impl HubAction {
                 | Self::PinText(_)
                 | Self::VoiceNote
                 | Self::StickyNote
+                | Self::NewEmptyStickyNote
                 | Self::StickyNoteTab(_)
                 | Self::AppendClipboardToNote(_)
                 | Self::AnnotateNoteCard(_)
@@ -205,7 +207,7 @@ pub type RefreshRecentCallback = Arc<dyn Fn(&Path, &Path) -> Vec<HubRecentItem> 
 pub type RefreshStatusCallback = Arc<dyn Fn() -> (bool, bool, bool, bool) + Send + Sync>;
 pub type DispatchDetachedCallback = Arc<dyn Fn(HubAction) -> Result<()> + Send + Sync>;
 pub type BoolOpCallback = Arc<dyn Fn(bool) -> Result<()> + Send + Sync>;
-pub type UnitCallback = Arc<dyn Fn() + Send + Sync>;
+pub type UnitCallback = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync>;
 pub type DecodeVideoPreviewCallback =
     Arc<dyn Fn(&Path, u32, u32) -> Option<Arc<gpui::RenderImage>> + Send + Sync>;
 pub type RunCleanupCallback = Arc<dyn Fn(u32) -> slate_core::CleanupReport + Send + Sync>;

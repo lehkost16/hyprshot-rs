@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const VOICE_PILL_WIDTH: f32 = 468.0;
-pub const VOICE_PILL_HEIGHT: f32 = 52.0;
+pub const VOICE_PILL_HEIGHT: f32 = 44.0;
+const SILENCE_LEVEL_EPS: f32 = 0.025;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceAction {
@@ -137,11 +138,14 @@ pub fn run_voice_pill(options: VoicePillOptions) -> Result<()> {
     Ok(())
 }
 
+const FINALIZING_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct VoicePillView {
     focus_handle: FocusHandle,
     theme: StudioTheme,
     started_at: Instant,
-    tick: u32,
+    finalizing_since: Option<Instant>,
+    last_render_key: (u8, u64, usize, usize, i32),
     submitted: bool,
     default_action: VoiceAction,
     state: Arc<Mutex<VoicePillState>>,
@@ -159,6 +163,7 @@ impl VoicePillView {
     fn new(cx: &mut Context<Self>, options: VoicePillOptions) -> Self {
         let state = options.state.clone();
         let stop_flag = options.stop_flag.clone();
+        let cancel_flag = options.cancel_flag.clone();
         let poll_external_stop = options.poll_external_stop.clone();
         let default_action = options.default_action;
 
@@ -168,25 +173,71 @@ impl VoicePillView {
                     .timer(Duration::from_millis(75))
                     .await;
                 if poll_external_stop.as_ref().is_some_and(|f| f()) {
-                    if let Ok(mut guard) = state.lock() {
-                        if guard.selected_action.is_none() {
-                            guard.selected_action = Some(default_action);
+                    match state.lock() {
+                        Ok(mut guard) => {
+                            if guard.selected_action.is_none() {
+                                guard.selected_action = Some(default_action);
+                            }
+                            if matches!(guard.phase, VoicePhase::Listening) {
+                                guard.phase = VoicePhase::Finalizing;
+                            }
                         }
-                        if matches!(guard.phase, VoicePhase::Listening) {
-                            guard.phase = VoicePhase::Finalizing;
+                        Err(err) => {
+                            eprintln!("slate voice_pill: state mutex poisoned on stop: {err}");
                         }
                     }
                     stop_flag.store(true, Ordering::SeqCst);
                 }
-                let done = state.lock().map(|g| g.finished).unwrap_or(true);
+                let snap_info = match state.lock() {
+                    Ok(g) => Some((
+                        g.finished,
+                        match g.phase {
+                            VoicePhase::Preparing(_) => 0u8,
+                            VoicePhase::Listening => 1,
+                            VoicePhase::Finalizing => 2,
+                            VoicePhase::Error(_) => 3,
+                        },
+                        g.committed.len(),
+                        g.partial.len(),
+                        (g.audio_level * 20.0).round() as i32,
+                    )),
+                    Err(err) => {
+                        eprintln!("slate voice_pill: state mutex poisoned: {err}");
+                        None
+                    }
+                };
+                let Some((done, phase_tag, c_len, p_len, level_q)) = snap_info else {
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                    break;
+                };
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        view.tick = view.tick.wrapping_add(1);
+                        if phase_tag == 2 {
+                            let since = view.finalizing_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= FINALIZING_TIMEOUT {
+                                eprintln!(
+                                    "slate voice_pill: finalizing timed out after {:?}; forcing exit",
+                                    FINALIZING_TIMEOUT
+                                );
+                                cancel_flag.store(true, Ordering::SeqCst);
+                                stop_flag.store(true, Ordering::SeqCst);
+                                cx.quit();
+                                return false;
+                            }
+                        } else {
+                            view.finalizing_since = None;
+                        }
                         if done {
                             cx.quit();
                             return false;
                         }
-                        cx.notify();
+                        let elapsed = view.started_at.elapsed().as_secs();
+                        let render_key = (phase_tag, elapsed, c_len, p_len, level_q);
+                        // Repaint only on real state/audio/clock changes (zero silent jitter loops).
+                        if render_key != view.last_render_key {
+                            view.last_render_key = render_key;
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -199,9 +250,10 @@ impl VoicePillView {
 
         Self {
             focus_handle: cx.focus_handle(),
-            theme: StudioTheme::detect(),
+            theme: StudioTheme::detect_with_ui_scale(),
             started_at: Instant::now(),
-            tick: 0,
+            finalizing_since: None,
+            last_render_key: (u8::MAX, 0, 0, 0, 0),
             submitted: false,
             default_action: options.default_action,
             state: options.state,
@@ -211,7 +263,8 @@ impl VoicePillView {
     }
 
     fn trigger_action(&mut self, action: VoiceAction, window: &mut Window, cx: &mut Context<Self>) {
-        if self.submitted {
+        // Always allow force-cancel/close even while finalizing so a stuck ASR call cannot trap the user.
+        if self.submitted && action != VoiceAction::Cancel {
             return;
         }
         self.submitted = true;
@@ -229,9 +282,25 @@ impl VoicePillView {
             window.remove_window();
             cx.quit();
         } else {
+            self.finalizing_since = Some(Instant::now());
             self.stop_flag.store(true, Ordering::SeqCst);
             cx.notify();
         }
+    }
+}
+
+fn voice_bar_heights(audio_level: f32) -> (f32, f32, f32) {
+    let level = audio_level.clamp(0.0, 1.0);
+    if level <= SILENCE_LEVEL_EPS {
+        // Calm steady baseline when silent — no synthetic sine-wave wobble.
+        (4.0, 6.0, 4.0)
+    } else {
+        let energy = ((level - SILENCE_LEVEL_EPS) / (1.0 - SILENCE_LEVEL_EPS)).clamp(0.0, 1.0);
+        (
+            4.0 + (energy * 9.0).min(10.0),
+            6.0 + (energy * 12.0).min(12.0),
+            4.0 + (energy * 8.0).min(9.0),
+        )
     }
 }
 
@@ -251,7 +320,7 @@ impl Render for VoicePillView {
         let accent = match snap.phase {
             VoicePhase::Preparing(_) => t.amber,
             VoicePhase::Listening => t.danger,
-            VoicePhase::Finalizing => t.teal,
+            VoicePhase::Finalizing => t.accent,
             VoicePhase::Error(_) => t.danger,
         };
 
@@ -266,17 +335,16 @@ impl Render for VoicePillView {
             _ => "dialog-ok.svg",
         };
 
-        let pill_bg = if t.is_dark { 0x16171C } else { t.bg_surface };
-        let badge_bg = theme::with_alpha(accent, if t.is_dark { 0.20 } else { 0.12 });
-        let save_accent = if is_listening { t.accent } else { t.teal };
-        let save_bg = theme::with_alpha(save_accent, if t.is_dark { 0.24 } else { 0.14 });
-        let save_hover = theme::with_alpha(save_accent, if t.is_dark { 0.34 } else { 0.22 });
-        let save_active = theme::with_alpha(save_accent, if t.is_dark { 0.42 } else { 0.28 });
-        let icon_hover = t.ctl_fill();
-        let cancel_hover = theme::with_alpha(t.danger, if t.is_dark { 0.20 } else { 0.11 });
-        let cancel_active = theme::with_alpha(t.danger, if t.is_dark { 0.30 } else { 0.18 });
+        let badge_bg = theme::with_alpha(accent, if t.is_dark { 0.18 } else { 0.10 });
+        let save_bg = t.primary_pill_bg();
+        let save_hover = t.primary_pill_hover_bg();
+        let save_active = t.primary_pill_active_bg();
+        let save_fg = t.accent_fg_safe();
+        let icon_hover = t.ctl_hover();
+        let cancel_hover = theme::with_alpha(t.danger, if t.is_dark { 0.18 } else { 0.10 });
+        let cancel_active = theme::with_alpha(t.danger, if t.is_dark { 0.28 } else { 0.16 });
         let drag_hover = t.ctl_fill();
-        let hairline = t.hairline();
+        let hairline = t.border_subtle();
         let border_col = if is_error {
             theme::with_alpha(t.danger, 0.55)
         } else {
@@ -285,12 +353,7 @@ impl Render for VoicePillView {
 
         let elapsed = self.started_at.elapsed().as_secs();
         let timer_text = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
-
-        let level = snap.audio_level.clamp(0.0, 1.0);
-        let phase_wobble = ((self.tick as f32) * 0.45).sin().abs();
-        let bar_l = 4.0 + (level * 9.0 + phase_wobble * 2.5).min(11.0);
-        let bar_m = 6.0 + (level * 12.0 + (1.0 - phase_wobble) * 2.5).min(14.0);
-        let bar_r = 4.0 + (level * 8.0 + ((self.tick as f32) * 0.3).cos().abs() * 2.5).min(11.0);
+        let (bar_l, bar_m, bar_r) = voice_bar_heights(snap.audio_level);
 
         let combined = {
             let c = snap.committed.trim();
@@ -310,31 +373,32 @@ impl Render for VoicePillView {
             display_tail.to_string()
         };
 
+        // Omit outer drop shadow on tight transparent Wayland roots; nest `12px -> 8px` radii.
         div()
             .size_full()
-            .rounded_full()
-            .bg(rgb(pill_bg))
+            .rounded(px(theme::R_CARD))
+            .bg(rgb(t.bg_surface))
             .border_1()
             .border_color(border_col)
-            .p(px(6.0))
+            .p(px(3.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(theme::SPACE_1))
             // Draggable status + live transcript strip
             .child(
                 div()
                     .id("voice-pill-drag")
                     .flex_1()
                     .min_w_0()
-                    .h(px(38.0))
-                    .pl(px(4.0))
-                    .pr(px(8.0))
-                    .rounded_full()
+                    .h(px(36.0))
+                    .pl(px(theme::SPACE_1))
+                    .pr(px(theme::SPACE_2))
+                    .rounded(px(theme::R_CONTROL))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(theme::SPACE_2))
                     .cursor_grab()
                     .hover(move |s| s.bg(drag_hover))
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -342,8 +406,8 @@ impl Render for VoicePillView {
                     })
                     .child(
                         div()
-                            .size(px(30.0))
-                            .rounded_full()
+                            .size(px(28.0))
+                            .rounded(px(theme::R_CONTROL))
                             .flex_shrink_0()
                             .bg(badge_bg)
                             .flex()
@@ -354,24 +418,24 @@ impl Render for VoicePillView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(2.5))
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .w(px(2.5))
+                                            .w(px(2.0))
                                             .h(px(bar_l))
                                             .rounded_full()
                                             .bg(rgb(accent)),
                                     )
                                     .child(
                                         div()
-                                            .w(px(2.5))
+                                            .w(px(2.0))
                                             .h(px(bar_m))
                                             .rounded_full()
                                             .bg(rgb(accent)),
                                     )
                                     .child(
                                         div()
-                                            .w(px(2.5))
+                                            .w(px(2.0))
                                             .h(px(bar_r))
                                             .rounded_full()
                                             .bg(rgb(accent)),
@@ -380,7 +444,7 @@ impl Render for VoicePillView {
                             } else {
                                 svg()
                                     .path(if is_error { "close.svg" } else { "mic.svg" })
-                                    .size(px(14.0))
+                                    .size(px(16.0))
                                     .text_color(rgb(accent))
                                     .into_any_element()
                             }),
@@ -393,12 +457,12 @@ impl Render for VoicePillView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(theme::SPACE_2))
                             .child(match &snap.phase {
                                 VoicePhase::Preparing(msg) => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.0))
                                     .text_color(rgb(t.text_secondary))
                                     .whitespace_nowrap()
                                     .child(msg.clone())
@@ -414,7 +478,7 @@ impl Render for VoicePillView {
                                 VoicePhase::Finalizing => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.0))
                                     .text_color(rgb(t.text_secondary))
                                     .whitespace_nowrap()
                                     .child(if display_line.is_empty() {
@@ -431,10 +495,10 @@ impl Render for VoicePillView {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .gap(px(theme::SPACE_2))
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(12.0))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text_secondary))
                                                     .whitespace_nowrap()
@@ -445,8 +509,9 @@ impl Render for VoicePillView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .font_family(t.mono_font())
+                                                    .text_size(px(12.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text_primary))
                                                     .whitespace_nowrap()
                                                     .child(timer_text),
@@ -471,28 +536,28 @@ impl Render for VoicePillView {
                             }),
                     ),
             )
-            .child(div().w(px(1.0)).h(px(18.0)).bg(hairline).flex_shrink_0())
-            // Right concentric action cluster
+            .child(div().w(px(1.0)).h(px(16.0)).bg(hairline).flex_shrink_0())
+            // Right concentric action cluster (`32px` height, `8px` radius)
             .child(
                 div()
-                    .h(px(34.0))
+                    .h(px(32.0))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(theme::SPACE_1))
                     .when(is_listening && !is_finalizing, |row| {
                         row.child(
                             div()
                                 .id("voice-pill-save")
                                 .h(px(32.0))
-                                .px(px(11.0))
-                                .rounded_full()
+                                .px(px(theme::SPACE_3))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(save_bg)
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(theme::SPACE_1))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(save_hover))
                                 .active(move |s| s.bg(save_active))
@@ -503,14 +568,14 @@ impl Render for VoicePillView {
                                 .child(
                                     svg()
                                         .path(primary_icon)
-                                        .size(px(12.0))
-                                        .text_color(rgb(save_accent)),
+                                        .size(px(16.0))
+                                        .text_color(rgb(save_fg)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_primary))
+                                        .text_color(rgb(save_fg))
                                         .whitespace_nowrap()
                                         .child(primary_label),
                                 ),
@@ -522,7 +587,7 @@ impl Render for VoicePillView {
                                     div()
                                         .id("voice-pill-copy")
                                         .size(px(32.0))
-                                        .rounded_full()
+                                        .rounded(px(theme::R_CONTROL))
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
@@ -536,7 +601,7 @@ impl Render for VoicePillView {
                                         .child(
                                             svg()
                                                 .path("edit-copy.svg")
-                                                .size(px(14.0))
+                                                .size(px(16.0))
                                                 .text_color(rgb(t.text_secondary)),
                                         ),
                                 )
@@ -547,7 +612,7 @@ impl Render for VoicePillView {
                         div()
                             .id("voice-pill-cancel")
                             .size(px(32.0))
-                            .rounded_full()
+                            .rounded(px(theme::R_CONTROL))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -562,7 +627,7 @@ impl Render for VoicePillView {
                             .child(
                                 svg()
                                     .path("close.svg")
-                                    .size(px(14.0))
+                                    .size(px(16.0))
                                     .text_color(rgb(t.text_secondary)),
                             ),
                     ),
@@ -580,5 +645,13 @@ mod tests {
         let (clipped, slice) = tail_display_slice("今天下午三点开产品评审会议记得带上原型图", 12);
         assert!(clipped);
         assert_eq!(slice, "记得带上原型图".chars().skip(1).collect::<String>());
+    }
+
+    #[test]
+    fn voice_bars_stay_calm_and_steady_when_silent() {
+        assert_eq!(voice_bar_heights(0.0), (4.0, 6.0, 4.0));
+        assert_eq!(voice_bar_heights(0.01), (4.0, 6.0, 4.0));
+        let (l, m, r) = voice_bar_heights(0.6);
+        assert!(l > 4.0 && m > 6.0 && r > 4.0);
     }
 }

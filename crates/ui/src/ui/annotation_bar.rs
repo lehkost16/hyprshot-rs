@@ -1,4 +1,6 @@
-//! Shared modern annotation toolbar primitives reused by both `slate_capture` and `slate_stage`.
+//! Shared Unslop annotation toolbar primitives reused by both `slate_capture` and `slate_stage`:
+//! 4px grid, strict nested radii (`10 -> 8`, `4` keycap), calm surface-step active states,
+//! and crisp 16px line icons.
 
 use crate::ui::theme::{self, StudioTheme};
 use gpui::{
@@ -7,10 +9,14 @@ use gpui::{
 };
 
 pub fn bar_divider(t: &StudioTheme, height: f32) -> impl IntoElement {
-    div().w(px(1.0)).h(px(height)).mx(px(2.0)).bg(t.hairline())
+    div()
+        .w(px(1.0))
+        .h(px(height))
+        .mx(px(theme::SPACE_1))
+        .bg(t.border_subtle())
 }
 
-/// Active tool name paired with a subtle keycap shortcut aligned with `primitives::keycap`.
+/// Active tool name paired with a monospace signature keycap aligned with `primitives::keycap`.
 pub fn tool_identity_pill(
     t: &StudioTheme,
     label: &'static str,
@@ -19,10 +25,10 @@ pub fn tool_identity_pill(
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(theme::SPACE_1))
         .child(
             div()
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(t.text_primary))
                 .whitespace_nowrap()
@@ -30,37 +36,40 @@ pub fn tool_identity_pill(
         )
         .child(
             div()
-                .h(px(18.0))
-                .px(px(5.0))
-                .rounded(px(5.0))
+                .h(px(20.0))
+                .min_w(px(20.0))
+                .px(px(theme::SPACE_1))
+                .rounded(px(theme::R_BADGE))
                 .bg(t.ctl_fill())
                 .border_1()
-                .border_color(t.hairline())
+                .border_color(t.border_subtle())
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.5))
+                .font_family(t.mono_font())
+                .text_size(px(11.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(t.text_secondary))
+                .text_color(rgb(t.text_muted))
                 .child(shortcut),
         )
 }
 
-/// Connected segmented control track holding mutually-exclusive annotation variants or sizes.
+/// Connected segmented control track (`10px` outer, `2px` pad -> `8px` nested inner items).
 pub fn variant_trough(t: &StudioTheme) -> Div {
     div()
         .p(px(2.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::R_TROUGH))
         .bg(t.ctl_fill())
         .border_1()
-        .border_color(t.hairline())
+        .border_color(t.border_subtle())
         .flex()
         .flex_row()
         .items_center()
         .gap(px(2.0))
 }
 
-/// Primary toolbar icon toggle with theme-adaptive active tint and `:hover`/`:active` ergonomics.
+/// Primary toolbar icon toggle (`36×36`, `8px` radius, `20px` icon) with calm surface-step active
+/// state + subtle neutral hairline (no saturated neon border).
 pub fn primary_tool_btn(
     t: &StudioTheme,
     icon: &'static str,
@@ -75,19 +84,15 @@ pub fn primary_tool_btn(
     } else {
         rgb(t.text_primary).into()
     };
-    let active_bg = theme::with_alpha(t.accent, if t.is_dark { 0.22 } else { 0.12 });
-    let active_border = theme::with_alpha(t.accent, if t.is_dark { 0.45 } else { 0.36 });
-    let hover_bg = if is_active {
-        theme::with_alpha(t.accent, if t.is_dark { 0.28 } else { 0.17 })
-    } else {
-        t.ctl_hover()
-    };
+    let active_bg = t.segmented_pill_bg();
+    let active_border = t.border_strong();
+    let hover_bg = if is_active { active_bg } else { t.ctl_hover() };
     let press_bg = t.ctl_active();
 
     div()
-        .id(("ann-tool", icon.as_ptr() as usize))
+        .id(gpui::SharedString::from(format!("ann-tool-{icon}")))
         .size(px(36.0))
-        .rounded(px(8.0))
+        .rounded(px(theme::R_CONTROL))
         .bg(if !is_disabled && is_active {
             active_bg
         } else {
@@ -98,6 +103,9 @@ pub fn primary_tool_btn(
             active_border
         } else {
             rgba(0x00000000).into()
+        })
+        .when(!is_disabled && is_active, |d| {
+            d.shadow(t.raised_pill_shadows())
         })
         .flex()
         .items_center()
@@ -111,7 +119,7 @@ pub fn primary_tool_btn(
         .child(svg().path(icon).size(px(20.0)).text_color(icon_color))
 }
 
-/// Icon variant option inside `variant_trough` (raised active pill + tactile press feedback).
+/// Icon variant option inside `variant_trough` (`28×28`, `8px` nested radius, `18px` icon).
 pub fn sub_icon_toggle(
     t: &StudioTheme,
     icon: &'static str,
@@ -121,9 +129,9 @@ pub fn sub_icon_toggle(
     let hover_bg = t.ctl_hover();
     let press_bg = t.ctl_active();
     div()
-        .id(("ann-sub", icon.as_ptr() as usize))
+        .id(gpui::SharedString::from(format!("ann-sub-{icon}")))
         .size(px(28.0))
-        .rounded(px(7.0))
+        .rounded(theme::inner_radius(theme::R_TROUGH, 2.0))
         .flex()
         .items_center()
         .justify_center()
@@ -133,22 +141,24 @@ pub fn sub_icon_toggle(
         } else {
             rgba(0x00000000).into()
         })
-        .when(active, |d| {
-            d.border_1()
-                .border_color(t.hairline())
-                .shadow(t.raised_pill_shadows())
+        .border_1()
+        .border_color(if active {
+            t.border_subtle()
+        } else {
+            rgba(0x00000000).into()
         })
+        .when(active, |d| d.shadow(t.raised_pill_shadows()))
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .active(move |s| s.bg(press_bg))
         .on_mouse_down(MouseButton::Left, handler)
-        .child(svg().path(icon).size(px(17.0)).text_color(if active {
+        .child(svg().path(icon).size(px(18.0)).text_color(if active {
             rgb(t.accent)
         } else {
             rgb(t.text_secondary)
         }))
 }
 
-/// Short label variant option inside `variant_trough` (e.g. `直箭` / `弯箭`).
+/// Short label variant option inside `variant_trough` (`28px` height, `8px` nested radius).
 pub fn segmented_chip_toggle(
     t: &StudioTheme,
     label: &'static str,
@@ -159,31 +169,37 @@ pub fn segmented_chip_toggle(
     let hover_bg = t.ctl_hover();
     let press_bg = t.ctl_active();
     div()
-        .id(("ann-seg", label.as_ptr() as usize))
-        .h(px(26.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
+        .id(gpui::SharedString::from(format!("ann-seg-{label}")))
+        .h(px(28.0))
+        .px(px(theme::SPACE_2))
+        .rounded(theme::inner_radius(theme::R_TROUGH, 2.0))
         .bg(if active {
             t.segmented_pill_bg()
         } else {
             rgba(0x00000000).into()
         })
-        .when(active, |d| {
-            d.border_1()
-                .border_color(t.hairline())
-                .shadow(t.raised_pill_shadows())
+        .border_1()
+        .border_color(if active {
+            t.border_subtle()
+        } else {
+            rgba(0x00000000).into()
         })
+        .when(active, |d| d.shadow(t.raised_pill_shadows()))
         .flex()
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .font_weight(if active {
-            gpui::FontWeight::SEMIBOLD
-        } else {
             gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
         })
-        .text_color(rgb(if active { t.accent } else { t.text_secondary }))
+        .text_color(rgb(if active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        }))
         .cursor_pointer()
         .when(!active, |d| {
             d.hover(move |s| s.bg(hover_bg).text_color(rgb(hover_fg)))
@@ -193,7 +209,7 @@ pub fn segmented_chip_toggle(
         .child(label)
 }
 
-/// S/M/L font size dot button inside `variant_trough`.
+/// S/M/L font size dot button inside `variant_trough` (`28×28`, `8px` nested radius).
 pub fn size_dot_btn(
     t: &StudioTheme,
     dot_px: f32,
@@ -205,7 +221,7 @@ pub fn size_dot_btn(
     div()
         .id(("ann-size", dot_px.to_bits()))
         .size(px(28.0))
-        .rounded(px(7.0))
+        .rounded(theme::inner_radius(theme::R_TROUGH, 2.0))
         .flex()
         .items_center()
         .justify_center()
@@ -215,11 +231,13 @@ pub fn size_dot_btn(
         } else {
             rgba(0x00000000).into()
         })
-        .when(active, |d| {
-            d.border_1()
-                .border_color(t.hairline())
-                .shadow(t.raised_pill_shadows())
+        .border_1()
+        .border_color(if active {
+            t.border_subtle()
+        } else {
+            rgba(0x00000000).into()
         })
+        .when(active, |d| d.shadow(t.raised_pill_shadows()))
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .active(move |s| s.bg(press_bg))
         .on_mouse_down(MouseButton::Left, handler)
@@ -230,7 +248,7 @@ pub fn size_dot_btn(
         }))
 }
 
-/// Modern concentric-ring color swatch with hover halo and active contrast ring.
+/// Concentric-ring color swatch with hover halo and active ink ring.
 pub fn color_swatch(
     t: &StudioTheme,
     c: [u8; 4],
@@ -262,50 +280,50 @@ pub fn color_swatch(
         .on_mouse_down(MouseButton::Left, handler)
         .child(
             div()
-                .size(if is_active { px(17.0) } else { px(18.0) })
+                .size(if is_active { px(16.0) } else { px(18.0) })
                 .rounded_full()
                 .bg(theme::rgba_u8(c))
                 .border_1()
                 .border_color(if is_light {
-                    t.hairline_strong()
+                    t.border_strong()
                 } else {
-                    t.hairline()
+                    t.border_subtle()
                 }),
         )
 }
 
-/// Semantic danger pill for deleting the selected annotation.
+/// Quiet semantic danger button (`28px` height, `8px` radius, `16px` icon) for deleting selected annotations.
 pub fn delete_action_pill(
     t: &StudioTheme,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let bg = theme::with_alpha(t.danger, if t.is_dark { 0.16 } else { 0.08 });
-    let hover_bg = theme::with_alpha(t.danger, if t.is_dark { 0.25 } else { 0.14 });
-    let active_bg = theme::with_alpha(t.danger, if t.is_dark { 0.34 } else { 0.22 });
+    let bg = theme::with_alpha(t.danger, if t.is_dark { 0.14 } else { 0.08 });
+    let hover_bg = theme::with_alpha(t.danger, if t.is_dark { 0.22 } else { 0.14 });
+    let active_bg = theme::with_alpha(t.danger, if t.is_dark { 0.30 } else { 0.20 });
     div()
         .id("ann-delete")
         .h(px(28.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
+        .px(px(theme::SPACE_2))
+        .rounded(px(theme::R_CONTROL))
         .bg(bg)
         .border_1()
-        .border_color(theme::with_alpha(t.danger, 0.24))
+        .border_color(theme::with_alpha(t.danger, 0.22))
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(theme::SPACE_1))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, handler)
         .child(
             svg()
                 .path("trash.svg")
-                .size(px(14.0))
+                .size(px(16.0))
                 .text_color(rgb(t.danger)),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(t.danger))
                 .whitespace_nowrap()

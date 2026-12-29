@@ -5,24 +5,67 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
-// Xuan-paper & Song porcelain neutral tokens paired with calm mineral-ink accents.
-pub const BG_CANVAS: u32 = 0xF7F6F2;
-pub const BG_SIDEBAR: u32 = 0xF1EFEA;
+// Architectural slate-stone neutral ramp: crisp cool-neutral light & dark tiers.
+pub const BG_CANVAS: u32 = 0xF7F8FA;
+pub const BG_SIDEBAR: u32 = 0xF1F3F6;
 pub const BG_SURFACE: u32 = 0xFFFFFF;
-pub const BG_INPUT: u32 = 0xEBE9E2;
+pub const BG_INPUT: u32 = 0xECEFF4;
 
-pub const TEXT_PRIMARY: u32 = 0x18191C;
-pub const TEXT_SECONDARY: u32 = 0x4E5056;
-pub const TEXT_MUTED: u32 = 0x76787E;
+pub const DARK_BG_CANVAS: u32 = 0x14161A;
+pub const DARK_BG_SIDEBAR: u32 = 0x191C21;
+pub const DARK_BG_SURFACE: u32 = 0x1F2329;
+pub const DARK_BG_INPUT: u32 = 0x101215;
 
-pub const ACCENT_BLUE: u32 = 0x1D63B8;
-pub const ACCENT_TEAL: u32 = 0x168A7B;
-pub const ACCENT_ROSE: u32 = 0xC94A4A;
-pub const ACCENT_EMERALD: u32 = 0x2A8C64;
+pub const TEXT_PRIMARY: u32 = 0x15181E;
+pub const TEXT_SECONDARY: u32 = 0x4A5262;
+pub const TEXT_MUTED: u32 = 0x60697A;
+
+pub const DARK_TEXT_PRIMARY: u32 = 0xEFF2F6;
+
+// Single mineral slate-cobalt accent + harmonized muted semantics.
+pub const ACCENT_BLUE: u32 = 0x3462A8;
+pub const DARK_ACCENT_BLUE: u32 = 0x6E9EE8;
+pub const ACCENT_TEAL: u32 = 0x1E756B;
+pub const ACCENT_ROSE: u32 = 0xB83D3D;
+pub const ACCENT_EMERALD: u32 = 0x247A57;
+pub const ACCENT_AMBER: u32 = 0x9C6514;
+
+pub const DARK_ACCENT_TEAL: u32 = 0x5FAFB0;
+pub const DARK_ACCENT_ROSE: u32 = 0xE06C6C;
+pub const DARK_ACCENT_EMERALD: u32 = 0x6BBF96;
+pub const DARK_ACCENT_AMBER: u32 = 0xD9A959;
+
+/// Monospace family used for tabular figures, shortcut keycaps, timers, and color specs.
+pub const FONT_MONO: &str = "monospace";
+
+// Strict 4px spacing scale constants.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 20.0;
+pub const SPACE_6: f32 = 24.0;
+pub const SPACE_8: f32 = 32.0;
+
+// Nested corner radius tokens (`inner = outer - padding`, min 4px).
+pub const R_PANEL: f32 = 16.0;
+pub const R_CARD: f32 = 12.0;
+pub const R_TROUGH: f32 = 10.0;
+pub const R_CONTROL: f32 = 8.0;
+pub const R_BADGE: f32 = 4.0;
+
+pub fn mono_font() -> &'static str {
+    FONT_MONO
+}
+
+/// Computes a concentric inner radius (`(outer - inset).max(R_BADGE)`).
+pub fn inner_radius(outer: f32, inset: f32) -> Pixels {
+    px((outer - inset).max(R_BADGE))
+}
 
 /// Desktop-adaptive palette loaded from GTK CSS (`noctalia.css` / `gtk.css`) with
-/// automatic light/dark luminance derivation so Studio and OCR windows match
-/// system light/dark themes cleanly.
+/// automatic light/dark luminance derivation so Hub, Stage, and OCR windows match
+/// system light/dark themes cleanly while preserving WCAG contrast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StudioTheme {
     pub is_dark: bool,
@@ -58,14 +101,27 @@ impl Default for StudioTheme {
             BG_SIDEBAR,
             TEXT_PRIMARY,
             ACCENT_BLUE,
-            0xFAFAFA,
+            contrast_fg(ACCENT_BLUE),
             ACCENT_ROSE,
-            "宣纸浅色".to_string(),
+            "浅色板岩".to_string(),
         )
     }
 }
 
 impl StudioTheme {
+    /// Default architectural slate-stone dark preset (`#14161A` canvas + `#6E9EE8` cobalt-ink).
+    pub fn dark_default() -> Self {
+        Self::dark_preset(
+            DARK_BG_CANVAS,
+            DARK_BG_SIDEBAR,
+            DARK_TEXT_PRIMARY,
+            DARK_ACCENT_BLUE,
+            contrast_fg(DARK_ACCENT_BLUE),
+            DARK_ACCENT_ROSE,
+            "深色板岩".to_string(),
+        )
+    }
+
     /// Detects the active desktop palette (GTK CSS on Linux, Aqua appearance on macOS).
     pub fn detect() -> Self {
         #[cfg(target_os = "macos")]
@@ -78,12 +134,12 @@ impl StudioTheme {
                 .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark");
             if is_dark {
                 Self::dark_preset(
-                    0x1E1E1E,
-                    0x262626,
-                    0xF5F5F7,
-                    0x0A84FF,
-                    0xFFFFFF,
-                    ACCENT_ROSE,
+                    DARK_BG_CANVAS,
+                    DARK_BG_SIDEBAR,
+                    DARK_TEXT_PRIMARY,
+                    DARK_ACCENT_BLUE,
+                    contrast_fg(DARK_ACCENT_BLUE),
+                    DARK_ACCENT_ROSE,
                     "macOS 深色".to_string(),
                 )
             } else {
@@ -92,7 +148,7 @@ impl StudioTheme {
                     BG_SIDEBAR,
                     TEXT_PRIMARY,
                     ACCENT_BLUE,
-                    0xFAFAFA,
+                    contrast_fg(ACCENT_BLUE),
                     ACCENT_ROSE,
                     "macOS 浅色".to_string(),
                 )
@@ -102,12 +158,12 @@ impl StudioTheme {
         {
             if windows_apps_use_dark_theme() {
                 Self::dark_preset(
-                    0x1E1E1E,
-                    0x262626,
-                    0xF5F5F7,
-                    0x2563EB,
-                    0xFFFFFF,
-                    ACCENT_ROSE,
+                    DARK_BG_CANVAS,
+                    DARK_BG_SIDEBAR,
+                    DARK_TEXT_PRIMARY,
+                    DARK_ACCENT_BLUE,
+                    contrast_fg(DARK_ACCENT_BLUE),
+                    DARK_ACCENT_ROSE,
                     "Windows 深色".to_string(),
                 )
             } else {
@@ -116,7 +172,7 @@ impl StudioTheme {
                     BG_SIDEBAR,
                     TEXT_PRIMARY,
                     ACCENT_BLUE,
-                    0xFAFAFA,
+                    contrast_fg(ACCENT_BLUE),
                     ACCENT_ROSE,
                     "Windows 浅色".to_string(),
                 )
@@ -163,9 +219,31 @@ impl StudioTheme {
         px((base * self.ui_scale()).round())
     }
 
+    /// Scales a 4px-grid multiple (`steps * 4px`) proportionally to desktop font scale.
+    pub fn grid(&self, steps: u8) -> Pixels {
+        self.sp(f32::from(steps) * SPACE_1)
+    }
+
     /// Converts a base 16px-rem font size into `Rems` so `window.set_rem_size` scales text cleanly.
     pub fn fs(&self, base_px: f32) -> Rems {
         rems(base_px / 16.0)
+    }
+
+    pub fn mono_font(&self) -> &'static str {
+        FONT_MONO
+    }
+
+    pub fn warning(&self) -> u32 {
+        self.amber
+    }
+
+    /// Guarantees crisp legible foreground ink on `self.accent` even when a GTK theme provides low-contrast `accent_fg`.
+    pub fn accent_fg_safe(&self) -> u32 {
+        if contrast_ratio(self.accent, self.accent_fg) >= 4.5 {
+            self.accent_fg
+        } else {
+            contrast_fg(self.accent)
+        }
     }
 
     pub fn from_gtk_css(css: &str) -> Option<Self> {
@@ -189,31 +267,64 @@ impl StudioTheme {
 
         let window_bg = *colors.get("window_bg_color")?;
         let window_fg = *colors.get("window_fg_color")?;
+        let is_dark = relative_luma(window_bg) < 0.45;
         let sidebar_bg = *colors
             .get("sidebar_bg_color")
             .or_else(|| colors.get("card_bg_color"))
             .unwrap_or(&window_bg);
         let accent = *colors.get("accent_color")?;
-        let accent_fg = *colors.get("accent_fg_color").unwrap_or(&0xFAFAFA);
+        let raw_accent_fg = *colors
+            .get("accent_fg_color")
+            .unwrap_or(&contrast_fg(accent));
+        let accent_fg = if contrast_ratio(accent, raw_accent_fg) >= 4.5 {
+            raw_accent_fg
+        } else {
+            contrast_fg(accent)
+        };
+        let default_danger = if is_dark {
+            DARK_ACCENT_ROSE
+        } else {
+            ACCENT_ROSE
+        };
         let danger = *colors
             .get("destructive_bg_color")
             .or_else(|| colors.get("error_bg_color"))
-            .unwrap_or(&ACCENT_ROSE);
+            .unwrap_or(&default_danger);
 
-        let is_dark = relative_luma(window_bg) < 0.45;
         let label = if is_dark {
-            format!("深色主题 · #{accent:06X}")
+            format!("深色板岩 · #{accent:06X}")
         } else {
-            format!("浅色主题 · #{accent:06X}")
+            format!("浅色板岩 · #{accent:06X}")
         };
 
+        // Anchor the 4-tier neutral surface & ink ramps to Slate's architectural slate-stone
+        // palette (blending at most ~10% desktop tint) so flat GTK themes like `#FFFFFF/#E8E8E8`
+        // never collapse card elevation or muddy sidebar contrast.
         Some(if is_dark {
+            let anchored_canvas = mix_rgb(DARK_BG_CANVAS, window_bg, 0.10);
+            let anchored_sidebar = mix_rgb(DARK_BG_SIDEBAR, sidebar_bg, 0.10);
+            let anchored_fg = mix_rgb(DARK_TEXT_PRIMARY, window_fg, 0.10);
             Self::dark_preset(
-                window_bg, sidebar_bg, window_fg, accent, accent_fg, danger, label,
+                anchored_canvas,
+                anchored_sidebar,
+                anchored_fg,
+                accent,
+                accent_fg,
+                danger,
+                label,
             )
         } else {
+            let anchored_canvas = mix_rgb(BG_CANVAS, window_bg, 0.10);
+            let anchored_sidebar = mix_rgb(BG_SIDEBAR, sidebar_bg, 0.10);
+            let anchored_fg = mix_rgb(TEXT_PRIMARY, window_fg, 0.10);
             Self::light_preset(
-                window_bg, sidebar_bg, window_fg, accent, accent_fg, danger, label,
+                anchored_canvas,
+                anchored_sidebar,
+                anchored_fg,
+                accent,
+                accent_fg,
+                danger,
+                label,
             )
         })
     }
@@ -227,15 +338,14 @@ impl StudioTheme {
         danger: u32,
         source_label: String,
     ) -> Self {
-        let surface = if relative_luma(canvas) < 0.96 {
-            mix_rgb(canvas, 0xFFFFFF, 0.72)
-        } else {
-            0xFFFFFF
-        };
+        let surface = BG_SURFACE;
+        let bg_input = mix_rgb(canvas, text_primary, 0.048);
+        let text_secondary = derive_text_role(text_primary, canvas, surface, sidebar, 0.24, 7.0);
+        let text_muted = derive_text_role(text_primary, canvas, surface, sidebar, 0.34, 5.0);
         let success = ACCENT_EMERALD;
         let teal = ACCENT_TEAL;
-        let violet = 0xA626A4;
-        let amber = 0xC18401;
+        let violet = 0x6F5899;
+        let amber = ACCENT_AMBER;
 
         Self {
             is_dark: false,
@@ -243,20 +353,20 @@ impl StudioTheme {
             bg_canvas: canvas,
             bg_sidebar: sidebar,
             bg_surface: surface,
-            bg_input: mix_rgb(canvas, text_primary, 0.055),
+            bg_input,
             text_primary,
-            text_secondary: mix_rgb(text_primary, canvas, 0.24),
-            text_muted: mix_rgb(text_primary, canvas, 0.48),
+            text_secondary,
+            text_muted,
             accent,
             accent_fg,
-            accent_bg: mix_rgb(surface, accent, 0.09),
-            accent_border: mix_rgb(surface, accent, 0.30),
+            accent_bg: mix_rgb(surface, accent, 0.08),
+            accent_border: mix_rgb(surface, accent, 0.26),
             danger,
-            danger_bg: mix_rgb(surface, danger, 0.09),
-            danger_border: mix_rgb(surface, danger, 0.30),
+            danger_bg: mix_rgb(surface, danger, 0.08),
+            danger_border: mix_rgb(surface, danger, 0.28),
             success,
-            success_bg: mix_rgb(surface, success, 0.10),
-            success_border: mix_rgb(surface, success, 0.30),
+            success_bg: mix_rgb(surface, success, 0.09),
+            success_border: mix_rgb(surface, success, 0.28),
             teal,
             violet,
             amber,
@@ -273,11 +383,22 @@ impl StudioTheme {
         danger: u32,
         source_label: String,
     ) -> Self {
-        let surface = mix_rgb(canvas, 0xFFFFFF, 0.06);
-        let success = 0x98C379;
-        let teal = 0x56B6C2;
-        let violet = 0xC678DD;
-        let amber = 0xE5C07B;
+        let surface = if canvas == DARK_BG_CANVAS {
+            DARK_BG_SURFACE
+        } else {
+            mix_rgb(canvas, 0xFFFFFF, 0.055)
+        };
+        let bg_input = if canvas == DARK_BG_CANVAS {
+            DARK_BG_INPUT
+        } else {
+            mix_rgb(canvas, 0x000000, 0.20)
+        };
+        let text_secondary = derive_text_role(text_primary, canvas, surface, sidebar, 0.22, 7.0);
+        let text_muted = derive_text_role(text_primary, canvas, surface, sidebar, 0.35, 5.0);
+        let success = DARK_ACCENT_EMERALD;
+        let teal = DARK_ACCENT_TEAL;
+        let violet = 0xA689CC;
+        let amber = DARK_ACCENT_AMBER;
 
         Self {
             is_dark: true,
@@ -285,20 +406,20 @@ impl StudioTheme {
             bg_canvas: canvas,
             bg_sidebar: sidebar,
             bg_surface: surface,
-            bg_input: mix_rgb(canvas, 0x000000, 0.22),
+            bg_input,
             text_primary,
-            text_secondary: mix_rgb(text_primary, canvas, 0.22),
-            text_muted: mix_rgb(text_primary, canvas, 0.45),
+            text_secondary,
+            text_muted,
             accent,
             accent_fg,
-            accent_bg: mix_rgb(surface, accent, 0.16),
-            accent_border: mix_rgb(surface, accent, 0.42),
+            accent_bg: mix_rgb(surface, accent, 0.14),
+            accent_border: mix_rgb(surface, accent, 0.34),
             danger,
-            danger_bg: mix_rgb(surface, danger, 0.16),
-            danger_border: mix_rgb(surface, danger, 0.42),
+            danger_bg: mix_rgb(surface, danger, 0.14),
+            danger_border: mix_rgb(surface, danger, 0.34),
             success,
-            success_bg: mix_rgb(surface, success, 0.15),
-            success_border: mix_rgb(surface, success, 0.40),
+            success_bg: mix_rgb(surface, success, 0.13),
+            success_border: mix_rgb(surface, success, 0.32),
             teal,
             violet,
             amber,
@@ -306,84 +427,83 @@ impl StudioTheme {
         }
     }
 
+    /// Crisp 1px slate hairline derived from the active ink (`10%` light / `9%` dark).
     pub fn hairline(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.08)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.08)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.09 } else { 0.10 })
+    }
+
+    /// Alias matching Unslop border vocabulary (`border_subtle`).
+    pub fn border_subtle(&self) -> Hsla {
+        self.hairline()
     }
 
     pub fn hairline_strong(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.14)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.13)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.16 } else { 0.18 })
+    }
+
+    pub fn border_strong(&self) -> Hsla {
+        self.hairline_strong()
+    }
+
+    pub fn focus_ring(&self) -> Hsla {
+        with_alpha(self.accent, if self.is_dark { 0.78 } else { 0.70 })
     }
 
     pub fn ctl_fill(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.06)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.045)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.06 } else { 0.045 })
     }
 
     pub fn ctl_hover(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.10)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.075)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.10 } else { 0.075 })
     }
 
     pub fn ctl_active(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.15)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.12)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.15 } else { 0.115 })
     }
 
     pub fn segmented_pill_bg(&self) -> Hsla {
         if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.15)
+            Hsla::from(rgb(mix_rgb(self.bg_surface, self.text_primary, 0.07)))
         } else {
-            Hsla::from(rgb(0xFFFFFF))
+            Hsla::from(rgb(self.bg_surface))
         }
     }
 
     pub fn toggle_off_track(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.18)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.14)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.18 } else { 0.15 })
     }
 
+    /// Neutral archival mat derived directly from the active slate ramp.
     pub fn thumb_well(&self) -> Hsla {
         if self.is_dark {
-            hsla(240.0 / 360.0, 0.06, 0.15, 1.0)
+            Hsla::from(rgb(mix_rgb(self.bg_canvas, 0x000000, 0.22)))
         } else {
-            hsla(40.0 / 360.0, 0.12, 0.93, 1.0)
+            Hsla::from(rgb(self.bg_input))
         }
     }
 
+    /// Floating bar/overlay surface derived from `bg_surface` with subtle translucency.
     pub fn float_surface(&self) -> Hsla {
-        if self.is_dark {
-            Hsla::from(rgba(0x1A1B20F5))
-        } else {
-            Hsla::from(rgba(0xFFFFFFF7))
-        }
+        with_alpha(self.bg_surface, if self.is_dark { 0.96 } else { 0.97 })
     }
 
     pub fn float_border(&self) -> Hsla {
-        if self.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.14)
-        } else {
-            hsla(0.0, 0.0, 0.0, 0.12)
-        }
+        with_alpha(self.text_primary, if self.is_dark { 0.14 } else { 0.12 })
+    }
+
+    /// Caret color matching the theme's single accent ink.
+    pub fn caret_rgba(&self) -> [u8; 4] {
+        rgb_u32_to_rgba_u8(self.accent)
+    }
+
+    /// Text selection wash derived from the theme's single accent ink.
+    pub fn selection_rgba(&self) -> [u8; 4] {
+        let [r, g, b, _] = rgb_u32_to_rgba_u8(self.accent);
+        [r, g, b, if self.is_dark { 78 } else { 56 }]
+    }
+
+    pub fn selection_bg(&self) -> Hsla {
+        with_alpha(self.accent, if self.is_dark { 0.30 } else { 0.22 })
     }
 
     /// Crisp solid primary action fill (no surface gradient).
@@ -392,7 +512,12 @@ impl StudioTheme {
     }
 
     pub fn primary_pill_hover_bg(&self) -> Background {
-        Background::from(rgb(mix_rgb(self.accent, 0x000000, 0.10)))
+        let target = if self.is_dark { 0xFFFFFF } else { 0x000000 };
+        Background::from(rgb(mix_rgb(self.accent, target, 0.10)))
+    }
+
+    pub fn primary_pill_active_bg(&self) -> Background {
+        Background::from(rgb(mix_rgb(self.accent, 0x000000, 0.18)))
     }
 
     /// Light theme gets small soft neutral shadow; dark theme derives depth from surface steps + hairlines.
@@ -402,13 +527,13 @@ impl StudioTheme {
         } else {
             vec![
                 BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.045),
+                    color: hsla(0.0, 0.0, 0.0, 0.04),
                     offset: point(px(0.0), px(1.0)),
                     blur_radius: px(2.0),
                     spread_radius: px(0.0),
                 },
                 BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, 0.03),
+                    color: hsla(0.0, 0.0, 0.0, 0.025),
                     offset: point(px(0.0), px(4.0)),
                     blur_radius: px(10.0),
                     spread_radius: px(-2.0),
@@ -422,7 +547,7 @@ impl StudioTheme {
             Vec::new()
         } else {
             vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.08),
+                color: hsla(0.0, 0.0, 0.0, 0.07),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(2.0),
                 spread_radius: px(0.0),
@@ -431,8 +556,8 @@ impl StudioTheme {
     }
 
     pub fn float_shadows(&self) -> Vec<BoxShadow> {
-        let contact = if self.is_dark { 0.36 } else { 0.08 };
-        let ambient = if self.is_dark { 0.42 } else { 0.12 };
+        let contact = if self.is_dark { 0.34 } else { 0.07 };
+        let ambient = if self.is_dark { 0.40 } else { 0.11 };
         vec![
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, contact),
@@ -455,7 +580,7 @@ impl StudioTheme {
             Vec::new()
         } else {
             vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, 0.10),
+                color: hsla(0.0, 0.0, 0.0, 0.09),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(2.0),
                 spread_radius: px(0.0),
@@ -485,6 +610,74 @@ pub fn with_alpha(rgb_hex: u32, alpha: f32) -> Hsla {
     let mut color = Hsla::from(rgb(rgb_hex));
     color.a = alpha.clamp(0.0, 1.0);
     color
+}
+
+pub fn rgb_u32_to_rgba_u8(rgb_hex: u32) -> [u8; 4] {
+    [
+        ((rgb_hex >> 16) & 0xFF) as u8,
+        ((rgb_hex >> 8) & 0xFF) as u8,
+        (rgb_hex & 0xFF) as u8,
+        255,
+    ]
+}
+
+/// WCAG 2.1 linearized relative luminance in `[0.0, 1.0]`.
+pub fn wcag_relative_luminance(rgb_hex: u32) -> f32 {
+    fn channel(c: u32) -> f32 {
+        let s = (c & 0xFF) as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(rgb_hex >> 16) + 0.7152 * channel(rgb_hex >> 8) + 0.0722 * channel(rgb_hex)
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+pub fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let la = wcag_relative_luminance(a);
+    let lb = wcag_relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Selects crisp high-contrast dark ink or warm white foreground for any solid background.
+pub fn contrast_fg(bg_hex: u32) -> u32 {
+    const DARK_INK: u32 = 0x141619;
+    const LIGHT_INK: u32 = 0xFAFAFA;
+    if contrast_ratio(bg_hex, DARK_INK) >= contrast_ratio(bg_hex, LIGHT_INK) {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    }
+}
+
+/// Derives a secondary/muted ink color from `primary` toward `canvas` while enforcing
+/// `min_contrast` against all three structural surfaces (`canvas`, `surface`, and `sidebar`).
+fn derive_text_role(
+    primary: u32,
+    canvas: u32,
+    surface: u32,
+    sidebar: u32,
+    target_mix: f32,
+    min_contrast: f32,
+) -> u32 {
+    let mut t = target_mix.clamp(0.0, 0.60);
+    for _ in 0..24 {
+        let candidate = mix_rgb(primary, canvas, t);
+        if contrast_ratio(candidate, canvas) >= min_contrast
+            && contrast_ratio(candidate, surface) >= min_contrast
+            && contrast_ratio(candidate, sidebar) >= min_contrast
+        {
+            return candidate;
+        }
+        t = (t - 0.025).max(0.0);
+        if t == 0.0 {
+            break;
+        }
+    }
+    primary
 }
 
 #[cfg(target_os = "windows")]
@@ -607,20 +800,20 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-// Layered soft shadow lifts white floating bars off both light and dark screens without harsh outlines.
+/// Layered neutral shadow lifting floating bars off both light and dark screens without hue cast.
 pub fn float_shadows() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: hsla(0.61, 0.35, 0.10, 0.10),
+            color: hsla(0.0, 0.0, 0.0, 0.08),
             offset: point(px(0.0), px(2.0)),
             blur_radius: px(6.0),
             spread_radius: px(0.0),
         },
         BoxShadow {
-            color: hsla(0.61, 0.35, 0.10, 0.16),
+            color: hsla(0.0, 0.0, 0.0, 0.14),
             offset: point(px(0.0), px(10.0)),
             blur_radius: px(24.0),
-            spread_radius: px(-2.0),
+            spread_radius: px(-4.0),
         },
     ]
 }
@@ -637,18 +830,18 @@ pub struct BorderColor {
     pub b: u8,
 }
 
-/// Screen recording border: bright airy coral-rose matching Studio & floating pill.
+/// Screen recording border: calm coral-vermilion matching Studio & floating pill.
 pub const BORDER_RECORD: BorderColor = BorderColor {
-    r: 252,
-    g: 114,
-    b: 108,
+    r: 232,
+    g: 98,
+    b: 92,
 };
 
-/// Long screenshot border: bright luminous sky-aqua so both capture modes stay clearly distinct.
+/// Long screenshot border: crisp sky-cobalt so both capture modes stay clearly distinct.
 pub const BORDER_LONGSHOT: BorderColor = BorderColor {
-    r: 72,
-    g: 208,
-    b: 240,
+    r: 86,
+    g: 174,
+    b: 238,
 };
 
 impl BorderColor {
@@ -672,22 +865,27 @@ mod tests {
 
     #[test]
     fn parses_gtk_light_css_into_matching_palette() {
+        // Noctalia Tomorrow Light uses flat `#FFFFFF` window + `#E8E8E8` sidebar + `#4D4D4C` fg;
+        // anchoring preserves true card elevation (`bg_surface > bg_canvas > bg_sidebar`) & WCAG contrast.
         let css = r#"
-@define-color accent_color #4078f2;
-@define-color accent_fg_color #fafafa;
-@define-color destructive_bg_color #e45649;
-@define-color window_bg_color #fafafa;
-@define-color window_fg_color #383a42;
-@define-color sidebar_bg_color #f0f0f0;
+@define-color accent_color #4271ae;
+@define-color accent_fg_color #ffffff;
+@define-color destructive_bg_color #c82829;
+@define-color window_bg_color #ffffff;
+@define-color window_fg_color #4d4d4c;
+@define-color sidebar_bg_color #e8e8e8;
 "#;
         let theme = StudioTheme::from_gtk_css(css).expect("light theme parsed");
         assert!(!theme.is_dark);
-        assert_eq!(theme.bg_canvas, 0xFAFAFA);
-        assert_eq!(theme.bg_sidebar, 0xF0F0F0);
-        assert_eq!(theme.text_primary, 0x383A42);
-        assert_eq!(theme.accent, 0x4078F2);
-        assert_eq!(theme.danger, 0xE45649);
+        assert_eq!(theme.accent, 0x4271AE);
+        assert_eq!(theme.danger, 0xC82829);
+        assert_eq!(theme.bg_surface, 0xFFFFFF);
         assert!(theme.bg_surface > theme.bg_canvas);
+        assert!(theme.bg_canvas > theme.bg_sidebar);
+        for bg in [theme.bg_canvas, theme.bg_surface, theme.bg_sidebar] {
+            assert!(contrast_ratio(theme.text_secondary, bg) >= 7.0);
+            assert!(contrast_ratio(theme.text_muted, bg) >= 5.0);
+        }
     }
 
     #[test]
@@ -702,11 +900,48 @@ mod tests {
 "#;
         let theme = StudioTheme::from_gtk_css(css).expect("dark theme parsed");
         assert!(theme.is_dark);
-        assert_eq!(theme.bg_canvas, 0x2E3440);
-        assert_eq!(theme.bg_sidebar, 0x3B4252);
-        assert_eq!(theme.text_primary, 0xECEFF4);
         assert_eq!(theme.accent, 0x81A1C1);
-        assert_ne!(theme.bg_surface, theme.bg_canvas);
+        assert_eq!(theme.danger, 0xBF616A);
+        assert!(theme.bg_surface > theme.bg_canvas);
+        assert!(theme.bg_sidebar > theme.bg_canvas);
+        for bg in [theme.bg_canvas, theme.bg_surface, theme.bg_sidebar] {
+            assert!(contrast_ratio(theme.text_secondary, bg) >= 7.0);
+            assert!(contrast_ratio(theme.text_muted, bg) >= 5.0);
+        }
+    }
+
+    #[test]
+    fn default_light_and_dark_themes_enforce_wcag_contrast() {
+        for theme in [StudioTheme::default(), StudioTheme::dark_default()] {
+            for bg in [theme.bg_canvas, theme.bg_surface, theme.bg_sidebar] {
+                assert!(
+                    contrast_ratio(theme.text_primary, bg) >= 12.0,
+                    "primary text contrast too low"
+                );
+                assert!(
+                    contrast_ratio(theme.text_secondary, bg) >= 7.0,
+                    "secondary text contrast too low"
+                );
+                assert!(
+                    contrast_ratio(theme.text_muted, bg) >= 5.0,
+                    "muted text contrast too low: {}",
+                    contrast_ratio(theme.text_muted, bg)
+                );
+            }
+            assert!(
+                contrast_ratio(theme.accent, theme.accent_fg_safe()) >= 4.5,
+                "accent foreground contrast too low"
+            );
+            assert!(
+                contrast_ratio(theme.danger, contrast_fg(theme.danger)) >= 4.5,
+                "danger foreground contrast too low"
+            );
+        }
+        assert_eq!(contrast_fg(ACCENT_BLUE), 0xFAFAFA);
+        assert_eq!(contrast_fg(DARK_ACCENT_BLUE), 0x141619);
+        assert_eq!(inner_radius(R_TROUGH, 2.0), px(R_CONTROL));
+        assert_eq!(inner_radius(R_CARD, 4.0), px(R_CONTROL));
+        assert_eq!(inner_radius(R_CONTROL, 6.0), px(R_BADGE));
     }
 
     #[test]

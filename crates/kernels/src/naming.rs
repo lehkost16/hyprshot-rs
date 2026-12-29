@@ -135,12 +135,21 @@ fn sanitize_filename_stem(raw: &str) -> String {
         }
     }
     let trimmed = out.trim().trim_matches('.');
-    // Collapse dangling separators left by empty optional tokens like `_%a`.
-    let collapsed = trimmed
-        .replace("__", "_")
-        .replace("--", "-")
-        .trim_matches(['_', '-', ' '])
-        .to_string();
+    // Collapse dangling separators left by empty optional tokens like `_%a` or `___`.
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev_sep: Option<char> = None;
+    for ch in trimmed.chars() {
+        if matches!(ch, '_' | '-') {
+            if prev_sep != Some(ch) {
+                collapsed.push(ch);
+                prev_sep = Some(ch);
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = None;
+        }
+    }
+    let collapsed = collapsed.trim_matches(['_', '-', ' ']).to_string();
 
     if collapsed.len() <= MAX_STEM_BYTES {
         return collapsed;

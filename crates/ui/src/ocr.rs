@@ -348,7 +348,11 @@ pub(crate) fn download_preset_to_dir(
             continue;
         }
 
-        let part_path = dir.join(format!(".{filename}.part.{pid}"));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let part_path = dir.join(format!(".{filename}.part.{pid}.{seq}"));
+        let hdr_path = dir.join(format!(".{filename}.hdr.{pid}.{seq}"));
         let url = format!("{base}/{filename}");
         let mut cmd = Command::new("curl");
         #[cfg(target_os = "windows")]
@@ -365,13 +369,20 @@ pub(crate) fn download_preset_to_dir(
                 "15",
                 "--max-time",
                 "180",
-                "-o",
+                "-D",
             ])
+            .arg(&hdr_path)
+            .arg("-o")
             .arg(&part_path)
             .arg(&url)
             .stdin(Stdio::null())
             .output()
             .context("无法启动 curl 下载 OCR 模型")?;
+
+        let expected_len = fs::read_to_string(&hdr_path)
+            .ok()
+            .and_then(|raw| parse_last_content_length(&raw));
+        let _ = fs::remove_file(&hdr_path);
 
         if !output.status.success() {
             let _ = fs::remove_file(&part_path);
@@ -382,9 +393,19 @@ pub(crate) fn download_preset_to_dir(
         let size = fs::metadata(&part_path)
             .with_context(|| format!("无法校验已下载文件: {}", part_path.display()))?
             .len();
-        if size < min_bytes {
+        if size == 0 || size < min_bytes {
             let _ = fs::remove_file(&part_path);
             anyhow::bail!("下载的模型文件过小 ({size} B): {filename}");
+        }
+        if let Some(expected) = expected_len
+            && expected > 0
+            && size != expected
+        {
+            let _ = fs::remove_file(&part_path);
+            anyhow::bail!("下载的模型文件不完整 ({size}/{expected} B): {filename}");
+        }
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&part_path) {
+            let _ = f.sync_all();
         }
 
         fs::rename(&part_path, &final_path).with_context(|| {
@@ -1027,6 +1048,19 @@ fn translate_via_mymemory(text: &str, target: &'static str) -> Result<TranslateR
     })
 }
 
+fn parse_last_content_length(headers: &str) -> Option<u64> {
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<u64>().ok())
+                .flatten()
+        })
+        .next_back()
+}
+
 fn parse_mymemory_translate_json(raw: &str) -> Result<String> {
     let json: Value = serde_json::from_str(raw).context("解析备用翻译响应失败")?;
     let status = json
@@ -1040,6 +1074,20 @@ fn parse_mymemory_translate_json(raw: &str) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .context("备用译文为空")?;
+    // MyMemory returns quota/validation errors inside translatedText even with HTTP/status 200.
+    let upper = translated.to_ascii_uppercase();
+    for marker in [
+        "MYMEMORY WARNING",
+        "QUERY LENGTH LIMIT",
+        "PLEASE SELECT TWO DISTINCT LANGUAGES",
+        "INVALID SOURCE LANGUAGE",
+        "INVALID TARGET LANGUAGE",
+        "YOU USED ALL AVAILABLE FREE TRANSLATIONS",
+    ] {
+        if upper.contains(marker) {
+            anyhow::bail!("备用翻译接口返回错误: {translated}");
+        }
+    }
     Ok(translated.to_string())
 }
 
@@ -1270,6 +1318,18 @@ mod tests {
             "Hello world"
         );
         assert!(parse_mymemory_translate_json(r#"{"responseStatus":403}"#).is_err());
+        assert!(
+            parse_mymemory_translate_json(
+                r#"{"responseStatus":200,"responseData":{"translatedText":"MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mymemory_translate_json(
+                r#"{"responseStatus":200,"responseData":{"translatedText":"QUERY LENGTH LIMIT EXCEEDED. MAX ALLOWED QUERY : 500 CHARS"}}"#
+            )
+            .is_err()
+        );
 
         let parts = split_text_for_chunked_translation("line1\nline2\nline3", 8);
         assert_eq!(parts, vec!["line1", "line2", "line3"]);

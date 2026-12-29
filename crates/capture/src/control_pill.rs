@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const PILL_WIDTH: f32 = 224.0;
-pub const LONGSHOT_PILL_WIDTH: f32 = 264.0;
+pub const PILL_WIDTH: f32 = 228.0;
+pub const LONGSHOT_PILL_WIDTH: f32 = 268.0;
 pub const PILL_HEIGHT: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,42 +37,38 @@ impl LiveTelemetry {
     }
 }
 
-fn state_file_recorder_alive(state_file: &std::path::Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(state_file) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return true;
-    };
+fn state_file_recorder_alive(state_file: &std::path::Path) -> Result<bool, &'static str> {
+    let raw = std::fs::read_to_string(state_file).map_err(|_| "missing")?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| "invalid_json")?;
     let Some(pid) = val
         .get("session")
         .and_then(|s| s.get("recorder"))
         .and_then(|r| r.get("pid"))
         .and_then(|p| p.as_u64())
     else {
-        return true;
+        return Err("missing_pid");
     };
     #[cfg(target_os = "linux")]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        Ok(std::path::Path::new(&format!("/proc/{pid}")).exists())
     }
     #[cfg(target_os = "macos")]
     {
         let Ok(pid_i32) = i32::try_from(pid) else {
-            return false;
+            return Ok(false);
         };
         let rc = unsafe { libc::kill(pid_i32, 0) };
-        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        Ok(rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
     }
     #[cfg(target_os = "windows")]
     {
         let _ = pid;
-        state_file.exists()
+        Ok(state_file.exists())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = pid;
-        true
+        Ok(true)
     }
 }
 
@@ -124,7 +120,7 @@ pub fn run_control_pill(options: ControlPillOptions) -> Result<()> {
             gpui::point(px(margin_x as f32), px(margin_y as f32)),
             size(px(surface_w), px(surface_h)),
         );
-        let _ = cx.open_window(
+        let open_res = cx.open_window(
             WindowOptions {
                 display_id,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -150,6 +146,10 @@ pub fn run_control_pill(options: ControlPillOptions) -> Result<()> {
                 cx.new(|cx| ControlPillView::new(cx, options))
             },
         );
+        if let Err(err) = open_res {
+            eprintln!("slate control_pill: failed to open window: {err}");
+            std::process::exit(1);
+        }
     });
     Ok(())
 }
@@ -178,6 +178,7 @@ impl ControlPillView {
         let status_file = options.status_file;
         cx.spawn(async move |this, cx| {
             let mut ticks: u32 = 0;
+            let mut invalid_state_reads: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(250))
@@ -187,21 +188,44 @@ impl ControlPillView {
                 let stf = status_file.clone();
                 let check_gone = ticks > 8;
                 // Keep all filesystem and /proc probes off the GPUI UI thread.
-                let (session_gone, next_telemetry) = cx
+                let (state_probe, next_telemetry) = cx
                     .background_executor()
                     .spawn(async move {
-                        let gone = if check_gone {
-                            !sf.exists() || !state_file_recorder_alive(&sf)
+                        let probe = if check_gone {
+                            if !sf.exists() {
+                                Err("missing")
+                            } else {
+                                state_file_recorder_alive(&sf)
+                            }
                         } else {
-                            false
+                            Ok(true)
                         };
                         let telemetry = stf
                             .as_ref()
                             .and_then(|p| std::fs::read_to_string(p).ok())
                             .and_then(|s| serde_json::from_str::<LiveTelemetry>(&s).ok());
-                        (gone, telemetry)
+                        (probe, telemetry)
                     })
                     .await;
+                let session_gone = match state_probe {
+                    Ok(true) => {
+                        invalid_state_reads = 0;
+                        false
+                    }
+                    Ok(false) => true,
+                    Err("missing") => true,
+                    Err(reason) => {
+                        invalid_state_reads = invalid_state_reads.saturating_add(1);
+                        if invalid_state_reads >= 3 {
+                            eprintln!(
+                                "slate control_pill: state file {reason} for {invalid_state_reads} consecutive reads; exiting"
+                            );
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
                 let keep_going = this
                     .update(cx, |view, cx| {
                         if session_gone {
@@ -211,9 +235,7 @@ impl ControlPillView {
                         if ticks.is_multiple_of(2) {
                             view.pulse_on = !view.pulse_on;
                         }
-                        if next_telemetry.is_some() {
-                            view.telemetry = next_telemetry;
-                        }
+                        view.telemetry = next_telemetry;
                         cx.notify();
                         true
                     })
@@ -227,7 +249,7 @@ impl ControlPillView {
 
         Self {
             focus_handle: cx.focus_handle(),
-            theme: StudioTheme::detect(),
+            theme: StudioTheme::detect_with_ui_scale(),
             kind: options.kind,
             started_at: Instant::now(),
             pulse_on: true,
@@ -281,66 +303,63 @@ impl Render for ControlPillView {
             .then(|| {
                 self.telemetry.as_ref().and_then(|tm| {
                     (tm.stitched_px > 0).then(|| {
-                        let arrow = match tm.axis.as_str() {
-                            "horizontal" => "↔",
-                            "vertical" => "↕",
-                            _ => "·",
+                        let icon = if tm.axis.as_str() == "horizontal" {
+                            "horizontal.svg"
+                        } else {
+                            "capture-longshot.svg"
                         };
-                        format!("{arrow}{}px", tm.stitched_px)
+                        (icon, format!("{}px", tm.stitched_px))
                     })
                 })
             })
             .flatten();
         let indicator_accent = if slow_or_lost { t.amber } else { base_accent };
 
-        let stop_bg = theme::with_alpha(base_accent, if t.is_dark { 0.20 } else { 0.11 });
-        let stop_hover = theme::with_alpha(base_accent, if t.is_dark { 0.30 } else { 0.18 });
-        let stop_active = theme::with_alpha(base_accent, if t.is_dark { 0.38 } else { 0.25 });
-        let cancel_hover = theme::with_alpha(t.danger, if t.is_dark { 0.20 } else { 0.11 });
-        let cancel_active = theme::with_alpha(t.danger, if t.is_dark { 0.30 } else { 0.18 });
+        let stop_bg = theme::with_alpha(base_accent, if t.is_dark { 0.18 } else { 0.10 });
+        let stop_hover = theme::with_alpha(base_accent, if t.is_dark { 0.28 } else { 0.16 });
+        let stop_active = theme::with_alpha(base_accent, if t.is_dark { 0.36 } else { 0.24 });
+        let cancel_hover = theme::with_alpha(t.danger, if t.is_dark { 0.18 } else { 0.10 });
+        let cancel_active = theme::with_alpha(t.danger, if t.is_dark { 0.28 } else { 0.16 });
         let drag_hover = t.ctl_fill();
-        let hairline = t.hairline();
+        let hairline = t.border_subtle();
         let dot_color = if self.pulse_on {
             rgb(indicator_accent)
         } else {
-            rgba((indicator_accent << 8) | 0x4D)
+            rgba((indicator_accent << 8) | 0x6E)
         };
         let border_col = if slow_or_lost {
             theme::with_alpha(t.amber, 0.55)
         } else {
             t.float_border()
         };
-        let grip_dot = theme::with_alpha(t.text_muted, 0.45);
+        let grip_dot = theme::with_alpha(t.text_muted, 0.55);
 
-        // Avoid outer drop shadows on tight transparent layer surfaces; Wayland clips
-        // wide Gaussian blurs at the surface rect, creating a semi-blurred box mask.
-        // Inset all hoverable inner pills concentrically (R=20, r=14, 1px border + 5px pad)
-        // because GPUI `overflow_hidden` clips to a rectangle rather than `border_radius`.
-        let pill_bg = if t.is_dark { 0x16171C } else { t.bg_surface };
+        // Omit outer drop shadow on tight transparent Wayland roots; match inner radii
+        // concentrically (`R_CARD = 12`, 4px inset -> `R_CONTROL = 8`) since GPUI clips rectangularly.
         div()
             .size_full()
-            .rounded_full()
-            .bg(rgb(pill_bg))
+            .rounded(px(theme::R_CARD))
+            .bg(rgb(t.bg_surface))
             .border_1()
             .border_color(border_col)
-            .p(px(5.0))
+            .p(px(3.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(theme::SPACE_1))
             // Draggable status strip so repositioning never triggers an accidental stop.
             .child(
                 div()
                     .id("pill-drag-area")
                     .flex_1()
                     .min_w_0()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded_full()
+                    .h(px(32.0))
+                    .px(px(theme::SPACE_2))
+                    .rounded(px(theme::R_CONTROL))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(theme::SPACE_2))
                     .cursor_grab()
                     .hover(move |s| s.bg(drag_hover))
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -348,7 +367,6 @@ impl Render for ControlPillView {
                     })
                     .child(
                         div()
-                            .mr(px(2.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -374,48 +392,67 @@ impl Render for ControlPillView {
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_family(t.mono_font())
+                            .text_size(px(12.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(rgb(t.text_primary))
                             .whitespace_nowrap()
                             .child(timer_text),
                     )
-                    .when_some(progress_badge, |row, badge| {
+                    .when_some(progress_badge, |row, (axis_icon, badge)| {
+                        let badge_fg = if slow_or_lost {
+                            t.amber
+                        } else {
+                            t.text_secondary
+                        };
                         row.child(
                             div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(if slow_or_lost {
-                                    t.amber
-                                } else {
-                                    t.text_secondary
-                                }))
-                                .whitespace_nowrap()
-                                .child(badge),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .flex_shrink_0()
+                                .child(
+                                    svg()
+                                        .path(axis_icon)
+                                        .size(px(12.0))
+                                        .text_color(rgb(badge_fg)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(t.mono_font())
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(badge_fg))
+                                        .whitespace_nowrap()
+                                        .child(badge),
+                                ),
                         )
                     }),
             )
             .child(div().w(px(1.0)).h(px(16.0)).bg(hairline).flex_shrink_0())
-            // Unified finish + discard actions nested concentrically inside the right cap.
+            // Unified finish + discard actions nested concentrically (`R_CONTROL = 8`).
             .child(
                 div()
-                    .h(px(28.0))
+                    .h(px(32.0))
                     .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(theme::SPACE_1))
                     .child(
                         div()
                             .id("pill-stop-trigger")
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded_full()
+                            .h(px(32.0))
+                            .w(px(64.0))
+                            .px(px(theme::SPACE_2))
+                            .rounded(px(theme::R_CONTROL))
                             .bg(stop_bg)
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .justify_center()
+                            .gap(px(theme::SPACE_1))
                             .cursor_pointer()
                             .hover(move |s| s.bg(stop_hover))
                             .active(move |s| s.bg(stop_active))
@@ -432,7 +469,7 @@ impl Render for ControlPillView {
                             .child(
                                 svg()
                                     .path("stop.svg")
-                                    .size(px(10.0))
+                                    .size(px(12.0))
                                     .text_color(rgb(base_accent)),
                             )
                             .child(
@@ -447,8 +484,8 @@ impl Render for ControlPillView {
                     .child(
                         div()
                             .id("pill-cancel-trigger")
-                            .size(px(28.0))
-                            .rounded_full()
+                            .size(px(32.0))
+                            .rounded(px(theme::R_CONTROL))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -469,7 +506,7 @@ impl Render for ControlPillView {
                             .child(
                                 svg()
                                     .path("close.svg")
-                                    .size(px(14.0))
+                                    .size(px(16.0))
                                     .text_color(rgb(t.text_secondary)),
                             ),
                     ),

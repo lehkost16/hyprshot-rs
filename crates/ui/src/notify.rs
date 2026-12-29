@@ -70,9 +70,13 @@ pub fn spawn_url_notification(summary: &str, body: &str, url: &str, timeout_ms: 
     }
 }
 
-/// Runs inside the detached `slate notify-wait` helper process for URL actions.
+/// Runs inside the isolated detached `slate notify-wait` helper process for URL actions only.
 #[cfg(target_os = "linux")]
 pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u32) {
+    if !crate::qr::is_http_url(url) {
+        eprintln!("slate notify: refused to open non-HTTP URL");
+        return;
+    }
     let effective_timeout = timeout_ms.max(6000);
     let Ok(handle) = Notification::new()
         .appname("Slate")
@@ -93,9 +97,9 @@ pub fn wait_url_notification(summary: &str, body: &str, url: &str, timeout_ms: u
     });
 
     handle.wait_for_action(|action| {
-        if action == "open" {
+        if action == "open" && crate::qr::is_http_url(url) {
             let _ = Command::new("xdg-open")
-                .arg(url)
+                .arg(url.trim())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

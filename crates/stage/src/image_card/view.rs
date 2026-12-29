@@ -28,15 +28,15 @@ use slate_ui::renderer::{
     render_annotation_selection_with_style, render_composed_image, rgba_to_render_image,
 };
 use slate_ui::ui::annotation_bar::{
-    bar_divider, color_swatch, delete_action_pill, primary_tool_btn, segmented_chip_toggle,
-    size_dot_btn, sub_icon_toggle, tool_identity_pill, variant_trough,
+    bar_divider, color_swatch, delete_action_pill, segmented_chip_toggle, size_dot_btn,
+    sub_icon_toggle, tool_identity_pill, variant_trough,
 };
 use slate_ui::ui::layout::{
     BEAUTIFY_INSPECTOR_WIDTH, DockLayout, dock_layout_with_inspector, selection_toolbar_width,
 };
 use slate_ui::ui::primitives::{
-    PillTone, hairline_divider, inspector_section_label, segmented_pill, segmented_trough,
-    studio_pill_button,
+    ButtonSize, ButtonVariant, hairline_divider, inspector_section_label, segmented_item,
+    segmented_trough, studio_button,
 };
 use slate_ui::ui::text_input::{TextEditor, TextEditorEvent};
 use slate_ui::ui::theme::{self, StudioTheme};
@@ -164,8 +164,13 @@ impl EditorView {
         let marker_straight_mode = preferences.marker_pen_straight_mode;
 
         let (initial_width, initial_color) = resolve_tool_defaults(default_tool, &tool_state);
+        let theme = StudioTheme::detect_with_ui_scale();
 
-        let text_editor = cx.new(TextEditor::new);
+        let text_editor = cx.new(|cx| {
+            let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
+            ed
+        });
         cx.subscribe(
             &text_editor,
             |this: &mut EditorView, _, event: &TextEditorEvent, cx| match event {
@@ -189,7 +194,7 @@ impl EditorView {
             redo_stack: Vec::new(),
             current_drawing: None,
 
-            theme: StudioTheme::detect(),
+            theme,
             // Default to drag/move mode on open; keep `tool_groups` initialized from preferences.
             active_tool: None,
             tool_groups,
@@ -481,8 +486,8 @@ impl EditorView {
         slate_ui::window_ext::set_click_through(window, self.click_through_locked);
         if self.click_through_locked {
             let dock = self.current_dock();
-            // Keep only the top-right 28x28 unlock badge interactive; the entire image passes clicks through.
-            let rx = (dock.window_width - 36.0).max(0.0);
+            // Keep only the top-right 28x28 unlock badge interactive; anchored to image width.
+            let rx = (dock.image_width - 36.0).max(0.0);
             let unlock_rect = Bounds::new(point(px(rx), px(8.0)), size(px(28.0), px(28.0)));
             slate_ui::window_ext::set_input_region(window, Some(&[unlock_rect]));
         } else {
@@ -1010,9 +1015,9 @@ impl EditorView {
             crate::shell::spawn_self_detached(["pin", "--text", &text])
         };
         if launched {
-            self.show_status("已转为便贴卡", false, cx);
+            self.show_status("已转为工作便贴", false, cx);
         } else {
-            self.show_status("打开便贴卡失败", true, cx);
+            self.show_status("打开工作便贴失败", true, cx);
         }
     }
 
@@ -1246,7 +1251,7 @@ impl EditorView {
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("已保存");
-                    self.show_status(format!("已存入画廊 {name}"), false, cx);
+                    self.show_status(format!("已存入舞台 {name}"), false, cx);
                 }
             }
             Err(err) => {
@@ -1258,6 +1263,7 @@ impl EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(self.theme.rem_size_px()));
         let live_scale = window.scale_factor();
         if live_scale.is_finite() && live_scale > 0.25 {
             match self.last_window_scale {
@@ -2075,7 +2081,7 @@ impl Render for EditorView {
                     (
                         theme::with_alpha(t.danger, 0.94),
                         rgb(t.danger).into(),
-                        0xFFFFFF,
+                        theme::contrast_fg(t.danger),
                     )
                 } else {
                     (t.float_surface(), t.float_border(), t.text_primary)
@@ -2085,12 +2091,12 @@ impl Render for EditorView {
                 parent.child(
                     div()
                         .absolute()
-                        .left(px(10.0))
-                        .top(px(10.0))
-                        .max_w(px((img_w - 130.0).max(200.0)))
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
+                        .left(px(8.0))
+                        .top(px(8.0))
+                        .max_w(px((dock.image_width - 140.0).max(200.0)))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(theme::R_CONTROL))
                         .bg(bg)
                         .border_1()
                         .border_color(border)
@@ -2098,22 +2104,23 @@ impl Render for EditorView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .text_xs()
+                        .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(fg))
                         .child(msg.clone())
                         .when_some(
                             show_convert.then_some(ocr_note_text).flatten(),
                             |row, text| {
+                                let cta_fg = t.accent_fg_safe();
                                 row.child(
                                     div()
                                         .id("ocr-banner-to-note")
-                                        .px(px(7.0))
+                                        .px(px(8.0))
                                         .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .rounded(px(theme::R_BADGE))
                                         .bg(t.primary_pill_bg())
-                                        .text_color(rgb(0xffffff))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(cta_fg))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .whitespace_nowrap()
                                         .cursor_pointer()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2123,13 +2130,13 @@ impl Render for EditorView {
                                             cx.stop_propagation();
                                             this.convert_text_to_note_card(text.clone(), cx);
                                         }))
-                                        .child("转为便贴卡"),
+                                        .child("转为工作便贴"),
                                 )
                             },
                         ),
                 )
             })
-            // Live inline text input overlay (WYSIWYG pixel-locked adaptive glass frame)
+            // Live inline text input overlay (WYSIWYG pixel-locked adaptive frame)
             .when(self.is_text_typing, |parent| {
                 let x = (self.text_origin.x + card_x as f32) * eff;
                 let y = (self.text_origin.y + card_y as f32) * eff;
@@ -2138,9 +2145,9 @@ impl Render for EditorView {
                     + 0.587 * text_col[1] as f32
                     + 0.114 * text_col[2] as f32;
                 let inline_bg = if luma > 165.0 {
-                    rgba(0x0F172A5C)
+                    rgba(0x1617197A)
                 } else {
-                    rgba(0xFFFFFF44)
+                    rgba(0xFFFFFF66)
                 };
                 // Offset by border (1px) + padding (4px / 2px) so text stays pixel-locked on Enter.
                 parent.child(
@@ -2151,15 +2158,15 @@ impl Render for EditorView {
                         .top(px(y - 3.0))
                         .px(px(4.0))
                         .py(px(2.0))
-                        .rounded(px(6.0))
+                        .rounded(px(theme::R_BADGE))
                         .bg(inline_bg)
                         .border_1()
-                        .border_color(theme::with_alpha(t.accent, 0.85))
+                        .border_color(t.focus_ring())
                         .shadow(t.raised_pill_shadows())
                         .child(self.text_editor.clone()),
                 )
             })
-            // Secondary Attribute Bar (tool attributes, selected-object actions, or beautify presets)
+            // Secondary Attribute Bar (tool attributes, selected-object actions, or combine bar)
             .when(dock.secondary_visible && has_tool_attrs, |parent| {
                 let tool_badge = match active_tool {
                     Some(ToolKind::Arrow) => (self.tool_groups.arrow_style.label(), "2"),
@@ -2179,11 +2186,11 @@ impl Render for EditorView {
                         .items_center()
                         .justify_center()
                         .gap(px(8.0))
-                        .px(px(10.0))
+                        .px(px(12.0))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
-                        .rounded(px(10.0))
+                        .rounded(px(theme::R_TROUGH))
                         .shadow(t.card_shadows())
                         // Active tool label & keycap shortcut
                         .child(tool_identity_pill(t, tool_badge.0, tool_badge.1))
@@ -2192,32 +2199,50 @@ impl Render for EditorView {
                         .when(show_shape_switch, |p| {
                             p.child(
                                 variant_trough(t)
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-rect",
                                         t,
-                                        "draw-rectangle.svg",
-                                        active_tool == Some(ToolKind::Rectangle),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Rectangle, window);
-                                            cx.notify();
-                                        }),
+                                        "矩形",
+                                        Some("R"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-rectangle.svg",
+                                            active_tool == Some(ToolKind::Rectangle),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Rectangle, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-ellipse",
                                         t,
-                                        "draw-ellipse.svg",
-                                        active_tool == Some(ToolKind::Ellipse),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Ellipse, window);
-                                            cx.notify();
-                                        }),
+                                        "椭圆",
+                                        Some("O"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-ellipse.svg",
+                                            active_tool == Some(ToolKind::Ellipse),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Ellipse, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-spotlight",
                                         t,
-                                        "spotlight.svg",
-                                        active_tool == Some(ToolKind::Spotlight),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Spotlight, window);
-                                            cx.notify();
-                                        }),
+                                        "聚光灯",
+                                        None,
+                                        sub_icon_toggle(
+                                            t,
+                                            "spotlight.svg",
+                                            active_tool == Some(ToolKind::Spotlight),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Spotlight, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )),
                             )
                         })
@@ -2226,59 +2251,89 @@ impl Render for EditorView {
                             let arrow_style = self.tool_groups.arrow_style;
                             p.child(
                                 variant_trough(t)
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-arrow",
                                         t,
-                                        "draw-arrow.svg",
-                                        active_tool == Some(ToolKind::Arrow)
-                                            && arrow_style != ArrowStyle::Curved,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.tool_groups.arrow_style = ArrowStyle::Standard;
-                                            this.switch_tool_variant(ToolKind::Arrow, window);
-                                            cx.notify();
-                                        }),
+                                        "直箭",
+                                        Some("A"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-arrow.svg",
+                                            active_tool == Some(ToolKind::Arrow)
+                                                && arrow_style != ArrowStyle::Curved,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.tool_groups.arrow_style = ArrowStyle::Standard;
+                                                this.switch_tool_variant(ToolKind::Arrow, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-arrow-curved",
                                         t,
-                                        "arrow-curved.svg",
-                                        active_tool == Some(ToolKind::Arrow)
-                                            && arrow_style == ArrowStyle::Curved,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.tool_groups.arrow_style = ArrowStyle::Curved;
-                                            this.switch_tool_variant(ToolKind::Arrow, window);
-                                            cx.notify();
-                                        }),
+                                        "弯箭",
+                                        None,
+                                        sub_icon_toggle(
+                                            t,
+                                            "arrow-curved.svg",
+                                            active_tool == Some(ToolKind::Arrow)
+                                                && arrow_style == ArrowStyle::Curved,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.tool_groups.arrow_style = ArrowStyle::Curved;
+                                                this.switch_tool_variant(ToolKind::Arrow, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-line",
                                         t,
-                                        "draw-line.svg",
-                                        active_tool == Some(ToolKind::Line),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Line, window);
-                                            cx.notify();
-                                        }),
+                                        "直线",
+                                        Some("L"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-line.svg",
+                                            active_tool == Some(ToolKind::Line),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Line, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )),
                             )
                         })
                         .when(show_pen_switch, |p| {
                             p.child(
                                 variant_trough(t)
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-freehand",
                                         t,
-                                        "draw-freehand.svg",
-                                        active_tool == Some(ToolKind::Freehand),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Freehand, window);
-                                            cx.notify();
-                                        }),
+                                        "画笔",
+                                        Some("P"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-freehand.svg",
+                                            active_tool == Some(ToolKind::Freehand),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Freehand, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ))
-                                    .child(sub_icon_toggle(
+                                    .child(tip_wrap(
+                                        "tip-sub-highlight",
                                         t,
-                                        "draw-highlight.svg",
-                                        active_tool == Some(ToolKind::Highlight),
-                                        cx.listener(|this, _, window, cx| {
-                                            this.switch_tool_variant(ToolKind::Highlight, window);
-                                            cx.notify();
-                                        }),
+                                        "高亮笔",
+                                        Some("H"),
+                                        sub_icon_toggle(
+                                            t,
+                                            "draw-highlight.svg",
+                                            active_tool == Some(ToolKind::Highlight),
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_tool_variant(ToolKind::Highlight, window);
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )),
                             )
                         })
@@ -2290,25 +2345,32 @@ impl Render for EditorView {
                         // Text-only 3-step visual font size dots (S / M / L)
                         .when_some(size_spec, |p, spec| {
                             let dot_sizes = [6.0f32, 9.5, 13.5];
+                            let labels = ["小字号", "中字号", "大字号"];
                             let nearest_idx = spec.nearest_preset_index(stroke_width);
                             p.child(variant_trough(t).children(
                                 spec.presets.into_iter().zip(dot_sizes).enumerate().map(
                                     |(idx, (w_val, dot_px))| {
-                                        size_dot_btn(
+                                        tip_wrap(
+                                            ("tip-size", idx),
                                             t,
-                                            dot_px,
-                                            nearest_idx == idx,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.stroke_width = w_val;
-                                                this.save_active_tool_settings();
-                                                if this.is_text_typing {
-                                                    let zm = this.zoom;
-                                                    this.text_editor.update(cx, |ed, _| {
-                                                        ed.font_size = w_val * zm
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }),
+                                            labels[idx.min(2)],
+                                            Some("[ / ]"),
+                                            size_dot_btn(
+                                                t,
+                                                dot_px,
+                                                nearest_idx == idx,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.stroke_width = w_val;
+                                                    this.save_active_tool_settings();
+                                                    if this.is_text_typing {
+                                                        let zm = this.zoom;
+                                                        this.text_editor.update(cx, |ed, _| {
+                                                            ed.font_size = w_val * zm
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
                                     },
                                 ),
@@ -2319,7 +2381,7 @@ impl Render for EditorView {
                         })
                         // Curated 6-color concentric high-contrast swatches
                         .when(show_palette, |p| {
-                            p.child(div().flex().items_center().gap(px(3.0)).children(
+                            p.child(div().flex().items_center().gap(px(4.0)).children(
                                 PALETTE.iter().map(|&c| {
                                     color_swatch(
                                         t,
@@ -2373,15 +2435,15 @@ impl Render for EditorView {
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(7.0))
-                        .px(px(10.0))
+                        .gap(px(8.0))
+                        .px(px(12.0))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
-                        .rounded(px(10.0))
+                        .rounded(px(theme::R_TROUGH))
                         .shadow(t.card_shadows())
                         .when_some(selected_color, |row, sel_c| {
-                            row.child(div().flex().items_center().gap(px(3.0)).children(
+                            row.child(div().flex().items_center().gap(px(4.0)).children(
                                 PALETTE.iter().map(|&c| {
                                     color_swatch(
                                         t,
@@ -2425,7 +2487,7 @@ impl Render for EditorView {
                             |row| {
                                 row.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.0))
                                         .text_color(rgb(t.text_secondary))
                                         .whitespace_nowrap()
                                         .child("拖拽角点缩放 · 方向键微调"),
@@ -2433,13 +2495,19 @@ impl Render for EditorView {
                                 .child(bar_divider(t, 18.0))
                             },
                         )
-                        .child(delete_action_pill(
+                        .child(tip_wrap(
+                            "tip-sel-delete",
                             t,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.delete_selected_annotation(window);
-                                cx.notify();
-                            }),
+                            "删除选中标注",
+                            Some("Delete"),
+                            delete_action_pill(
+                                t,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_selected_annotation(window);
+                                    cx.notify();
+                                }),
+                            ),
                         )),
                 )
             })
@@ -2456,31 +2524,44 @@ impl Render for EditorView {
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .gap(px(6.0))
-                        .px(px(10.0))
+                        .gap(px(4.0))
+                        .px(px(12.0))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
-                        .rounded(px(10.0))
+                        .rounded(px(theme::R_TROUGH))
                         .shadow(t.card_shadows())
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(rgb(t.text_primary))
+                                .whitespace_nowrap()
                                 .child("拼图"),
                         )
                         .child(bar_divider(t, 18.0))
                         .children(
                             [
-                                (CombineSide::Right, "选图→右"),
-                                (CombineSide::Bottom, "选图→下"),
+                                (
+                                    "combine-file-r",
+                                    CombineSide::Right,
+                                    "文件向右",
+                                    "选择本地图片拼接到右侧",
+                                ),
+                                (
+                                    "combine-file-b",
+                                    CombineSide::Bottom,
+                                    "文件向下",
+                                    "选择本地图片拼接到底部",
+                                ),
                             ]
                             .into_iter()
-                            .map(|(side, lbl)| {
+                            .map(|(id, side, lbl, tip)| {
                                 studio_chip(
+                                    id,
                                     t,
                                     lbl,
+                                    tip,
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -2492,8 +2573,10 @@ impl Render for EditorView {
                         )
                         .child(bar_divider(t, 18.0))
                         .child(studio_chip(
+                            "combine-clip-r",
                             t,
-                            "剪贴板→右",
+                            "剪贴板向右",
+                            "粘贴剪贴板图片到右侧",
                             true,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -2502,8 +2585,10 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(studio_chip(
+                            "combine-clip-b",
                             t,
-                            "剪贴板→下",
+                            "剪贴板向下",
+                            "粘贴剪贴板图片到底部",
                             true,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -2513,13 +2598,23 @@ impl Render for EditorView {
                         )),
                 )
             })
-            // Cap-Style Right-Side Beautify Studio Inspector Panel
+            // Right-Side Beautify Inspector Panel
             .when(dock.inspector_visible, |parent| {
                 let cfg = self.beautify_config;
                 let close_hover = t.ctl_hover();
                 let close_active = t.ctl_active();
                 let preset_rows: Vec<&[BeautifyPreset]> = BeautifyPreset::ALL.chunks(2).collect();
                 let aspect_rows: Vec<&[BeautifyAspect]> = BeautifyAspect::ALL.chunks(3).collect();
+                let copy_tip = if self.preferences.exit_after_copy {
+                    "复制成图并关闭"
+                } else {
+                    "复制成图到剪贴板"
+                };
+                let save_tip = if self.preferences.exit_after_save {
+                    "保存到舞台并关闭"
+                } else {
+                    "保存到舞台"
+                };
                 parent.child(
                     div()
                         .block_mouse_except_scroll()
@@ -2529,7 +2624,7 @@ impl Render for EditorView {
                         .w(px(dock.inspector_width))
                         .h(px(dock.inspector_height))
                         .p(px(16.0))
-                        .rounded(px(12.0))
+                        .rounded(px(theme::R_CARD))
                         .bg(rgb(t.bg_surface))
                         .border_1()
                         .border_color(t.float_border())
@@ -2541,9 +2636,10 @@ impl Render for EditorView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // Quiet Inspector Header (no decorative sparkle beside title)
+                        // Quiet Inspector Header
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2562,16 +2658,18 @@ impl Render for EditorView {
                                         .child(
                                             div()
                                                 .id("beautify-reset")
-                                                .h(px(24.0))
-                                                .px(px(8.0))
-                                                .rounded(px(6.0))
+                                                .size(px(28.0))
+                                                .rounded(px(theme::R_CONTROL))
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(t.text_secondary))
+                                                .justify_center()
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(close_hover))
                                                 .active(move |s| s.bg(close_active))
+                                                .tooltip(crate::shell::card_tooltip(
+                                                    t,
+                                                    "重置美化参数",
+                                                ))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.beautify_config =
                                                         BeautifyConfig::from_preset(
@@ -2581,19 +2679,28 @@ impl Render for EditorView {
                                                     this.sync_window_size(window);
                                                     cx.notify();
                                                 }))
-                                                .child("重置"),
+                                                .child(
+                                                    svg()
+                                                        .path("refresh.svg")
+                                                        .size(px(16.0))
+                                                        .text_color(rgb(t.text_secondary)),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .id("beautify-close")
-                                                .size(px(24.0))
-                                                .rounded(px(6.0))
+                                                .size(px(28.0))
+                                                .rounded(px(theme::R_CONTROL))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(close_hover))
                                                 .active(move |s| s.bg(close_active))
+                                                .tooltip(crate::shell::card_tooltip(
+                                                    t,
+                                                    "关闭美化面板",
+                                                ))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.beautify_enabled = false;
                                                     this.cache_dirty = true;
@@ -2603,405 +2710,511 @@ impl Render for EditorView {
                                                 .child(
                                                     svg()
                                                         .path("close.svg")
-                                                        .size(px(14.0))
+                                                        .size(px(16.0))
                                                         .text_color(rgb(t.text_secondary)),
                                                 ),
                                         ),
                                 ),
                         )
                         .child(hairline_divider(t))
-                        // Section 1: 2x2 Visual Gradient Swatches
                         .child(
                             div()
+                                .id("beautify-inspector-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
-                                .child(inspector_section_label(t, "背景风格"))
-                                .children(preset_rows.into_iter().enumerate().map(
-                                    |(row_i, chunk)| {
-                                        div().w_full().flex().gap(px(7.0)).children(
-                                            chunk.iter().enumerate().map(|(col_i, &preset)| {
-                                                let selected = preset == cfg.preset;
-                                                let (c0, c1) = preset.gradient_preview_rgb();
-                                                let grad = linear_gradient(
-                                                    135.0,
-                                                    linear_color_stop(Hsla::from(rgb(c0)), 0.0),
-                                                    linear_color_stop(Hsla::from(rgb(c1)), 1.0),
-                                                );
-                                                let hover_b = t.hairline_strong();
-                                                div()
-                                                    .id(("beautify-preset", row_i * 2 + col_i))
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .p(px(4.0))
-                                                    .rounded(px(8.5))
-                                                    .bg(if selected {
-                                                        theme::with_alpha(t.accent, 0.12)
-                                                    } else {
-                                                        t.ctl_fill()
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        rgb(t.accent).into()
-                                                    } else {
-                                                        t.hairline()
-                                                    })
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.0))
-                                                    .cursor_pointer()
-                                                    .hover(move |s| {
-                                                        s.border_color(if selected {
-                                                            rgb(t.accent).into()
-                                                        } else {
-                                                            hover_b
-                                                        })
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.beautify_config.preset = preset;
-                                                            this.cache_dirty = true;
-                                                            this.sync_window_size(window);
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .h(px(34.0))
-                                                            .rounded(px(6.0))
-                                                            .bg(grad)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                // Mini window card silhouette inside gradient
-                                                                div()
-                                                                    .w(px(34.0))
-                                                                    .h(px(20.0))
-                                                                    .rounded(px(3.5))
-                                                                    .bg(rgba(0xFFFFFFCC))
-                                                                    .border_1()
-                                                                    .border_color(rgba(0xFFFFFFEE)),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_center()
-                                                            .text_size(px(11.0))
-                                                            .font_weight(if selected {
-                                                                gpui::FontWeight::SEMIBOLD
-                                                            } else {
-                                                                gpui::FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(rgb(if selected {
-                                                                t.accent
-                                                            } else {
-                                                                t.text_secondary
-                                                            }))
-                                                            .child(preset.label()),
-                                                    )
-                                            }),
-                                        )
-                                    },
-                                )),
-                        )
-                        // Section 2: Padding
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
+                                .gap(px(12.0))
+                                // Section 1: 2x2 Visual Gradient Swatches
                                 .child(
                                     div()
                                         .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(inspector_section_label(t, "留白间距"))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(t.text_muted))
-                                                .child(format!("{}%", cfg.padding_pct)),
-                                        ),
-                                )
-                                .child(segmented_trough(t).w_full().children(
-                                    [
-                                        (0u32, "无"),
-                                        (5, "窄"),
-                                        (9, "标准"),
-                                        (16, "宽"),
-                                        (22, "大"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(pct, lbl)| {
-                                        segmented_pill(
-                                            ("beautify-pad", pct),
-                                            t,
-                                            lbl,
-                                            cfg.padding_pct == pct,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.beautify_config.padding_pct = pct;
-                                                this.cache_dirty = true;
-                                                this.sync_window_size(window);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .flex_1()
-                                        .text_center()
-                                        .px(px(2.0))
-                                    }),
-                                )),
-                        )
-                        // Section 3: Corner Radius
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(inspector_section_label(t, "卡片圆角"))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(t.text_muted))
-                                                .child(format!("{}px", cfg.corner_radius.round() as u32)),
-                                        ),
-                                )
-                                .child(segmented_trough(t).w_full().children(
-                                    [(0.0f32, "直角"), (10.0, "柔和"), (16.0, "标准"), (26.0, "圆润")]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (rad, lbl))| {
-                                            segmented_pill(
-                                                ("beautify-rad", i),
-                                                t,
-                                                lbl,
-                                                (cfg.corner_radius - rad).abs() < 1.0,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.beautify_config.corner_radius = rad;
-                                                    this.cache_dirty = true;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .flex_1()
-                                            .text_center()
-                                            .px(px(2.0))
-                                        }),
-                                )),
-                        )
-                        // Section 4: Outer Shadow Depth
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(inspector_section_label(t, "外阴影深度"))
-                                .child(segmented_trough(t).w_full().children(
-                                    [(0.0f32, "无"), (0.5, "轻"), (1.0, "标准"), (1.45, "深")]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (sc, lbl))| {
-                                            segmented_pill(
-                                                ("beautify-shadow", i),
-                                                t,
-                                                lbl,
-                                                (cfg.shadow_scale - sc).abs() < 0.1,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.beautify_config.shadow_scale = sc;
-                                                    this.cache_dirty = true;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .flex_1()
-                                            .text_center()
-                                            .px(px(2.0))
-                                        }),
-                                )),
-                        )
-                        // Section 5: Aspect Ratio (All 6) + 3x3 Alignment Dot Grid
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(inspector_section_label(t, "画幅与对齐"))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
+                                        .flex_col()
                                         .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(4.0))
-                                                .children(aspect_rows.into_iter().enumerate().map(
-                                                    |(ri, chunk)| {
-                                                        div().w_full().flex().gap(px(4.0)).children(
-                                                            chunk.iter().enumerate().map(
-                                                                |(ci, &aspect)| {
-                                                                    let active =
-                                                                        cfg.aspect == aspect;
-                                                                    let hov = t.ctl_hover();
-                                                                    div()
-                                                                        .id((
-                                                                            "beautify-aspect",
-                                                                            ri * 3 + ci,
-                                                                        ))
-                                                                        .flex_1()
-                                                                        .h(px(24.0))
-                                                                        .rounded(px(6.0))
-                                                                        .bg(if active {
-                                                                            theme::with_alpha(
-                                                                                t.accent, 0.14,
-                                                                            )
-                                                                        } else {
-                                                                            t.ctl_fill()
-                                                                        })
-                                                                        .border_1()
-                                                                        .border_color(if active {
-                                                                            rgb(t.accent).into()
-                                                                        } else {
-                                                                            t.hairline()
-                                                                        })
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .text_size(px(11.0))
-                                                                        .font_weight(if active {
-                                                                            gpui::FontWeight::SEMIBOLD
-                                                                        } else {
-                                                                            gpui::FontWeight::MEDIUM
-                                                                        })
-                                                                        .text_color(rgb(if active {
-                                                                            t.accent
-                                                                        } else {
-                                                                            t.text_secondary
-                                                                        }))
-                                                                        .cursor_pointer()
-                                                                        .hover(move |s| s.bg(hov))
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, window, cx| {
-                                                                                this.beautify_config
-                                                                                    .aspect = aspect;
-                                                                                this.cache_dirty =
-                                                                                    true;
-                                                                                this.sync_window_size(
-                                                                                    window,
-                                                                                );
-                                                                                cx.notify();
-                                                                            },
-                                                                        ))
-                                                                        .child(aspect.label())
-                                                                },
-                                                            ),
-                                                        )
-                                                    },
-                                                )),
-                                        )
-                                        // 3x3 Visual Canvas Alignment Grid
-                                        .child(
-                                            div()
-                                                .p(px(4.0))
-                                                .rounded(px(7.0))
-                                                .bg(t.ctl_fill())
-                                                .border_1()
-                                                .border_color(t.hairline())
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(3.0))
-                                                .children((0u8..3).map(|row| {
-                                                    div().flex().gap(px(3.0)).children(
-                                                        (0u8..3).map(|col| {
-                                                            let is_cur = cfg.align == (col, row);
-                                                            let hov = t.ctl_hover();
+                                        .child(inspector_section_label(t, "背景风格"))
+                                        .children(preset_rows.into_iter().enumerate().map(
+                                            |(row_i, chunk)| {
+                                                div().w_full().flex().gap(px(8.0)).children(
+                                                    chunk.iter().enumerate().map(
+                                                        |(col_i, &preset)| {
+                                                            let selected = preset == cfg.preset;
+                                                            let (c0, c1) =
+                                                                preset.gradient_preview_rgb();
+                                                            let grad = linear_gradient(
+                                                                135.0,
+                                                                linear_color_stop(
+                                                                    Hsla::from(rgb(c0)),
+                                                                    0.0,
+                                                                ),
+                                                                linear_color_stop(
+                                                                    Hsla::from(rgb(c1)),
+                                                                    1.0,
+                                                                ),
+                                                            );
+                                                            let hover_b = t.border_strong();
                                                             div()
                                                                 .id((
-                                                                    "beautify-align",
-                                                                    (row * 3 + col) as usize,
+                                                                    "beautify-preset",
+                                                                    row_i * 2 + col_i,
                                                                 ))
-                                                                .size(px(13.0))
-                                                                .rounded(px(3.5))
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .p(px(4.0))
+                                                                .rounded(px(theme::R_CONTROL))
+                                                                .bg(if selected {
+                                                                    t.segmented_pill_bg()
+                                                                } else {
+                                                                    t.ctl_fill()
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if selected {
+                                                                    rgb(t.accent).into()
+                                                                } else {
+                                                                    t.border_subtle()
+                                                                })
                                                                 .flex()
-                                                                .items_center()
-                                                                .justify_center()
+                                                                .flex_col()
+                                                                .gap(px(4.0))
                                                                 .cursor_pointer()
-                                                                .hover(move |s| s.bg(hov))
+                                                                .hover(move |s| {
+                                                                    s.border_color(if selected {
+                                                                        rgb(t.accent).into()
+                                                                    } else {
+                                                                        hover_b
+                                                                    })
+                                                                })
                                                                 .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.beautify_config.align =
-                                                                            (col, row);
+                                                                    move |this, _, window, cx| {
+                                                                        this.beautify_config
+                                                                            .preset = preset;
                                                                         this.cache_dirty = true;
+                                                                        this.sync_window_size(
+                                                                            window,
+                                                                        );
                                                                         cx.notify();
                                                                     },
                                                                 ))
                                                                 .child(
                                                                     div()
-                                                                        .size(if is_cur {
-                                                                            px(6.5)
-                                                                        } else {
-                                                                            px(4.0)
-                                                                        })
-                                                                        .rounded_full()
-                                                                        .bg(rgb(if is_cur {
-                                                                            t.accent
-                                                                        } else {
-                                                                            t.text_muted
-                                                                        })),
+                                                                        .w_full()
+                                                                        .h(px(32.0))
+                                                                        .rounded(
+                                                                            theme::inner_radius(
+                                                                                theme::R_CONTROL,
+                                                                                4.0,
+                                                                            ),
+                                                                        )
+                                                                        .bg(grad)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .child(
+                                                                            // Mini window card silhouette inside gradient
+                                                                            div()
+                                                                                .w(px(32.0))
+                                                                                .h(px(20.0))
+                                                                                .rounded(px(3.0))
+                                                                                .bg(rgba(0xFFFFFFCC))
+                                                                                .border_1()
+                                                                                .border_color(rgba(
+                                                                                    0xFFFFFFEE,
+                                                                                )),
+                                                                        ),
                                                                 )
+                                                                .child(
+                                                                    div()
+                                                                        .text_center()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(rgb(
+                                                                            if selected {
+                                                                                t.accent
+                                                                            } else {
+                                                                                t.text_secondary
+                                                                            },
+                                                                        ))
+                                                                        .child(preset.label()),
+                                                                )
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                        )),
+                                )
+                                // Section 2: Padding
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(inspector_section_label(t, "留白间距"))
+                                                .child(
+                                                    div()
+                                                        .font_family(t.mono_font())
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(t.text_muted))
+                                                        .child(format!("{}%", cfg.padding_pct)),
+                                                ),
+                                        )
+                                        .child(segmented_trough(t).w_full().children(
+                                            [
+                                                (0u32, "无"),
+                                                (5, "窄"),
+                                                (9, "标准"),
+                                                (16, "宽"),
+                                                (22, "大"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(pct, lbl)| {
+                                                segmented_item(
+                                                    ("beautify-pad", pct),
+                                                    t,
+                                                    lbl,
+                                                    cfg.padding_pct == pct,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.beautify_config.padding_pct = pct;
+                                                        this.cache_dirty = true;
+                                                        this.sync_window_size(window);
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .flex_1()
+                                                .text_center()
+                                                .px(px(2.0))
+                                            }),
+                                        )),
+                                )
+                                // Section 3: Corner Radius
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(inspector_section_label(t, "卡片圆角"))
+                                                .child(
+                                                    div()
+                                                        .font_family(t.mono_font())
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(t.text_muted))
+                                                        .child(format!(
+                                                            "{}px",
+                                                            cfg.corner_radius.round() as u32
+                                                        )),
+                                                ),
+                                        )
+                                        .child(segmented_trough(t).w_full().children(
+                                            [
+                                                (0.0f32, "直角"),
+                                                (10.0, "柔和"),
+                                                (16.0, "标准"),
+                                                (26.0, "圆润"),
+                                            ]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (rad, lbl))| {
+                                                segmented_item(
+                                                    ("beautify-rad", i),
+                                                    t,
+                                                    lbl,
+                                                    (cfg.corner_radius - rad).abs() < 1.0,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.beautify_config.corner_radius = rad;
+                                                        this.cache_dirty = true;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .flex_1()
+                                                .text_center()
+                                                .px(px(2.0))
+                                            }),
+                                        )),
+                                )
+                                // Section 4: Outer Shadow Depth
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(inspector_section_label(t, "外阴影深度"))
+                                        .child(segmented_trough(t).w_full().children(
+                                            [(0.0f32, "无"), (0.5, "轻"), (1.0, "标准"), (1.45, "深")]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (sc, lbl))| {
+                                                    segmented_item(
+                                                        ("beautify-shadow", i),
+                                                        t,
+                                                        lbl,
+                                                        (cfg.shadow_scale - sc).abs() < 0.1,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.beautify_config.shadow_scale = sc;
+                                                            this.cache_dirty = true;
+                                                            cx.notify();
                                                         }),
                                                     )
-                                                })),
+                                                    .flex_1()
+                                                    .text_center()
+                                                    .px(px(2.0))
+                                                }),
+                                        )),
+                                )
+                                // Section 5: Aspect Ratio (All 6) + 3x3 Alignment Dot Grid
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(inspector_section_label(t, "画幅与对齐"))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .children(
+                                                            aspect_rows.into_iter().enumerate().map(
+                                                                |(ri, chunk)| {
+                                                                    div()
+                                                                        .w_full()
+                                                                        .flex()
+                                                                        .gap(px(4.0))
+                                                                        .children(
+                                                                            chunk
+                                                                                .iter()
+                                                                                .enumerate()
+                                                                                .map(
+                                                                                    |(
+                                                                                        ci,
+                                                                                        &aspect,
+                                                                                    )| {
+                                                                                        let active =
+                                                                                            cfg.aspect
+                                                                                                == aspect;
+                                                                                        let hov =
+                                                                                            t.ctl_hover();
+                                                                                        div()
+                                                                                            .id((
+                                                                                                "beautify-aspect",
+                                                                                                ri * 3 + ci,
+                                                                                            ))
+                                                                                            .flex_1()
+                                                                                            .h(px(28.0))
+                                                                                            .rounded(px(
+                                                                                                theme::R_CONTROL,
+                                                                                            ))
+                                                                                            .bg(
+                                                                                                if active {
+                                                                                                    t.segmented_pill_bg()
+                                                                                                } else {
+                                                                                                    t.ctl_fill()
+                                                                                                },
+                                                                                            )
+                                                                                            .border_1()
+                                                                                            .border_color(
+                                                                                                if active {
+                                                                                                    t.border_strong()
+                                                                                                } else {
+                                                                                                    t.border_subtle()
+                                                                                                },
+                                                                                            )
+                                                                                            .flex()
+                                                                                            .items_center()
+                                                                                            .justify_center()
+                                                                                            .font_family(
+                                                                                                t.mono_font(),
+                                                                                            )
+                                                                                            .text_size(
+                                                                                                px(11.0),
+                                                                                            )
+                                                                                            .font_weight(
+                                                                                                gpui::FontWeight::MEDIUM,
+                                                                                            )
+                                                                                            .text_color(
+                                                                                                rgb(
+                                                                                                    if active {
+                                                                                                        t.accent
+                                                                                                    } else {
+                                                                                                        t.text_secondary
+                                                                                                    },
+                                                                                                ),
+                                                                                            )
+                                                                                            .cursor_pointer()
+                                                                                            .hover(
+                                                                                                move |s| {
+                                                                                                    s.bg(hov)
+                                                                                                },
+                                                                                            )
+                                                                                            .on_click(
+                                                                                                cx.listener(
+                                                                                                    move |this,
+                                                                                                          _,
+                                                                                                          window,
+                                                                                                          cx| {
+                                                                                                        this.beautify_config
+                                                                                                            .aspect = aspect;
+                                                                                                        this.cache_dirty =
+                                                                                                            true;
+                                                                                                        this.sync_window_size(
+                                                                                                            window,
+                                                                                                        );
+                                                                                                        cx.notify();
+                                                                                                    },
+                                                                                                ),
+                                                                                            )
+                                                                                            .child(
+                                                                                                aspect
+                                                                                                    .label(),
+                                                                                            )
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                },
+                                                            ),
+                                                        ),
+                                                )
+                                                // 3x3 Visual Canvas Alignment Grid
+                                                .child(
+                                                    div()
+                                                        .p(px(4.0))
+                                                        .rounded(px(theme::R_CONTROL))
+                                                        .bg(t.ctl_fill())
+                                                        .border_1()
+                                                        .border_color(t.border_subtle())
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(4.0))
+                                                        .children((0u8..3).map(|row| {
+                                                            div().flex().gap(px(4.0)).children(
+                                                                (0u8..3).map(|col| {
+                                                                    let is_cur =
+                                                                        cfg.align == (col, row);
+                                                                    let hov = t.ctl_hover();
+                                                                    div()
+                                                                        .id((
+                                                                            "beautify-align",
+                                                                            (row * 3 + col) as usize,
+                                                                        ))
+                                                                        .size(px(16.0))
+                                                                        .rounded(px(theme::R_BADGE))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| s.bg(hov))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.beautify_config
+                                                                                    .align =
+                                                                                    (col, row);
+                                                                                this.cache_dirty =
+                                                                                    true;
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .size(if is_cur {
+                                                                                    px(6.0)
+                                                                                } else {
+                                                                                    px(4.0)
+                                                                                })
+                                                                                .rounded_full()
+                                                                                .bg(rgb(
+                                                                                    if is_cur {
+                                                                                        t.accent
+                                                                                    } else {
+                                                                                        t.text_muted
+                                                                                    },
+                                                                                )),
+                                                                        )
+                                                                }),
+                                                            )
+                                                        })),
+                                                ),
                                         ),
                                 ),
                         )
-                        .child(div().flex_1())
                         // Inspector Footer Export CTAs
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
-                                .gap(px(6.0))
+                                .gap(px(8.0))
                                 .child(
-                                    studio_pill_button(
+                                    studio_button(
                                         "beautify-copy-cta",
                                         t,
                                         "复制成图",
                                         Some("edit-copy.svg"),
-                                        PillTone::Primary,
+                                        None,
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Md,
                                         cx.listener(|this, _, window, cx| {
                                             this.copy_and_quit(window, cx);
                                         }),
                                     )
                                     .flex_1()
-                                    .h(px(32.0)),
+                                    .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                        t,
+                                        copy_tip,
+                                        Some("Ctrl+C"),
+                                    )),
                                 )
                                 .child(
-                                    studio_pill_button(
+                                    studio_button(
                                         "beautify-save-cta",
                                         t,
                                         "保存",
                                         Some("document-save.svg"),
-                                        PillTone::Secondary,
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Md,
                                         cx.listener(|this, _, window, cx| {
                                             this.save_and_quit(window, cx);
                                         }),
                                     )
-                                    .h(px(32.0))
-                                    .px(px(11.0)),
+                                    .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                        t,
+                                        save_tip,
+                                        Some("Ctrl+S"),
+                                    )),
                                 ),
                         ),
                 )
             })
             // Primary Grouped Toolbar
             .when(dock.primary_visible, |parent| {
+                let copy_tip = if self.preferences.exit_after_copy {
+                    "复制并关闭"
+                } else {
+                    "复制到剪贴板"
+                };
+                let save_tip = if self.preferences.exit_after_save {
+                    "保存到舞台并关闭"
+                } else {
+                    "保存到舞台"
+                };
+                let cta_fg = t.accent_fg_safe();
                 parent.child(
                     div()
                         .block_mouse_except_scroll()
@@ -3015,16 +3228,19 @@ impl Render for EditorView {
                         .items_center()
                         .justify_center()
                         .gap(px(2.0))
-                        .px(px(8.0))
+                        .px(px(6.0))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
-                        .rounded(px(12.0))
+                        .rounded(px(theme::R_CARD))
                         .shadow(t.card_shadows())
-                        // Group 1: Merged Shapes (Rect/Ellipse/Spotlight) & Connectors
+                        // Group 1: Merged Shapes, Connectors, Pen, Mosaic, Text, Badge, Eraser
                         .child(toolbar_button(
+                            "img-tool-shape",
                             t,
                             self.tool_groups.shape_icon(),
+                            "形状（矩形 / 椭圆 / 聚光灯）",
+                            Some("1"),
                             ToolGroupState::is_shape_active(active_tool),
                             false,
                             ButtonTone::Default,
@@ -3034,8 +3250,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-connector",
                             t,
                             self.tool_groups.connector_icon(),
+                            "连接线（直箭 / 弯箭 / 直线）",
+                            Some("2"),
                             ToolGroupState::is_connector_active(active_tool),
                             false,
                             ButtonTone::Default,
@@ -3044,10 +3263,12 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        // Grouped Pen (Freehand/Highlighter), Mosaic, Text & Step Badge
                         .child(toolbar_button(
+                            "img-tool-pen",
                             t,
                             self.tool_groups.pen_icon(),
+                            "画笔 / 高亮笔",
+                            Some("3"),
                             ToolGroupState::is_pen_active(active_tool),
                             false,
                             ButtonTone::Default,
@@ -3057,8 +3278,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-mosaic",
                             t,
                             "pixelart-trace.svg",
+                            "马赛克遮盖",
+                            Some("5"),
                             active_tool == Some(ToolKind::Mosaic),
                             false,
                             ButtonTone::Default,
@@ -3068,8 +3292,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-text",
                             t,
                             "draw-text.svg",
+                            "文字标注",
+                            Some("6"),
                             active_tool == Some(ToolKind::Text),
                             false,
                             ButtonTone::Default,
@@ -3079,8 +3306,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-badge",
                             t,
                             "draw-number.svg",
+                            "步骤序号",
+                            Some("7"),
                             active_tool == Some(ToolKind::Badge),
                             false,
                             ButtonTone::Default,
@@ -3089,11 +3319,28 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(bar_divider(t, 18.0))
-                        // History, Combine & Beautify (Zoom reset & Drag-out live in the top-right HUD capsule)
                         .child(toolbar_button(
+                            "img-tool-eraser",
+                            t,
+                            "eraser.svg",
+                            "橡皮擦",
+                            Some("X"),
+                            active_tool == Some(ToolKind::Eraser),
+                            false,
+                            ButtonTone::Default,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_tool(ToolKind::Eraser, window);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(compact_bar_divider(t))
+                        // History, Combine & Beautify
+                        .child(toolbar_button(
+                            "img-tool-undo",
                             t,
                             "edit-undo.svg",
+                            "撤销",
+                            Some("Ctrl+Z"),
                             false,
                             self.undo_stack.is_empty(),
                             ButtonTone::Default,
@@ -3103,8 +3350,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-redo",
                             t,
                             "edit-redo.svg",
+                            "重做",
+                            Some("Ctrl+Y"),
                             false,
                             self.redo_stack.is_empty(),
                             ButtonTone::Default,
@@ -3114,8 +3364,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-combine",
                             t,
                             "combine.svg",
+                            "拼图",
+                            None,
                             self.combine_bar_open,
                             false,
                             ButtonTone::Default,
@@ -3133,8 +3386,11 @@ impl Render for EditorView {
                             }),
                         ))
                         .child(toolbar_button(
+                            "img-tool-beautify",
                             t,
-                            "sparkles.svg",
+                            "frame.svg",
+                            "美化卡片",
+                            None,
                             self.beautify_enabled,
                             false,
                             ButtonTone::Default,
@@ -3148,11 +3404,14 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
-                        .child(bar_divider(t, 18.0))
+                        .child(compact_bar_divider(t))
                         // Finish: Save & Primary Copy CTA
                         .child(toolbar_button(
+                            "img-tool-save",
                             t,
                             "document-save.svg",
+                            save_tip,
+                            Some("Ctrl+S"),
                             false,
                             false,
                             ButtonTone::Save,
@@ -3163,9 +3422,8 @@ impl Render for EditorView {
                         .child(
                             div()
                                 .id("img-card-copy-cta")
-                                .h(px(34.0))
-                                .px(px(11.0))
-                                .rounded(px(8.0))
+                                .size(px(32.0))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(t.primary_pill_bg())
                                 .shadow(t.accent_cta_shadows())
                                 .hover({
@@ -3173,14 +3431,18 @@ impl Render for EditorView {
                                     move |s| s.bg(hover_bg)
                                 })
                                 .active({
-                                    let press_bg = rgb(theme::mix_rgb(t.accent, 0x000000, 0.18));
+                                    let press_bg = t.primary_pill_active_bg();
                                     move |s| s.bg(press_bg)
                                 })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(5.0))
                                 .cursor_pointer()
+                                .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                    t,
+                                    copy_tip,
+                                    Some("Ctrl+C"),
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -3190,37 +3452,37 @@ impl Render for EditorView {
                                 .child(
                                     svg()
                                         .path("edit-copy.svg")
-                                        .size(px(15.0))
-                                        .text_color(rgb(0xffffff)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .whitespace_nowrap()
-                                        .child("复制"),
+                                        .size(px(18.0))
+                                        .text_color(rgb(cta_fg)),
                                 ),
                         ),
                 )
             })
-            // Top-right Floating HUD Capsule (auto-hides in pure Pin mode until hovered; stays faintly visible when click-through locked)
+            // Top-right Floating HUD Capsule (anchored to image width even when toolbar overhangs or inspector is open)
             .when(show_top_hud, |parent| {
                 parent.child(if self.click_through_locked {
+                    let rx = (dock.image_width - 36.0).max(0.0);
+                    let lock_fg = t.accent_fg_safe();
                     div()
+                        .id("img-hud-unlock")
                         .block_mouse_except_scroll()
                         .absolute()
                         .top(px(8.0))
-                        .right(px(8.0))
+                        .left(px(rx))
                         .size(px(28.0))
-                        .rounded(px(8.0))
-                        .opacity(if pointer_in_window { 1.0 } else { 0.65 })
+                        .rounded(px(theme::R_CONTROL))
+                        .opacity(if pointer_in_window { 1.0 } else { 0.70 })
                         .bg(t.primary_pill_bg())
                         .shadow(t.accent_cta_shadows())
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .tooltip(crate::shell::card_tooltip_with_shortcut(
+                            t,
+                            "解除点击穿透",
+                            Some("Ctrl+L"),
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -3232,125 +3494,196 @@ impl Render for EditorView {
                         .child(
                             svg()
                                 .path("lock.svg")
-                                .size(px(14.0))
-                                .text_color(rgb(0xffffff)),
+                                .size(px(16.0))
+                                .text_color(rgb(lock_fg)),
                         )
                         .into_any_element()
                 } else {
+                    let hud_span_w = hud_anchor_width(&dock);
+                    let toggle_tip = if self.toolbar_visible {
+                        "收起标注栏"
+                    } else {
+                        "展开标注栏"
+                    };
                     div()
-                        .block_mouse_except_scroll()
                         .absolute()
                         .top(px(8.0))
-                        .right(px(8.0))
-                        .h(px(28.0))
-                        .px(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(t.float_surface())
-                        .border_1()
-                        .border_color(t.float_border())
-                        .shadow(t.float_shadows())
+                        .left(px(0.0))
+                        .w(px(hud_span_w))
+                        .pr(px(8.0))
                         .flex()
-                        .items_center()
-                        .gap(px(5.0))
+                        .justify_end()
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(t.text_primary))
-                                .cursor_pointer()
-                                .hover(move |s| s.text_color(rgb(accent)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.zoom = this.initial_zoom;
-                                        this.pin_opacity = 1.0;
-                                        this.sync_window_size(window);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if opacity_pct < 100 {
-                                    format!("{zoom_pct}% · {opacity_pct}%")
-                                } else {
-                                    format!("{zoom_pct}%")
-                                }),
-                        )
-                        .child(div().w(px(1.0)).h(px(12.0)).bg(t.hairline()))
-                        .child(
-                            div()
-                                .size(px(20.0))
-                                .rounded(px(5.0))
+                                .block_mouse_except_scroll()
+                                .h(px(32.0))
+                                .px(px(4.0))
+                                .rounded(px(theme::R_CONTROL))
+                                .bg(t.float_surface())
+                                .border_1()
+                                .border_color(t.float_border())
+                                .shadow(t.float_shadows())
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .cursor_grab()
-                                .hover(move |s| s.bg(hover_fill))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.begin_drag_out(window, cx);
-                                    }),
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("img-hud-zoom-reset")
+                                        .h(px(24.0))
+                                        .px(px(6.0))
+                                        .rounded(px(theme::R_BADGE))
+                                        .flex()
+                                        .items_center()
+                                        .font_family(t.mono_font())
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_primary))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_fill).text_color(rgb(accent)))
+                                        .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                            t,
+                                            "还原 100% 与不透明",
+                                            Some("Ctrl+0"),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.zoom = this.initial_zoom;
+                                                this.pin_opacity = 1.0;
+                                                this.sync_window_size(window);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if opacity_pct < 100 {
+                                            format!("{zoom_pct}% · {opacity_pct}%")
+                                        } else {
+                                            format!("{zoom_pct}%")
+                                        }),
+                                )
+                                .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_subtle()))
+                                .child(
+                                    div()
+                                        .id("img-hud-drag")
+                                        .size(px(24.0))
+                                        .rounded(px(theme::R_BADGE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_grab()
+                                        .hover(move |s| s.bg(hover_fill))
+                                        .tooltip(crate::shell::card_tooltip(t, "拖出文件到其他应用"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.begin_drag_out(window, cx);
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("drag-file.svg")
+                                                .size(px(16.0))
+                                                .text_color(rgb(t.text_secondary)),
+                                        ),
                                 )
                                 .child(
-                                    svg()
-                                        .path("drag-file.svg")
-                                        .size(px(13.0))
-                                        .text_color(rgb(t.text_secondary)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .size(px(20.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_fill))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_click_through(window);
-                                        cx.notify();
-                                    }),
+                                    div()
+                                        .id("img-hud-hub")
+                                        .size(px(24.0))
+                                        .rounded(px(theme::R_BADGE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_fill))
+                                        .tooltip(crate::shell::card_tooltip(t, "打开舞台"))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !crate::shell::open_or_focus_hub() {
+                                                    this.show_status("打开舞台失败", true, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("studio-home.svg")
+                                                .size(px(16.0))
+                                                .text_color(rgb(t.text_secondary)),
+                                        ),
                                 )
                                 .child(
-                                    svg()
-                                        .path("unlock.svg")
-                                        .size(px(13.0))
-                                        .text_color(rgb(t.text_secondary)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .size(px(20.0))
-                                .rounded(px(5.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .bg(if !self.toolbar_visible {
-                                    theme::with_alpha(t.accent, 0.14)
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .hover(move |s| s.bg(hover_fill))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toolbar_visible = !this.toolbar_visible;
-                                        this.sync_window_size(window);
-                                        cx.notify();
-                                    }),
+                                    div()
+                                        .id("img-hud-lock")
+                                        .size(px(24.0))
+                                        .rounded(px(theme::R_BADGE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_fill))
+                                        .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                            t,
+                                            "点击穿透锁定",
+                                            Some("Ctrl+L"),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_click_through(window);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("unlock.svg")
+                                                .size(px(16.0))
+                                                .text_color(rgb(t.text_secondary)),
+                                        ),
                                 )
-                                .child(svg().path("sticky.svg").size(px(13.0)).text_color(
-                                    if !self.toolbar_visible {
-                                        rgb(t.accent)
-                                    } else {
-                                        rgb(t.text_secondary)
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .id("img-hud-toolbar")
+                                        .size(px(24.0))
+                                        .rounded(px(theme::R_BADGE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(if !self.toolbar_visible {
+                                            t.segmented_pill_bg()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .when(!self.toolbar_visible, |d| {
+                                            d.border_1().border_color(t.border_subtle())
+                                        })
+                                        .hover(move |s| s.bg(hover_fill))
+                                        .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                            t,
+                                            toggle_tip,
+                                            Some("E"),
+                                        ))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.toolbar_visible = !this.toolbar_visible;
+                                                this.sync_window_size(window);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(svg().path("sticky.svg").size(px(16.0)).text_color(
+                                            if !self.toolbar_visible {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgb(t.text_secondary)
+                                            },
+                                        )),
+                                ),
                         )
                         .into_any_element()
                 })
@@ -3379,12 +3712,13 @@ impl Render for EditorView {
                             .bottom(px(8.0))
                             .px(px(8.0))
                             .py(px(4.0))
-                            .rounded(px(8.0))
+                            .rounded(px(theme::R_CONTROL))
                             .bg(t.float_surface())
                             .border_1()
                             .border_color(t.float_border())
                             .shadow(t.float_shadows())
-                            .text_xs()
+                            .font_family(t.mono_font())
+                            .text_size(px(11.0))
                             .text_color(rgb(t.text_secondary))
                             .child(info),
                     )
@@ -3392,11 +3726,11 @@ impl Render for EditorView {
             )
             // Right-click Floating Context Menu for Pin / Editor
             .when_some(self.context_menu_pos, |parent, pos| {
-                let menu_w = 176.0f32;
+                let menu_w = 200.0f32;
                 let extra_items = usize::from(self.qr_available)
                     + usize::from(self.ocr_available)
                     + usize::from(self.last_ocr_text.is_some());
-                let menu_h = 256.0 + extra_items as f32 * 30.0;
+                let menu_h = 312.0 + extra_items as f32 * 34.0;
                 let left = pos
                     .x
                     .min((dock.window_width - menu_w - 8.0).max(8.0))
@@ -3406,7 +3740,7 @@ impl Render for EditorView {
                     .min((dock.window_height - menu_h - 8.0).max(8.0))
                     .max(8.0);
                 let toolbar_label = if self.toolbar_visible {
-                    "隐藏标注栏"
+                    "收起标注栏"
                 } else {
                     "展开标注栏"
                 };
@@ -3418,9 +3752,8 @@ impl Render for EditorView {
                         .left(px(left))
                         .top(px(top))
                         .w(px(menu_w))
-                        .py(px(5.0))
-                        .px(px(5.0))
-                        .rounded(px(10.0))
+                        .p(px(4.0))
+                        .rounded(px(theme::R_CARD))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
@@ -3443,8 +3776,8 @@ impl Render for EditorView {
                         ))
                         .child(ctx_menu_item(
                             t,
-                            "sparkles.svg",
-                            "美化卡片复制",
+                            "frame.svg",
+                            "美化浮卡复制",
                             crate::shell::SHORTCUT_COPY_CARD_IMAGE,
                             false,
                             cx.listener(|this, _, window, cx| {
@@ -3455,7 +3788,7 @@ impl Render for EditorView {
                         .child(ctx_menu_item(
                             t,
                             "document-save.svg",
-                            "另存为",
+                            "保存到舞台",
                             "Ctrl+S",
                             false,
                             cx.listener(|this, _, window, cx| {
@@ -3463,7 +3796,7 @@ impl Render for EditorView {
                                 this.save_and_quit(window, cx);
                             }),
                         ))
-                        .child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.hairline()))
+                        .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
                         .child(ctx_menu_item(
                             t,
                             "rotate-cw.svg",
@@ -3506,7 +3839,7 @@ impl Render for EditorView {
                             m.child(ctx_menu_item(
                                 t,
                                 "ocr.svg",
-                                "文字识别 (OCR)",
+                                "识字提取 (OCR)",
                                 "",
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -3520,7 +3853,7 @@ impl Render for EditorView {
                             m.child(ctx_menu_item(
                                 t,
                                 "sticky.svg",
-                                "转为便贴卡",
+                                "转为工作便贴",
                                 "",
                                 false,
                                 cx.listener(move |this, _, _, cx| {
@@ -3529,7 +3862,7 @@ impl Render for EditorView {
                                 }),
                             ))
                         })
-                        .child(div().h(px(1.0)).mx(px(6.0)).my(px(2.0)).bg(t.hairline()))
+                        .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
                         .child(ctx_menu_item(
                             t,
                             "capture-annotate.svg",
@@ -3556,10 +3889,25 @@ impl Render for EditorView {
                                 cx.notify();
                             }),
                         ))
+                        .child(ctx_menu_item(
+                            t,
+                            "studio-home.svg",
+                            "打开舞台",
+                            "",
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.context_menu_pos = None;
+                                if !crate::shell::open_or_focus_hub() {
+                                    this.show_status("打开舞台失败", true, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ))
                         .when_some(self.source_path.clone(), |m, path| {
                             m.child(ctx_menu_item(
                                 t,
-                                "drag-file.svg",
+                                "link.svg",
                                 "复制为文件",
                                 "",
                                 false,
@@ -3589,7 +3937,7 @@ impl Render for EditorView {
                         .child(ctx_menu_item(
                             t,
                             "close.svg",
-                            "关闭贴图",
+                            "关闭浮卡",
                             "Esc",
                             true,
                             cx.listener(|this, _, window, cx| {
@@ -3604,6 +3952,35 @@ impl Render for EditorView {
     }
 }
 
+fn hud_anchor_width(dock: &DockLayout) -> f32 {
+    if dock.toolbar_overhang || dock.inspector_visible {
+        dock.image_width.max(204.0).min(dock.window_width)
+    } else {
+        dock.image_width
+    }
+}
+
+fn compact_bar_divider(t: &StudioTheme) -> impl IntoElement {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .mx(px(2.0))
+        .bg(t.border_subtle())
+}
+
+fn tip_wrap(
+    id: impl Into<gpui::ElementId>,
+    t: &StudioTheme,
+    label: &'static str,
+    shortcut: Option<&'static str>,
+    child: impl IntoElement,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .tooltip(crate::shell::card_tooltip_with_shortcut(t, label, shortcut))
+        .child(child)
+}
+
 fn ctx_menu_item(
     t: &StudioTheme,
     icon: &'static str,
@@ -3613,14 +3990,16 @@ fn ctx_menu_item(
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let fg = if danger { t.danger } else { t.text_primary };
+    let icon_fg = if danger { t.danger } else { t.text_secondary };
     let hover_bg = t.ctl_hover();
     div()
-        .h(px(28.0))
+        .h(px(32.0))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(theme::R_CONTROL))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, handler)
@@ -3628,15 +4007,23 @@ fn ctx_menu_item(
             div()
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .child(svg().path(icon).size(px(14.0)).text_color(rgb(fg)))
-                .child(div().text_xs().text_color(rgb(fg)).child(label)),
+                .gap(px(8.0))
+                .child(svg().path(icon).size(px(16.0)).text_color(rgb(icon_fg)))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(fg))
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
         )
         .when(!shortcut.is_empty(), |row| {
             row.child(
                 div()
-                    .text_size(px(10.0))
-                    .text_color(rgb(t.text_secondary))
+                    .font_family(t.mono_font())
+                    .text_size(px(11.0))
+                    .text_color(rgb(t.text_muted))
+                    .whitespace_nowrap()
                     .child(shortcut),
             )
         })
@@ -3649,95 +4036,133 @@ enum ButtonTone {
 }
 
 fn studio_chip(
+    id: &'static str,
     t: &StudioTheme,
     label: &'static str,
-    active: bool,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    studio_chip_owned(t, label.to_string(), active, handler)
-}
-
-fn studio_chip_owned(
-    t: &StudioTheme,
-    label: String,
+    tip: &'static str,
     active: bool,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
+    let press_bg = t.ctl_active();
     div()
-        .id(gpui::SharedString::from(format!("studio-chip-{label}")))
-        .h(px(26.0))
+        .id(id)
+        .h(px(28.0))
         .px(px(8.0))
-        .rounded(px(7.0))
+        .rounded(px(theme::R_CONTROL))
         .bg(if active {
-            theme::with_alpha(t.accent, if t.is_dark { 0.22 } else { 0.12 })
+            t.segmented_pill_bg()
         } else {
             t.ctl_fill()
         })
         .border_1()
         .border_color(if active {
-            theme::with_alpha(t.accent, if t.is_dark { 0.45 } else { 0.36 })
+            t.border_strong()
         } else {
-            t.hairline()
+            t.border_subtle()
         })
         .flex()
         .items_center()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .active({
-            let press_bg = t.ctl_active();
-            move |s| s.bg(press_bg)
-        })
+        .active(move |s| s.bg(press_bg))
+        .tooltip(crate::shell::card_tooltip(t, tip))
         .on_mouse_down(MouseButton::Left, handler)
-        .text_size(px(11.0))
+        .text_size(px(12.0))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(rgb(if active { t.accent } else { t.text_secondary }))
+        .whitespace_nowrap()
         .child(label)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toolbar_button(
+    id: &'static str,
     t: &StudioTheme,
     icon_name: &'static str,
+    tip: &'static str,
+    shortcut: Option<&'static str>,
     is_active: bool,
     is_disabled: bool,
     tone: ButtonTone,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    if tone == ButtonTone::Default {
-        return primary_tool_btn(t, icon_name, is_active, is_disabled, handler).into_any_element();
+    if tone == ButtonTone::Save {
+        let save_hover = theme::with_alpha(t.success, if t.is_dark { 0.24 } else { 0.16 });
+        let save_active = theme::with_alpha(t.success, if t.is_dark { 0.32 } else { 0.24 });
+        return div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(32.0))
+            .rounded(px(theme::R_CONTROL))
+            .bg(theme::with_alpha(
+                t.success,
+                if t.is_dark { 0.16 } else { 0.10 },
+            ))
+            .border_1()
+            .border_color(theme::with_alpha(
+                t.success,
+                if t.is_dark { 0.30 } else { 0.24 },
+            ))
+            .tooltip(crate::shell::card_tooltip_with_shortcut(t, tip, shortcut))
+            .when(!is_disabled, |this| {
+                this.cursor_pointer()
+                    .hover(move |s| s.bg(save_hover))
+                    .active(move |s| s.bg(save_active))
+                    .on_mouse_down(MouseButton::Left, handler)
+            })
+            .child(
+                svg()
+                    .path(icon_name)
+                    .size(px(18.0))
+                    .text_color(rgb(t.success)),
+            )
+            .into_any_element();
     }
 
-    let save_hover = theme::with_alpha(t.success, if t.is_dark { 0.28 } else { 0.19 });
-    let save_active = theme::with_alpha(t.success, if t.is_dark { 0.38 } else { 0.27 });
+    let icon_color: Hsla = if is_disabled {
+        theme::with_alpha(t.text_muted, 0.42)
+    } else if is_active {
+        rgb(t.accent).into()
+    } else {
+        rgb(t.text_primary).into()
+    };
+    let active_bg = t.segmented_pill_bg();
+    let active_border = t.border_strong();
+    let hover_bg = if is_active { active_bg } else { t.ctl_hover() };
+    let press_bg = t.ctl_active();
 
     div()
-        .id(("img-card-save", icon_name.as_ptr() as usize))
+        .id(id)
+        .size(px(32.0))
+        .rounded(px(theme::R_CONTROL))
+        .bg(if !is_disabled && is_active {
+            active_bg
+        } else {
+            rgba(0x00000000).into()
+        })
+        .border_1()
+        .border_color(if !is_disabled && is_active {
+            active_border
+        } else {
+            rgba(0x00000000).into()
+        })
+        .when(!is_disabled && is_active, |d| {
+            d.shadow(t.raised_pill_shadows())
+        })
         .flex()
         .items_center()
         .justify_center()
-        .size(px(36.0))
-        .rounded(px(8.0))
-        .bg(theme::with_alpha(
-            t.success,
-            if t.is_dark { 0.18 } else { 0.11 },
-        ))
-        .border_1()
-        .border_color(theme::with_alpha(
-            t.success,
-            if t.is_dark { 0.42 } else { 0.34 },
-        ))
-        .when(!is_disabled, |this| {
-            this.cursor_pointer()
-                .hover(move |s| s.bg(save_hover))
-                .active(move |s| s.bg(save_active))
+        .tooltip(crate::shell::card_tooltip_with_shortcut(t, tip, shortcut))
+        .when(!is_disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(press_bg))
                 .on_mouse_down(MouseButton::Left, handler)
         })
-        .child(
-            svg()
-                .path(icon_name)
-                .size(px(20.0))
-                .text_color(rgb(t.success)),
-        )
+        .child(svg().path(icon_name).size(px(18.0)).text_color(icon_color))
         .into_any_element()
 }
 
@@ -3920,8 +4345,17 @@ mod tests {
     fn dock_coordinates_match_screen_space() {
         let dock = dock_layout(900.0, 600.0, 420.0, true);
         assert_eq!(dock.window_width, 900.0);
-        assert_eq!(dock.primary_y, 606.0);
+        assert_eq!(dock.primary_y, 608.0);
         assert_eq!(dock.secondary_y, 656.0);
+        assert_eq!(hud_anchor_width(&dock), 900.0);
+
+        let small = dock_layout(240.0, 180.0, 0.0, true);
+        assert!(small.toolbar_overhang);
+        assert_eq!(hud_anchor_width(&small), 240.0);
+
+        let tiny = dock_layout(120.0, 120.0, 0.0, true);
+        assert!(tiny.toolbar_overhang);
+        assert_eq!(hud_anchor_width(&tiny), 204.0);
     }
 
     #[test]

@@ -261,8 +261,10 @@ pub fn run(mut args: Args) -> Result<()> {
     };
 
     // Ensure the background tray icon is running whenever the user invokes Slate.
-    if !matches!(args.subcommand, Some(Subcommands::AbortSession { .. })) {
-        tray::spawn_tray_detached();
+    if !matches!(args.subcommand, Some(Subcommands::AbortSession { .. }))
+        && let Err(err) = tray::spawn_tray_detached()
+    {
+        eprintln!("Warning: {err}");
     }
 
     // Default entry: open passed images in editor; otherwise the main window (or tray only, per config).

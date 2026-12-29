@@ -164,10 +164,17 @@ pub(crate) fn load_from(path: &Path) -> Vec<[u8; 3]> {
 }
 
 fn save_to(path: &Path, colors: &[[u8; 3]]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if let Err(err) = fs::create_dir_all(parent) {
+        eprintln!(
+            "slate color_history: failed to create dir {}: {err}",
+            parent.display()
+        );
         return;
     }
     let body: String = colors
@@ -175,14 +182,21 @@ fn save_to(path: &Path, colors: &[[u8; 3]]) {
         .take(MAX_COLORS)
         .map(|&rgb| format!("{}\n", format_hex(rgb)))
         .collect();
-    let tmp = parent.join(format!(".colors.txt.part.{}", std::process::id()));
-    if let Ok(mut f) = fs::File::create(&tmp)
-        && f.write_all(body.as_bytes()).is_ok()
-        && f.sync_all().is_ok()
-    {
-        let _ = fs::rename(&tmp, path);
-    } else {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".colors.txt.part.{}.{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(err) = res {
         let _ = fs::remove_file(&tmp);
+        eprintln!(
+            "slate color_history: failed to save {}: {err}",
+            path.display()
+        );
     }
 }
 

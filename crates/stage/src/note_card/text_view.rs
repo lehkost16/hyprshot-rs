@@ -50,40 +50,56 @@ impl StickyNoteView {
 
             let flash = self.copied_flash.clone();
             let monospace = self.monospace;
+            let s = t.ui_scale();
             let hover_bg = if t.is_dark {
                 theme::with_alpha(t.accent, 0.12)
             } else {
                 theme::with_alpha(t.accent, 0.06)
             };
+            let checked_row_bg = theme::with_alpha(t.success, if t.is_dark { 0.13 } else { 0.08 });
+            let checked_chk_bg = theme::with_alpha(t.success, if t.is_dark { 0.18 } else { 0.11 });
             let row_divider = t.hairline();
+            let col_divider = pal.soft_col_divider;
+            let success_fg = rgb(t.success);
+            let check_icon_fg = rgb(theme::contrast_fg(t.success));
+            let chk_unchecked_border = theme::with_alpha(t.text_muted, 0.68);
+            let max_line_no = matches.iter().map(|(i, _)| i + 1).max().unwrap_or(1);
+            let num_w = super::gutter_col_width(max_line_no, s);
+            let row_py = t.sp(12.0);
+            let match_lh = px((eff_fs * 1.56).round());
             let row_count = matches.len();
+            let inner_r = t.sp(11.0);
+            let chk_col_w = t.sp(44.0);
 
-            return div()
-                .id("sticky-search-lines")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .rounded_b(t.sp(11.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(
-                    matches
-                        .into_iter()
-                        .enumerate()
-                        .map(|(pos, (line_idx, line_text))| {
+            let scroll_list =
+                div()
+                    .id("sticky-search-lines")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(matches.into_iter().enumerate().map(
+                        |(pos, (line_idx, line_text))| {
                             let is_flashed = flash == Some(CopiedFlash::Line(line_idx))
                                 || flash == Some(CopiedFlash::All);
                             let copy_val = clean_line_for_copy(&line_text).to_string();
+                            let display_text = if is_line_checked(&line_text)
+                                || copy_val.len() != line_text.trim_start().len()
+                            {
+                                copy_val.clone()
+                            } else {
+                                line_text.clone()
+                            };
                             let line_no = line_idx + 1;
                             let preview = truncate_inline(&copy_val, 22);
                             let is_checked = is_line_checked(&line_text);
+                            let is_last_row = pos + 1 == row_count;
 
                             let mut text_div = div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(eff_fs))
-                                .line_height(px((eff_fs * 1.5).round()))
+                                .line_height(match_lh)
                                 .text_color(ink_alpha(
                                     if is_flashed {
                                         t.success
@@ -95,28 +111,30 @@ impl StickyNoteView {
                                     opacity,
                                 ))
                                 .when(is_checked, |d| d.line_through())
-                                .child(line_text);
+                                .child(display_text);
                             if monospace {
                                 text_div = text_div.font_family("monospace");
                             }
 
-                            div()
+                            let row_bg = if is_flashed {
+                                rgb(t.success_bg).into()
+                            } else if is_checked {
+                                checked_row_bg
+                            } else if pos % 2 == 1 {
+                                surface_alpha(pal.stripe_bg, opacity)
+                            } else {
+                                super::theme::transparent()
+                            };
+
+                            let mut row_el = div()
                                 .flex_shrink_0()
+                                .relative()
                                 .id(("sticky-match-row", line_idx))
                                 .w_full()
-                                .px(t.sp(18.0))
-                                .py(t.sp(10.0))
-                                .bg(if is_flashed {
-                                    rgb(t.success_bg).into()
-                                } else {
-                                    super::theme::transparent()
-                                })
-                                .when(pos + 1 < row_count, |d| {
-                                    d.border_b_1().border_color(row_divider)
-                                })
+                                .bg(row_bg)
+                                .when(!is_last_row, |d| d.border_b_1().border_color(row_divider))
                                 .flex()
-                                .items_start()
-                                .gap(t.sp(12.0))
+                                .flex_row()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -130,16 +148,164 @@ impl StickyNoteView {
                                 }))
                                 .child(
                                     div()
-                                        .min_w(t.sp(26.0))
+                                        .w(px(num_w))
+                                        .flex_shrink_0()
+                                        .px(t.sp(10.0))
+                                        .py(row_py)
+                                        .bg(if is_checked {
+                                            checked_chk_bg
+                                        } else {
+                                            surface_alpha(pal.gutter_bg, opacity)
+                                        })
+                                        .border_r_1()
+                                        .border_color(col_divider)
                                         .text_right()
                                         .text_size(t.fs(12.0))
                                         .font_family("monospace")
-                                        .line_height(px((eff_fs * 1.5).round()))
+                                        .line_height(match_lh)
                                         .text_color(ink_alpha(t.text_muted, opacity))
                                         .child(format!("{line_no}")),
                                 )
-                                .child(text_div)
-                        }),
+                                .child(
+                                    div()
+                                        .w(chk_col_w)
+                                        .flex_shrink_0()
+                                        .py(row_py)
+                                        .bg(if is_checked {
+                                            checked_chk_bg
+                                        } else {
+                                            super::theme::transparent()
+                                        })
+                                        .border_r_1()
+                                        .border_color(col_divider)
+                                        .flex()
+                                        .items_start()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .mt(px(2.0))
+                                                .size(t.sp(16.0))
+                                                .rounded(px(theme::R_BADGE))
+                                                .bg(if is_checked {
+                                                    success_fg.into()
+                                                } else {
+                                                    surface_alpha(pal.card_bg, opacity)
+                                                })
+                                                .border_1()
+                                                .border_color(if is_checked {
+                                                    success_fg.into()
+                                                } else {
+                                                    chk_unchecked_border
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(is_checked, |b| {
+                                                    b.child(
+                                                        svg()
+                                                            .path("dialog-ok.svg")
+                                                            .size(t.sp(12.0))
+                                                            .text_color(check_icon_fg),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(t.sp(16.0))
+                                        .py(row_py)
+                                        .child(text_div),
+                                )
+                                .when(is_checked, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(0.0))
+                                            .bottom(px(0.0))
+                                            .left(px(0.0))
+                                            .w(px(3.0))
+                                            .bg(success_fg),
+                                    )
+                                });
+                            row_el.style().align_items = Some(gpui::AlignItems::Stretch);
+                            row_el
+                        },
+                    ));
+
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded_b(inner_r)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .left(px(0.0))
+                                .w(px(num_w))
+                                .bg(surface_alpha(pal.gutter_bg, opacity))
+                                .border_r_1()
+                                .border_color(col_divider),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .left(px(num_w))
+                                .w(chk_col_w)
+                                .border_r_1()
+                                .border_color(col_divider),
+                        )
+                        .child(scroll_list),
+                )
+                // Keep scrolled filtered rows strictly above the concentric bottom corner arc.
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .h(inner_r)
+                        .w_full()
+                        .rounded_b(inner_r)
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .w(px(num_w))
+                                .h_full()
+                                .flex_shrink_0()
+                                .rounded_bl(inner_r)
+                                .bg(surface_alpha(pal.gutter_bg, opacity))
+                                .border_r_1()
+                                .border_color(col_divider),
+                        )
+                        .child(
+                            div()
+                                .w(chk_col_w)
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(surface_alpha(pal.card_bg, opacity))
+                                .border_r_1()
+                                .border_color(col_divider),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .rounded_br(inner_r)
+                                .bg(surface_alpha(pal.card_bg, opacity)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -153,11 +319,19 @@ impl StickyNoteView {
         } else {
             t.sp(20.0)
         };
-        let pad_y = if self.compact_layout {
-            t.sp(10.0)
+        let pad_l = if is_empty { pad_x } else { px(0.0) };
+        let pad_r = if is_empty { pad_x } else { px(0.0) };
+        let ed_vpad_px = self.source_editor.read(cx).vertical_padding;
+        let pad_y = if is_empty {
+            if self.compact_layout {
+                t.sp(10.0)
+            } else {
+                t.sp(16.0)
+            }
         } else {
-            t.sp(16.0)
+            px(0.0)
         };
+        let pill_h = 30.0 * t.ui_scale();
 
         div()
             .id("sticky-edit-scroll")
@@ -167,7 +341,8 @@ impl StickyNoteView {
             .w_full()
             .rounded_b(t.sp(11.0))
             .overflow_y_scroll()
-            .px(pad_x)
+            .pl(pad_l)
+            .pr(pad_r)
             .py(pad_y)
             .cursor_text()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -215,16 +390,19 @@ impl StickyNoteView {
                         wrap.child(
                             div()
                                 .absolute()
-                                .top(px((hl.rel_top_y - 2.0).max(0.0)))
-                                .right(px(0.0))
+                                .top(px((hl.rel_top_y
+                                    + ed_vpad_px
+                                    + (hl.line_height - pill_h) * 0.5)
+                                    .max(2.0)))
+                                .right(pad_x)
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .p(px(3.0))
-                                .rounded(px(8.0))
+                                .p(px(2.0))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(surface_alpha(pal.header_bg, 0.96))
                                 .border_1()
-                                .border_color(t.hairline_strong())
+                                .border_color(t.border_strong())
                                 .shadow(t.raised_pill_shadows())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -233,13 +411,23 @@ impl StickyNoteView {
                                     div()
                                         .id("hover-line-done")
                                         .size(t.sp(24.0))
-                                        .rounded(px(6.0))
-                                        .when(checked, |d| d.bg(rgb(t.success_bg)))
+                                        .rounded(theme::inner_radius(theme::R_CONTROL, 2.0))
+                                        .bg(if checked {
+                                            rgb(t.success).into()
+                                        } else {
+                                            surface_alpha(pal.card_bg, opacity)
+                                        })
+                                        .border_1()
+                                        .border_color(if checked {
+                                            rgb(t.success).into()
+                                        } else {
+                                            theme::with_alpha(t.text_muted, 0.5)
+                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(pill_hover))
+                                        .hover(move |s| s.opacity(0.88))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             let next = toggled.clone();
@@ -252,19 +440,20 @@ impl StickyNoteView {
                                         .child(
                                             svg()
                                                 .path("dialog-ok.svg")
-                                                .size(t.sp(13.0))
+                                                .size(t.sp(12.0))
                                                 .text_color(rgb(if checked {
-                                                    t.success
+                                                    theme::contrast_fg(t.success)
                                                 } else {
-                                                    t.text_muted
+                                                    t.text_secondary
                                                 })),
                                         ),
                                 )
+                                .child(div().w(px(1.0)).h(t.sp(16.0)).bg(t.border_subtle()))
                                 .child(
                                     div()
                                         .id("hover-line-copy")
                                         .size(t.sp(24.0))
-                                        .rounded(px(6.0))
+                                        .rounded(theme::inner_radius(theme::R_CONTROL, 2.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -282,7 +471,7 @@ impl StickyNoteView {
                                         .child(
                                             svg()
                                                 .path("edit-copy.svg")
-                                                .size(t.sp(13.0))
+                                                .size(t.sp(12.0))
                                                 .text_color(rgb(t.text_secondary)),
                                         ),
                                 ),
@@ -291,6 +480,7 @@ impl StickyNoteView {
             )
             .when(is_empty, |canvas| {
                 let primary_hover = t.primary_pill_hover_bg();
+                let cta_fg = t.accent_fg_safe();
                 canvas.child(
                     div()
                         .absolute()
@@ -303,7 +493,7 @@ impl StickyNoteView {
                         .gap(t.sp(8.0))
                         .child(
                             div()
-                                .text_size(t.fs(14.5))
+                                .text_size(t.fs(14.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(ink_alpha(t.text_primary, opacity))
                                 .child("直接输入，或粘贴剪贴板内容"),
@@ -317,18 +507,18 @@ impl StickyNoteView {
                         .child(
                             div()
                                 .id("sticky-empty-paste")
-                                .mt(t.sp(6.0))
-                                .h(t.sp(34.0))
-                                .px(t.sp(14.0))
-                                .rounded(px(8.0))
+                                .mt(t.sp(8.0))
+                                .h(t.sp(32.0))
+                                .px(t.sp(12.0))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(t.primary_pill_bg())
                                 .shadow(t.accent_cta_shadows())
                                 .flex()
                                 .items_center()
-                                .gap(t.sp(6.0))
+                                .gap(t.sp(8.0))
                                 .text_size(t.fs(13.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(t.accent_fg))
+                                .text_color(rgb(cta_fg))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(primary_hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -340,10 +530,48 @@ impl StickyNoteView {
                                 .child(
                                     svg()
                                         .path("paste.svg")
-                                        .size(t.sp(14.0))
-                                        .text_color(rgb(t.accent_fg)),
+                                        .size(t.sp(16.0))
+                                        .text_color(rgb(cta_fg)),
                                 )
                                 .child("粘贴剪贴板"),
+                        )
+                        .child(
+                            div()
+                                .mt(t.sp(8.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_center()
+                                .gap(t.sp(12.0))
+                                .text_size(t.fs(12.0))
+                                .text_color(ink_alpha(t.text_muted, opacity))
+                                .children(
+                                    [("Ctrl+V", "粘贴"), ("Ctrl+F", "搜索"), ("Ctrl+T", "新建")]
+                                        .into_iter()
+                                        .map(|(key, desc)| {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(t.sp(4.0))
+                                                .child(
+                                                    div()
+                                                        .px(t.sp(4.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(theme::R_BADGE))
+                                                        .bg(t.ctl_fill())
+                                                        .border_1()
+                                                        .border_color(t.border_subtle())
+                                                        .font_family(t.mono_font())
+                                                        .text_size(t.fs(11.0))
+                                                        .text_color(ink_alpha(
+                                                            t.text_secondary,
+                                                            opacity,
+                                                        ))
+                                                        .child(key),
+                                                )
+                                                .child(desc)
+                                        }),
+                                ),
                         ),
                 )
             })

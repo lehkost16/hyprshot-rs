@@ -1,4 +1,5 @@
 use super::*;
+use slate_core::NoteTint;
 
 fn nearest_option_key<'a>(val: f32, options: &[(f32, &'a str)]) -> &'a str {
     options
@@ -9,6 +10,10 @@ fn nearest_option_key<'a>(val: f32, options: &[(f32, &'a str)]) -> &'a str {
 }
 
 impl HubView {
+    // -------------------------------------------------------------------------
+    // Consolidated 3-Tab Settings (`max_w(760px)`, strict 4px grid)
+    // -------------------------------------------------------------------------
+
     pub(super) fn render_settings(
         &self,
         window: &Window,
@@ -24,181 +29,71 @@ impl HubView {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.main_scroll)
-            .p(px(24.0))
+            .p(t.sp(24.0))
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .items_center()
             .child(
-                segmented_trough(t)
-                    .child(filter_pill(
-                        "settings-tab-general",
-                        t,
-                        "常规".to_string(),
-                        section == SettingsSection::General,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::General;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(filter_pill(
-                        "settings-tab-stage",
-                        t,
-                        "舞台与浮卡".to_string(),
-                        section == SettingsSection::Stage,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::Stage;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(filter_pill(
-                        "settings-tab-capture",
-                        t,
-                        "采集与录屏".to_string(),
-                        section == SettingsSection::Capture,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::Capture;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(filter_pill(
-                        "settings-tab-ocr",
-                        t,
-                        "离线模型".to_string(),
-                        section == SettingsSection::OcrModels,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::OcrModels;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(filter_pill(
-                        "settings-tab-external",
-                        t,
-                        "自定义".to_string(),
-                        section == SettingsSection::External,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_section = SettingsSection::External;
-                            cx.notify();
-                        }),
-                    )),
+                div()
+                    .w_full()
+                    .max_w(t.sp(820.0))
+                    .flex()
+                    .flex_col()
+                    .gap(t.sp(20.0))
+                    .child(
+                        div().flex().child(
+                            segmented_trough(t)
+                                .child(segmented_item(
+                                    "settings-tab-general-stage",
+                                    t,
+                                    "常规与舞台",
+                                    section == SettingsSection::GeneralStage,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_section = SettingsSection::GeneralStage;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "settings-tab-capture",
+                                    t,
+                                    "采集与标注",
+                                    section == SettingsSection::Capture,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_section = SettingsSection::Capture;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "settings-tab-models-tools",
+                                    t,
+                                    "离线模型与扩展",
+                                    section == SettingsSection::ModelsTools,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings_section = SettingsSection::ModelsTools;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                    )
+                    .child(match section {
+                        SettingsSection::GeneralStage => {
+                            self.render_general_stage_settings(cx).into_any_element()
+                        }
+                        SettingsSection::Capture => {
+                            self.render_capture_settings(cx).into_any_element()
+                        }
+                        SettingsSection::ModelsTools => self
+                            .render_models_tools_settings(window, cx)
+                            .into_any_element(),
+                    }),
             )
-            .child(match section {
-                SettingsSection::General => self.render_general_settings(cx).into_any_element(),
-                SettingsSection::Stage => self.render_stage_settings(cx).into_any_element(),
-                SettingsSection::Capture => self.render_capture_settings(cx).into_any_element(),
-                SettingsSection::OcrModels => self.render_ocr_settings(cx).into_any_element(),
-                SettingsSection::External => {
-                    self.render_external_settings(window, cx).into_any_element()
-                }
-            })
     }
 
-    pub(super) fn render_stage_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.theme;
-        let tint_key = slate_core::NoteTint::from_key(&self.config.stage.default_tint).as_key();
-        let fs_key = nearest_option_key(
-            self.config.stage.default_font_size,
-            &[(12.5, "12.5"), (14.5, "14.5"), (16.5, "16.5"), (19.0, "19")],
-        );
-        let op_key = nearest_option_key(
-            self.config.stage.default_opacity,
-            &[(1.0, "1.0"), (0.92, "0.92"), (0.82, "0.82"), (0.70, "0.70")],
-        );
-        let monospace = self.config.stage.default_monospace;
-        let auto_fmt = self.config.stage.auto_format_clipboard;
+    // -------------------------------------------------------------------------
+    // Tab 1: 常规与舞台
+    // -------------------------------------------------------------------------
 
-        div().flex().flex_col().gap(px(16.0)).child(settings_group(
-            t,
-            "浮卡与便贴默认",
-            Some("保存后同步应用到当前工作便贴与新创建的独立浮卡".into()),
-            surface_card(t)
-                .child(segmented_row_id(
-                    "stage-tint",
-                    t,
-                    "palette.svg",
-                    "默认纸张色调",
-                    tint_key,
-                    &[
-                        ("Paper", "纸白"),
-                        ("Amber", "暖琥珀"),
-                        ("Sage", "青苔"),
-                        ("Sky", "晴空"),
-                        ("Rose", "玫瑰"),
-                    ],
-                    cx,
-                    |this, val, cx| {
-                        this.config.stage.default_tint = val.to_string();
-                        this.persist_change("已保存", cx);
-                    },
-                ))
-                .child(divider(t))
-                .child(segmented_row_id(
-                    "stage-font-size",
-                    t,
-                    "draw-text.svg",
-                    "默认字号",
-                    fs_key,
-                    &[
-                        ("12.5", "小"),
-                        ("14.5", "标准"),
-                        ("16.5", "较大"),
-                        ("19", "大"),
-                    ],
-                    cx,
-                    |this, val, cx| {
-                        if let Ok(v) = val.parse::<f32>() {
-                            this.config.stage.default_font_size = v;
-                            this.persist_change("已保存", cx);
-                        }
-                    },
-                ))
-                .child(divider(t))
-                .child(segmented_row_id(
-                    "stage-opacity",
-                    t,
-                    "sliders.svg",
-                    "默认不透明度",
-                    op_key,
-                    &[
-                        ("1.0", "100%"),
-                        ("0.92", "92%"),
-                        ("0.82", "82%"),
-                        ("0.70", "70%"),
-                    ],
-                    cx,
-                    |this, val, cx| {
-                        if let Ok(v) = val.parse::<f32>() {
-                            this.config.stage.default_opacity = v;
-                            this.persist_change("已保存", cx);
-                        }
-                    },
-                ))
-                .child(divider(t))
-                .child(compact_toggle_row(
-                    t,
-                    "keyboard.svg",
-                    "默认等宽字体",
-                    monospace,
-                    cx.listener(|this, _, _, cx| {
-                        this.config.stage.default_monospace = !this.config.stage.default_monospace;
-                        this.persist_change("已保存", cx);
-                    }),
-                ))
-                .child(divider(t))
-                .child(compact_toggle_row(
-                    t,
-                    "table.svg",
-                    "剪贴板自动识别排版",
-                    auto_fmt,
-                    cx.listener(|this, _, _, cx| {
-                        this.config.stage.auto_format_clipboard =
-                            !this.config.stage.auto_format_clipboard;
-                        this.persist_change("已保存", cx);
-                    }),
-                )),
-        ))
-    }
-
-    pub(super) fn render_general_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_general_stage_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let media_root = self
             .status
@@ -225,16 +120,217 @@ impl HubView {
         };
         let health_checks = self.status.health_checks.clone();
 
+        let active_tint = NoteTint::from_key(&self.config.stage.default_tint);
+        let fs_key = nearest_option_key(
+            self.config.stage.default_font_size,
+            &[(12.5, "12.5"), (14.5, "14.5"), (16.5, "16.5"), (19.0, "19")],
+        );
+        let op_key = nearest_option_key(
+            self.config.stage.default_opacity,
+            &[(1.0, "1.0"), (0.92, "0.92"), (0.82, "0.82"), (0.70, "0.70")],
+        );
+        let monospace = self.config.stage.default_monospace;
+        let auto_fmt = self.config.stage.auto_format_clipboard;
+
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(t.sp(20.0))
+            // 1. Floating Card & Stage Defaults (with real miniature NoteTint swatches)
             .child(settings_group(
                 t,
-                "存储",
+                "浮卡与工作便贴默认",
+                Some("保存后同步应用到当前工作便贴与新建浮卡".into()),
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
+                    .child(self.render_note_tint_row(t, active_tint, cx))
+                    .child(divider(t))
+                    .child(segmented_row_id(
+                        "stage-font-size",
+                        t,
+                        "draw-text.svg",
+                        "默认字号",
+                        fs_key,
+                        &[
+                            ("12.5", "小"),
+                            ("14.5", "标准"),
+                            ("16.5", "较大"),
+                            ("19", "大"),
+                        ],
+                        cx,
+                        |this, val, cx| {
+                            if let Ok(v) = val.parse::<f32>() {
+                                this.config.stage.default_font_size = v;
+                                this.persist_change("已保存", cx);
+                            }
+                        },
+                    ))
+                    .child(divider(t))
+                    .child(segmented_row_id(
+                        "stage-opacity",
+                        t,
+                        "sliders.svg",
+                        "默认不透明度",
+                        op_key,
+                        &[
+                            ("1.0", "100%"),
+                            ("0.92", "92%"),
+                            ("0.82", "82%"),
+                            ("0.70", "70%"),
+                        ],
+                        cx,
+                        |this, val, cx| {
+                            if let Ok(v) = val.parse::<f32>() {
+                                this.config.stage.default_opacity = v;
+                                this.persist_change("已保存", cx);
+                            }
+                        },
+                    ))
+                    .child(divider(t))
+                    .child(compact_toggle_row(
+                        t,
+                        "code.svg",
+                        "默认等宽字体",
+                        monospace,
+                        cx.listener(|this, _, _, cx| {
+                            this.config.stage.default_monospace =
+                                !this.config.stage.default_monospace;
+                            this.persist_change("已保存", cx);
+                        }),
+                    ))
+                    .child(divider(t))
+                    .child(compact_toggle_row(
+                        t,
+                        "table.svg",
+                        "剪贴板自动识别排版",
+                        auto_fmt,
+                        cx.listener(|this, _, _, cx| {
+                            this.config.stage.auto_format_clipboard =
+                                !this.config.stage.auto_format_clipboard;
+                            this.persist_change("已保存", cx);
+                        }),
+                    )),
+            ))
+            // 2. App & Tray
+            .child(settings_group(
+                t,
+                "应用与托盘",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
+                    .child(segmented_row(
+                        t,
+                        "settings.svg",
+                        "启动方式",
+                        launch,
+                        &[("studio", "打开舞台"), ("tray", "驻留托盘")],
+                        cx,
+                        |this, val, cx| {
+                            this.config.launch = val.to_string();
+                            this.persist_change("已保存", cx);
+                        },
+                    ))
+                    .child(divider(t))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h(t.sp(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(t.sp(12.0))
+                            .child(row_icon_label(t, "slate-mark.svg", "系统托盘"))
+                            .child(if tray_running {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(t.sp(8.0))
+                                    .child(status_dot(t.success, 6.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.fs(12.0))
+                                            .text_color(rgb(t.success))
+                                            .child("运行中"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                studio_button(
+                                    "settings-launch-tray",
+                                    t,
+                                    "启动托盘",
+                                    None,
+                                    None,
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
+                                    cx.listener(|this, _, _, cx| match (this.on_launch_tray)() {
+                                        Ok(()) => {
+                                            this.status.tray_running = true;
+                                            this.set_toast(
+                                                ToastState::Success("系统托盘已启动".into()),
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.status.tray_running = false;
+                                            this.set_toast(ToastState::Error(err), true, cx);
+                                        }
+                                    }),
+                                )
+                                .into_any_element()
+                            }),
+                    )
+                    .child(divider(t))
+                    .child(compact_toggle_row(
+                        t,
+                        "launch.svg",
+                        "开机自启",
+                        tray_autostart,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.status.tray_autostart;
+                            match (this.on_toggle_tray_autostart)(next) {
+                                Ok(()) => {
+                                    this.status.tray_autostart = next;
+                                    this.set_toast(
+                                        ToastState::Success(if next {
+                                            "已开启自启".into()
+                                        } else {
+                                            "已关闭自启".into()
+                                        }),
+                                        true,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    this.set_toast(ToastState::Error(format!("{err}")), true, cx);
+                                }
+                            }
+                        }),
+                    ))
+                    .child(divider(t))
+                    .child(compact_toggle_row(
+                        t,
+                        "bell.svg",
+                        "桌面通知",
+                        notification,
+                        cx.listener(|this, _, _, cx| {
+                            this.config.notification = !this.config.notification;
+                            this.persist_change("已保存", cx);
+                        }),
+                    )),
+            ))
+            // 3. Storage & Retention
+            .child(settings_group(
+                t,
+                "存储与清理",
+                None,
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(path_row(
+                        "settings-open-data-dir",
                         t,
                         "folder-open.svg",
                         "数据目录",
@@ -248,7 +344,7 @@ impl HubView {
                     .child(divider(t))
                     .child(segmented_row(
                         t,
-                        "draw-text.svg",
+                        "file-text.svg",
                         "文件命名",
                         naming_preset,
                         &[
@@ -294,19 +390,24 @@ impl HubView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(t.sp(12.0))
                                     .child(
                                         div()
                                             .text_size(t.fs(12.0))
                                             .text_color(rgb(t.text_muted))
                                             .child("仅清理超期未收藏的截图与录屏，已收藏项永久保留"),
                                     )
-                                    .child(small_pill_btn(
+                                    .child(studio_button(
+                                        "settings-run-cleanup",
                                         t,
                                         "立即清理",
-                                        false,
+                                        None,
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
                                         cx.listener(|this, _, _, cx| {
                                             this.run_cleanup_now(cx);
                                         }),
@@ -314,108 +415,22 @@ impl HubView {
                             )
                     }),
             ))
-            .child(settings_group(
-                t,
-                "应用",
-                None,
-                surface_card(t)
-                    .child(segmented_row(
-                        t,
-                        "settings.svg",
-                        "启动方式",
-                        launch,
-                        &[("studio", "打开工作台"), ("tray", "驻留托盘")],
-                        cx,
-                        |this, val, cx| {
-                            this.config.launch = val.to_string();
-                            this.persist_change("已保存", cx);
-                        },
-                    ))
-                    .child(divider(t))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .child(row_icon_label(t, "slate-mark.svg", "系统托盘"))
-                            .child(if tray_running {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().size(t.sp(7.0)).rounded_full().bg(rgb(t.success)))
-                                    .child(
-                                        div()
-                                            .text_size(t.fs(13.0))
-                                            .text_color(rgb(t.success))
-                                            .child("运行中"),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                small_pill_btn(
-                                    t,
-                                    "启动",
-                                    true,
-                                    cx.listener(|this, _, _, cx| {
-                                        (this.on_launch_tray)();
-                                        this.status.tray_running = true;
-                                        this.toast = ToastState::Success("托盘已启动".into());
-                                        cx.notify();
-                                    }),
-                                )
-                                .into_any_element()
-                            }),
-                    )
-                    .child(divider(t))
-                    .child(compact_toggle_row(
-                        t,
-                        "play.svg",
-                        "开机自启",
-                        tray_autostart,
-                        cx.listener(|this, _, _, cx| {
-                            let next = !this.status.tray_autostart;
-                            match (this.on_toggle_tray_autostart)(next) {
-                                Ok(()) => {
-                                    this.status.tray_autostart = next;
-                                    this.toast = ToastState::Success(if next {
-                                        "已开启自启".into()
-                                    } else {
-                                        "已关闭自启".into()
-                                    });
-                                }
-                                Err(err) => {
-                                    this.toast = ToastState::Error(format!("{err}"));
-                                }
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(divider(t))
-                    .child(compact_toggle_row(
-                        t,
-                        "sparkles.svg",
-                        "桌面通知",
-                        notification,
-                        cx.listener(|this, _, _, cx| {
-                            this.config.notification = !this.config.notification;
-                            this.persist_change("已保存", cx);
-                        }),
-                    )),
-            ))
+            // 4. Global Hotkeys (macOS / Windows)
             .when(cfg!(any(target_os = "macos", target_os = "windows")), |col| {
                 col.child(settings_group(
                     t,
                     "全局快捷键",
                     Some(
                         if cfg!(target_os = "windows") {
-                            "点击按键槽后直接按下组合键，Esc 取消；保存后即时生效"
+                            "点击按键槽后按下组合键，Esc 取消，保存即生效"
                         } else {
-                            "点击按键槽后直接按下组合键，Esc 取消；保存后重启托盘生效"
+                            "点击按键槽后按下组合键，Esc 取消，重启托盘生效"
                         }
                         .into(),
                     ),
-                    surface_card(t)
+                    studio_card(t)
+                        .p(t.sp(16.0))
+                        .gap(t.sp(12.0))
                         .child(self.hotkey_recorder_row(
                             t,
                             "capture-area.svg",
@@ -446,42 +461,48 @@ impl HubView {
                         .child(self.hotkey_recorder_row(
                             t,
                             "ocr.svg",
-                            "文字识别",
+                            "识字翻译",
                             HotkeyTarget::Ocr,
                             self.config.hotkeys_ocr.as_str(),
                             cx,
                         )),
                 ))
             })
+            // 5. Environment Diagnostics (plain Chinese status items, 8px radius — no 999 pills)
             .child(settings_group(
                 t,
                 if cfg!(target_os = "macos") {
-                    "系统权限与状态"
+                    "系统权限与环境"
                 } else {
                     "环境状态"
                 },
-                Some(t.source_label.clone()),
-                surface_card(t)
-                    .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                Some(match t.source_label.as_str() {
+                    "宣纸浅色" => "浅色板岩".to_string(),
+                    "石板深色" => "深色板岩".to_string(),
+                    other => other.to_string(),
+                }),
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
+                    .child(div().flex().flex_wrap().gap(t.sp(8.0)).children(
                         health_checks.into_iter().map(|hc| {
                             div()
-                                .px(t.sp(11.0))
-                                .py(t.sp(5.0))
-                                .rounded(px(999.0))
+                                .h(t.sp(28.0))
+                                .px(t.sp(12.0))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(t.ctl_fill())
                                 .border_1()
-                                .border_color(t.hairline())
+                                .border_color(t.border_subtle())
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .child(div().size(t.sp(7.0)).rounded_full().bg(rgb(if hc.ok {
-                                    t.success
-                                } else {
-                                    t.danger
-                                })))
+                                .gap(t.sp(8.0))
+                                .child(status_dot(
+                                    if hc.ok { t.success } else { t.danger },
+                                    6.0,
+                                ))
                                 .child(
                                     div()
-                                        .text_size(t.fs(12.5))
+                                        .text_size(t.fs(12.0))
                                         .text_color(rgb(t.text_primary))
                                         .child(hc.name),
                                 )
@@ -489,10 +510,11 @@ impl HubView {
                     ))
                     .when(cfg!(target_os = "macos"), |c| {
                         c.child(divider(t)).child(path_row(
+                            "settings-macos-privacy",
                             t,
                             "settings.svg",
                             "系统隐私设置",
-                            "授予屏幕录制与输入监控权限",
+                            "屏幕录制与输入监控权限",
                             "打开系统设置",
                             cx.listener(|this, _, _, _| {
                                 (this.on_open_path)(Path::new(
@@ -502,6 +524,90 @@ impl HubView {
                         ))
                     }),
             ))
+    }
+
+    /// Paper tint row displaying real miniature `NoteTint` swatch dots inside the segmented trough.
+    fn render_note_tint_row(
+        &self,
+        t: &StudioTheme,
+        active_tint: NoteTint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let press_bg = t.ctl_active();
+        let focus_ring = t.focus_ring();
+        div()
+            .w_full()
+            .min_h(t.sp(32.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(t.sp(8.0))
+            .child(row_icon_label(t, "palette.svg", "默认纸张色调"))
+            .child(
+                segmented_trough(t).children(NoteTint::ALL.into_iter().enumerate().map(
+                    |(idx, tint)| {
+                        let active = tint == active_tint;
+                        let paper = note_paper_style(tint, t);
+                        let hover_fg = t.text_primary;
+                        let pill_bg = if active {
+                            t.segmented_pill_bg()
+                        } else {
+                            rgba(0x00000000).into()
+                        };
+                        let border_col = if active {
+                            t.border_subtle()
+                        } else {
+                            rgba(0x00000000).into()
+                        };
+                        div()
+                            .id(("stage-tint", idx))
+                            .h(t.sp(28.0))
+                            .px(t.sp(8.0))
+                            .rounded(theme::inner_radius(theme::R_TROUGH, 2.0))
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .when(active, |d| d.shadow(t.raised_pill_shadows()))
+                            .flex()
+                            .items_center()
+                            .gap(t.sp(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(rgb(hover_fg)))
+                            .active(move |s| s.bg(press_bg))
+                            .focus(move |s| s.border_color(focus_ring))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.config.stage.default_tint = tint.as_key().to_string();
+                                this.active_note_tint = tint;
+                                this.persist_change("已保存", cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(t.sp(12.0))
+                                    .rounded_full()
+                                    .bg(rgb(paper.swatch_hex))
+                                    .border_1()
+                                    .border_color(t.border_strong()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(t.fs(12.0))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if active {
+                                        t.text_primary
+                                    } else {
+                                        t.text_secondary
+                                    }))
+                                    .child(tint.label()),
+                            )
+                    },
+                )),
+            )
     }
 
     fn hotkey_recorder_row(
@@ -524,58 +630,60 @@ impl HubView {
         let clear_id = format!("hotkey-clear-{label}");
 
         div()
+            .w_full()
+            .min_h(t.sp(32.0))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(t.sp(8.0))
             .child(row_icon_label(t, icon, label))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(t.sp(8.0))
                     .when(!is_recording && has_value, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(clear_id))
-                                .px(t.sp(8.0))
-                                .py(t.sp(5.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .text_size(t.fs(12.0))
-                                .text_color(rgb(t.text_muted))
-                                .hover(|s| s.text_color(rgb(t.text_primary)))
-                                .child("清除")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.recording_hotkey = None;
-                                    let toast = if cfg!(target_os = "windows") {
-                                        "已清除"
-                                    } else {
-                                        "已清除（重启托盘生效）"
-                                    };
-                                    this.set_hotkey_value(target, String::new(), toast, cx);
-                                })),
-                        )
+                        el.child(studio_button(
+                            SharedString::from(clear_id),
+                            t,
+                            "清除",
+                            None,
+                            None,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            cx.listener(move |this, _, _, cx| {
+                                this.recording_hotkey = None;
+                                let toast = if cfg!(target_os = "windows") {
+                                    "已清除"
+                                } else {
+                                    "已清除（重启托盘生效）"
+                                };
+                                this.set_hotkey_value(target, String::new(), toast, cx);
+                            }),
+                        ))
                     })
                     .child(
                         div()
                             .id(SharedString::from(row_id))
+                            .h(t.sp(28.0))
                             .px(t.sp(12.0))
-                            .py(t.sp(5.0))
-                            .rounded(px(7.0))
+                            .rounded(px(theme::R_CONTROL))
                             .cursor_pointer()
                             .border_1()
                             .border_color(if is_recording {
-                                gpui::Hsla::from(rgb(t.accent))
+                                t.focus_ring()
                             } else {
-                                t.hairline()
+                                t.border_subtle()
                             })
                             .bg(if is_recording {
-                                gpui::Hsla::from(rgba((t.accent << 8) | 0x24))
+                                theme::with_alpha(t.accent, 0.14)
                             } else {
                                 t.ctl_fill()
                             })
-                            .text_size(t.fs(12.5))
+                            .flex()
+                            .items_center()
+                            .font_family(t.mono_font())
+                            .text_size(t.fs(12.0))
                             .font_weight(if is_recording {
                                 gpui::FontWeight::MEDIUM
                             } else {
@@ -602,7 +710,11 @@ impl HubView {
             )
     }
 
-    pub(super) fn render_capture_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // -------------------------------------------------------------------------
+    // Tab 2: 采集与标注
+    // -------------------------------------------------------------------------
+
+    fn render_capture_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.theme;
         let file_type = normalize_file_type_key(&self.config.file_type);
         let self_timer_str = self.config.self_timer_seconds.to_string();
@@ -636,17 +748,19 @@ impl HubView {
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(t.sp(20.0))
             .child(settings_group(
                 t,
                 "截图与标注",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(segmented_row_id(
                         "shot-format",
                         t,
                         "capture-area.svg",
-                        "格式",
+                        "图片格式",
                         file_type,
                         &[("png", "PNG"), ("jpeg", "JPEG")],
                         cx,
@@ -661,7 +775,7 @@ impl HubView {
                         "timer.svg",
                         "默认延时",
                         &self_timer_str,
-                        &[("0", "关闭"), ("3", "3s"), ("5", "5s"), ("10", "10s")],
+                        &[("0", "即刻"), ("3", "3s"), ("5", "5s"), ("10", "10s")],
                         cx,
                         |this, val, cx| {
                             if let Ok(v) = val.parse::<u32>() {
@@ -675,10 +789,10 @@ impl HubView {
                         "shot-tool",
                         t,
                         "capture-annotate.svg",
-                        "默认工具",
+                        "默认标注工具",
                         active_tool,
                         &[
-                            ("None", "capture-area.svg", None),
+                            ("None", "cursor-pointer.svg", None),
                             ("Rectangle", "draw-rectangle.svg", None),
                             ("Arrow", "draw-arrow.svg", None),
                             ("Pencil", "draw-freehand.svg", None),
@@ -694,7 +808,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "cursor-pointer.svg",
-                        "画完回指针",
+                        "绘制后回到指针",
                         auto_deactivate,
                         cx.listener(|this, _, _, cx| {
                             this.config.editor.auto_deactivate_tool_after_draw =
@@ -706,7 +820,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "edit-copy.svg",
-                        "复制后关闭",
+                        "复制后关闭浮卡",
                         exit_copy,
                         cx.listener(|this, _, _, cx| {
                             this.config.editor.exit_after_copy =
@@ -718,7 +832,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "document-save.svg",
-                        "保存后关闭",
+                        "保存后关闭浮卡",
                         exit_save,
                         cx.listener(|this, _, _, cx| {
                             this.config.editor.exit_after_save =
@@ -729,14 +843,16 @@ impl HubView {
             ))
             .child(settings_group(
                 t,
-                "录屏",
+                "区域录屏",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(segmented_row_id(
                         "rec-format",
                         t,
                         "capture-record.svg",
-                        "格式",
+                        "输出格式",
                         rec_format,
                         &[("mp4", "MP4"), ("gif", "GIF")],
                         cx,
@@ -804,7 +920,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "keyboard.svg",
-                        "键盘与鼠标动效",
+                        "键鼠提示浮层",
                         rec_show_keys,
                         cx.listener(|this, _, _, cx| {
                             this.config.record_show_keys = !this.config.record_show_keys;
@@ -816,7 +932,7 @@ impl HubView {
                             "rec-keys-pos",
                             t,
                             "horizontal.svg",
-                            "键位位置",
+                            "浮层位置",
                             rec_keys_pos,
                             &[
                                 ("bottom-left", "左下"),
@@ -851,14 +967,16 @@ impl HubView {
             ))
             .child(settings_group(
                 t,
-                "长截图",
+                "滚动长截图",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(segmented_row_id(
                         "ls-fps",
                         t,
                         "timer.svg",
-                        "帧率",
+                        "采样帧率",
                         &ls_fps,
                         &[("24", "24fps"), ("30", "30fps"), ("60", "60fps")],
                         cx,
@@ -891,7 +1009,7 @@ impl HubView {
                     .child(icon_segmented_row(
                         "ls-after",
                         t,
-                        "capture-longshot.svg",
+                        "dialog-ok.svg",
                         "完成后",
                         ls_after,
                         &[
@@ -909,31 +1027,50 @@ impl HubView {
             ))
     }
 
-    pub(super) fn render_ocr_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    // -------------------------------------------------------------------------
+    // Tab 3: 离线模型与扩展
+    // -------------------------------------------------------------------------
+
+    fn render_models_tools_settings(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = &self.theme;
         let ocr_order = self.config.ocr.ordered_all_presets();
         let ocr_total = ocr_order.len();
         let ocr_auto_dl = self.config.ocr.auto_download;
         let ocr_open_window = self.config.ocr.open_result_window;
         let ocr_downloading = self.ocr_downloading;
+
         let voice_auto_dl = self.config.voice.auto_download;
         let voice_lang = self.config.voice.resolved_language();
         let voice_target = self.config.voice.default_target.as_str();
         let asr_downloading = self.asr_downloading;
 
+        let ext_items: Vec<(String, HubExternalTool)> = self
+            .config
+            .external
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(t.sp(20.0))
+            // 1. Offline OCR Models
             .child(settings_group(
                 t,
-                "离线 OCR",
+                "离线文字识别 (OCR)",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(compact_toggle_row(
                         t,
                         "ocr.svg",
-                        "自动下载",
+                        "缺省时自动下载",
                         ocr_auto_dl,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_ocr_auto_download(cx);
@@ -943,7 +1080,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "open-external.svg",
-                        "识别后自动打开结果窗口",
+                        "识别后打开结果窗口",
                         ocr_open_window,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_ocr_open_result_window(cx);
@@ -958,48 +1095,52 @@ impl HubView {
                         let is_primary = idx == 0;
 
                         div()
+                            .w_full()
+                            .min_h(t.sp(36.0))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
-                            .py(px(4.0))
+                            .gap(t.sp(12.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(t.sp(8.0))
                                     .child(
-                                        div()
+                                        mono_text(t)
+                                            .h(t.sp(24.0))
                                             .px(t.sp(8.0))
-                                            .py(t.sp(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(if is_primary {
-                                                t.accent_bg
+                                            .rounded(px(theme::R_BADGE))
+                                            .bg(if is_primary {
+                                                rgb(t.accent_bg).into()
                                             } else {
-                                                t.bg_input
-                                            }))
-                                            .text_size(t.fs(12.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                t.ctl_fill()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(t.fs(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(if is_primary {
                                                 t.accent
                                             } else {
-                                                t.text_secondary
+                                                t.text_muted
                                             }))
                                             .child(format!("#{}", idx + 1)),
                                     )
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .text_sm()
+                                            .text_size(t.fs(13.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(t.text_primary))
                                             .child(preset.label()),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(t.fs(12.5))
+                                        mono_text(t)
+                                            .text_size(t.fs(12.0))
                                             .text_color(rgb(t.text_muted))
                                             .child(preset.subtitle()),
                                     ),
@@ -1009,96 +1150,151 @@ impl HubView {
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(t.sp(8.0))
                                     .child(
                                         div()
-                                            .px(t.sp(9.0))
-                                            .py(t.sp(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(if installed {
-                                                rgb(t.success_bg).into()
-                                            } else {
-                                                t.ctl_fill()
-                                            })
-                                            .border_1()
-                                            .border_color(if installed {
-                                                rgb(t.success_border).into()
-                                            } else {
-                                                t.hairline()
-                                            })
-                                            .whitespace_nowrap()
-                                            .text_xs()
-                                            .text_color(rgb(if installed {
-                                                t.success
-                                            } else {
-                                                t.text_muted
-                                            }))
-                                            .child(if installed {
-                                                "已就绪"
-                                            } else {
-                                                "未下载"
-                                            }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(t.sp(8.0))
+                                            .child(status_dot(
+                                                if installed { t.success } else { t.text_muted },
+                                                6.0,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(t.fs(12.0))
+                                                    .text_color(rgb(if installed {
+                                                        t.text_secondary
+                                                    } else {
+                                                        t.text_muted
+                                                    }))
+                                                    .child(if installed {
+                                                        "已就绪"
+                                                    } else {
+                                                        "未下载"
+                                                    }),
+                                            ),
                                     )
-                                    .child(reorder_btn(
-                                        t,
-                                        "↑",
-                                        can_up,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.move_ocr_preset(idx, -1, cx);
-                                        }),
-                                    ))
-                                    .child(reorder_btn(
-                                        t,
-                                        "↓",
-                                        can_down,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.move_ocr_preset(idx, 1, cx);
-                                        }),
-                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(theme::SPACE_1))
+                                            .child(
+                                                studio_icon_button(
+                                                    ("ocr-up", idx),
+                                                    t,
+                                                    "arrow-up.svg",
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Sm,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if can_up {
+                                                            this.move_ocr_preset(idx, -1, cx);
+                                                        }
+                                                    }),
+                                                )
+                                                .when(!can_up, |b| b.opacity(0.35)),
+                                            )
+                                            .child(
+                                                studio_icon_button(
+                                                    ("ocr-down", idx),
+                                                    t,
+                                                    "arrow-down.svg",
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Sm,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if can_down {
+                                                            this.move_ocr_preset(idx, 1, cx);
+                                                        }
+                                                    }),
+                                                )
+                                                .when(!can_down, |b| b.opacity(0.35)),
+                                            ),
+                                    )
                                     .child(if is_downloading {
                                         div()
-                                            .px(t.sp(10.0))
-                                            .py(t.sp(4.5))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(t.bg_input))
-                                            .whitespace_nowrap()
-                                            .text_size(t.fs(12.5))
-                                            .text_color(rgb(t.text_secondary))
+                                            .px(t.sp(8.0))
+                                            .text_size(t.fs(12.0))
+                                            .text_color(rgb(t.accent))
                                             .child("下载中…")
                                             .into_any_element()
                                     } else if !installed {
-                                        small_pill_btn(
+                                        studio_button(
+                                            ("ocr-dl", idx),
                                             t,
                                             "下载",
-                                            true,
+                                            None,
+                                            None,
+                                            ButtonVariant::Primary,
+                                            ButtonSize::Sm,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.download_ocr_preset(preset, cx);
                                             }),
                                         )
                                         .into_any_element()
+                                    } else if self.confirm_delete_ocr == Some(preset) {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(theme::SPACE_1))
+                                            .child(studio_button(
+                                                ("ocr-del-confirm", idx),
+                                                t,
+                                                "确认删除",
+                                                None,
+                                                None,
+                                                ButtonVariant::Danger,
+                                                ButtonSize::Sm,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_ocr_preset(preset, cx);
+                                                }),
+                                            ))
+                                            .child(studio_button(
+                                                ("ocr-del-cancel", idx),
+                                                t,
+                                                "取消",
+                                                None,
+                                                None,
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_ocr = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .into_any_element()
                                     } else {
-                                        icon_square_btn(
+                                        studio_icon_button(
+                                            ("ocr-del", idx),
                                             t,
                                             "trash.svg",
-                                            t.text_secondary,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Sm,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.delete_ocr_preset(preset, cx);
+                                                this.confirm_delete_ocr = Some(preset);
+                                                this.confirm_delete_asr = None;
+                                                cx.notify();
                                             }),
                                         )
+                                        .tooltip(hub_tooltip(t, "删除本地模型"))
                                         .into_any_element()
                                     }),
                             )
                     })),
             ))
+            // 2. Offline Voice ASR (TinyASR)
             .child(settings_group(
                 t,
                 "离线语音速记 (TinyASR)",
                 None,
-                surface_card(t)
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
                     .child(compact_toggle_row(
                         t,
                         "mic.svg",
-                        "自动下载",
+                        "缺省时自动下载",
                         voice_auto_dl,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_voice_auto_download(cx);
@@ -1111,7 +1307,7 @@ impl HubView {
                         "translate.svg",
                         "默认语言",
                         voice_lang.code(),
-                        &[("zh", "中文"), ("en", "EN"), ("yue", "粤语")],
+                        &[("zh", "中文"), ("en", "英文"), ("yue", "粤语")],
                         cx,
                         |this, val, cx| {
                             this.config.voice.language = val.to_string();
@@ -1125,7 +1321,11 @@ impl HubView {
                         "sticky.svg",
                         "完成后",
                         voice_target,
-                        &[("note", "存入便贴"), ("copy", "仅复制"), ("pin", "贴浮卡")],
+                        &[
+                            ("note", "存入便贴"),
+                            ("copy", "仅复制"),
+                            ("pin", "贴为浮卡"),
+                        ],
                         cx,
                         |this, val, cx| {
                             this.config.voice.default_target = val.to_string();
@@ -1133,54 +1333,63 @@ impl HubView {
                         },
                     ))
                     .child(divider(t))
-                    .children(AsrLanguage::ALL.into_iter().map(|lang| {
+                    .children(AsrLanguage::ALL.into_iter().enumerate().map(|(idx, lang)| {
                         let installed = self.is_asr_cached_installed(lang);
                         let is_downloading = asr_downloading == Some(lang);
                         let is_default = lang == voice_lang;
+                        let lang_tag = match lang {
+                            AsrLanguage::Zh => "中文",
+                            AsrLanguage::En => "英文",
+                            AsrLanguage::Yue => "粤语",
+                        };
 
                         div()
+                            .w_full()
+                            .min_h(t.sp(36.0))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
-                            .py(px(4.0))
+                            .gap(t.sp(12.0))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.0))
+                                    .gap(t.sp(8.0))
                                     .child(
                                         div()
+                                            .h(t.sp(24.0))
                                             .px(t.sp(8.0))
-                                            .py(t.sp(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(if is_default {
-                                                t.accent_bg
+                                            .rounded(px(theme::R_BADGE))
+                                            .bg(if is_default {
+                                                rgb(t.accent_bg).into()
                                             } else {
-                                                t.bg_input
-                                            }))
-                                            .text_size(t.fs(12.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                t.ctl_fill()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .text_size(t.fs(12.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(if is_default {
                                                 t.accent
                                             } else {
-                                                t.text_secondary
+                                                t.text_muted
                                             }))
-                                            .child(lang.short_label()),
+                                            .child(lang_tag),
                                     )
                                     .child(
                                         div()
                                             .whitespace_nowrap()
-                                            .text_sm()
+                                            .text_size(t.fs(13.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(t.text_primary))
                                             .child(lang.label()),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(t.fs(12.5))
+                                        mono_text(t)
+                                            .text_size(t.fs(12.0))
                                             .text_color(rgb(t.text_muted))
                                             .child(lang.subtitle()),
                                     ),
@@ -1190,198 +1399,236 @@ impl HubView {
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(t.sp(8.0))
                                     .child(
                                         div()
-                                            .px(t.sp(9.0))
-                                            .py(t.sp(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(if installed {
-                                                rgb(t.success_bg).into()
-                                            } else {
-                                                t.ctl_fill()
-                                            })
-                                            .border_1()
-                                            .border_color(if installed {
-                                                rgb(t.success_border).into()
-                                            } else {
-                                                t.hairline()
-                                            })
-                                            .whitespace_nowrap()
-                                            .text_xs()
-                                            .text_color(rgb(if installed {
-                                                t.success
-                                            } else {
-                                                t.text_muted
-                                            }))
-                                            .child(if installed {
-                                                "已就绪"
-                                            } else {
-                                                "未下载"
-                                            }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(t.sp(8.0))
+                                            .child(status_dot(
+                                                if installed { t.success } else { t.text_muted },
+                                                6.0,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(t.fs(12.0))
+                                                    .text_color(rgb(if installed {
+                                                        t.text_secondary
+                                                    } else {
+                                                        t.text_muted
+                                                    }))
+                                                    .child(if installed {
+                                                        "已就绪"
+                                                    } else {
+                                                        "未下载"
+                                                    }),
+                                            ),
                                     )
                                     .child(if is_downloading {
                                         div()
-                                            .px(t.sp(10.0))
-                                            .py(t.sp(4.5))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(t.bg_input))
-                                            .whitespace_nowrap()
-                                            .text_size(t.fs(12.5))
-                                            .text_color(rgb(t.text_secondary))
+                                            .px(t.sp(8.0))
+                                            .text_size(t.fs(12.0))
+                                            .text_color(rgb(t.accent))
                                             .child("下载中…")
                                             .into_any_element()
                                     } else if !installed {
-                                        small_pill_btn(
+                                        studio_button(
+                                            ("asr-dl", idx),
                                             t,
                                             "下载",
-                                            true,
+                                            None,
+                                            None,
+                                            ButtonVariant::Primary,
+                                            ButtonSize::Sm,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.download_asr_language(lang, cx);
                                             }),
                                         )
                                         .into_any_element()
+                                    } else if self.confirm_delete_asr == Some(lang) {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(theme::SPACE_1))
+                                            .child(studio_button(
+                                                ("asr-del-confirm", idx),
+                                                t,
+                                                "确认删除",
+                                                None,
+                                                None,
+                                                ButtonVariant::Danger,
+                                                ButtonSize::Sm,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_asr_language(lang, cx);
+                                                }),
+                                            ))
+                                            .child(studio_button(
+                                                ("asr-del-cancel", idx),
+                                                t,
+                                                "取消",
+                                                None,
+                                                None,
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_asr = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .into_any_element()
                                     } else {
-                                        icon_square_btn(
+                                        studio_icon_button(
+                                            ("asr-del", idx),
                                             t,
                                             "trash.svg",
-                                            t.text_secondary,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Sm,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.delete_asr_language(lang, cx);
+                                                this.confirm_delete_asr = Some(lang);
+                                                this.confirm_delete_ocr = None;
+                                                cx.notify();
                                             }),
                                         )
+                                        .tooltip(hub_tooltip(t, "删除本地语音模型"))
                                         .into_any_element()
                                     }),
                             )
                     })),
             ))
-    }
-
-    pub(super) fn render_external_settings(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = &self.theme;
-        let ext_items: Vec<(String, HubExternalTool)> = self
-            .config
-            .external
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        settings_group(
-            t,
-            "自定义命令",
-            None,
-            surface_card(t)
-                .when(ext_items.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .py(px(8.0))
-                            .text_sm()
-                            .text_color(rgb(t.text_muted))
-                            .child("暂无自定义命令"),
-                    )
-                })
-                .children(ext_items.into_iter().map(|(name, tool)| {
-                    let run_name = name.clone();
-                    let del_name = name.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
+            // 3. External Custom Commands (also surfaced 1-click in Left Rail)
+            .child(settings_group(
+                t,
+                "自定义命令",
+                Some("已添加的命令会同步显示在左侧栏，方便一键运行".into()),
+                studio_card(t)
+                    .p(t.sp(16.0))
+                    .gap(t.sp(12.0))
+                    .when(ext_items.is_empty(), |card| {
+                        card.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(9.0))
-                                .child(
-                                    svg()
-                                        .path(if name.eq_ignore_ascii_case("ocr") {
-                                            "ocr.svg"
-                                        } else {
-                                            "sparkles.svg"
-                                        })
-                                        .size(t.sp(17.0))
-                                        .text_color(rgb(t.text_secondary)),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(t.text_primary))
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_size(t.fs(12.5))
-                                        .text_color(rgb(t.text_muted))
-                                        .child(truncate_str(&tool.command, 44)),
-                                ),
+                                .py(t.sp(4.0))
+                                .text_size(t.fs(13.0))
+                                .text_color(rgb(t.text_muted))
+                                .child("暂无自定义命令"),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(small_pill_btn(
-                                    t,
-                                    "运行",
-                                    false,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dispatch_action(
-                                            HubAction::External(run_name.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                                .child(icon_square_btn(
-                                    t,
-                                    "trash.svg",
-                                    t.text_secondary,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.delete_external_tool(&del_name, cx);
-                                    }),
-                                )),
-                        )
-                }))
-                .child(divider(t))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(div().w(t.sp(130.0)).child(inline_input_box(
-                            t,
-                            self.new_tool_name_input.clone(),
-                            "名称",
-                            window,
-                            cx,
-                        )))
-                        .child(div().flex_1().min_w_0().child(inline_input_box(
-                            t,
-                            self.new_tool_cmd_input.clone(),
-                            "命令（如 satty -f {path}）",
-                            window,
-                            cx,
-                        )))
-                        .child(small_pill_btn(
-                            t,
-                            "添加",
-                            true,
-                            cx.listener(|this, _, _, cx| {
-                                this.add_external_tool(cx);
+                    })
+                    .children(
+                        ext_items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (name, tool))| {
+                                let run_name = name.clone();
+                                let del_name = name.clone();
+                                div()
+                                    .w_full()
+                                    .min_h(t.sp(32.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(t.sp(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(t.sp(8.0))
+                                            .child(
+                                                svg()
+                                                    .path("terminal.svg")
+                                                    .size(t.sp(16.0))
+                                                    .text_color(rgb(t.text_secondary)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(t.fs(13.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text_primary))
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                mono_text(t)
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(t.fs(12.0))
+                                                    .text_color(rgb(t.text_muted))
+                                                    .child(tool.command),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(t.sp(4.0))
+                                            .child(studio_button(
+                                                ("ext-run", idx),
+                                                t,
+                                                "运行",
+                                                None,
+                                                None,
+                                                ButtonVariant::Secondary,
+                                                ButtonSize::Sm,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.dispatch_action(
+                                                        HubAction::External(run_name.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(studio_icon_button(
+                                                ("ext-del", idx),
+                                                t,
+                                                "trash.svg",
+                                                ButtonVariant::Ghost,
+                                                ButtonSize::Sm,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.delete_external_tool(&del_name, cx);
+                                                }),
+                                            )),
+                                    )
                             }),
-                        )),
-                ),
-        )
+                    )
+                    .child(divider(t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(t.sp(8.0))
+                            .child(div().w(t.sp(136.0)).child(inline_input_box(
+                                t,
+                                self.new_tool_name_input.clone(),
+                                "名称",
+                                window,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w(t.sp(200.0)).child(inline_input_box(
+                                t,
+                                self.new_tool_cmd_input.clone(),
+                                "命令（如 satty -f {path}）",
+                                window,
+                                cx,
+                            )))
+                            .child(studio_button(
+                                "ext-add",
+                                t,
+                                "添加",
+                                Some("plus.svg"),
+                                None,
+                                ButtonVariant::Primary,
+                                ButtonSize::Lg,
+                                cx.listener(|this, _, _, cx| {
+                                    this.add_external_tool(cx);
+                                }),
+                            )),
+                    ),
+            ))
     }
 }

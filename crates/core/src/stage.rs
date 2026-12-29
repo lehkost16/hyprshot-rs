@@ -181,32 +181,79 @@ pub fn send_hub_ipc(_cmd: &StageIpcCommand) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageIpcError {
+    AlreadyRunning(PathBuf),
+    Connect(String),
+    Serialize(String),
+    Io(String),
+    NoAck,
+}
+
+impl std::fmt::Display for StageIpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning(p) => write!(
+                f,
+                "IPC socket already owned by active instance: {}",
+                p.display()
+            ),
+            Self::Connect(e) => write!(f, "IPC connect failed: {e}"),
+            Self::Serialize(e) => write!(f, "IPC serialize failed: {e}"),
+            Self::Io(e) => write!(f, "IPC I/O failed: {e}"),
+            Self::NoAck => write!(f, "IPC server did not acknowledge command"),
+        }
+    }
+}
+
+impl std::error::Error for StageIpcError {}
+
+const IPC_READ_WRITE_TIMEOUT_MS: u64 = 2_000;
+const IPC_MAX_LINE_BYTES: usize = 256 * 1024;
+
 #[cfg(unix)]
-pub fn send_stage_ipc_at(path: &std::path::Path, cmd: &StageIpcCommand) -> bool {
-    use std::io::{BufRead, BufReader, Write};
+pub fn send_stage_ipc_at_checked(
+    path: &std::path::Path,
+    cmd: &StageIpcCommand,
+) -> Result<(), StageIpcError> {
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    let Ok(mut stream) = UnixStream::connect(path) else {
-        return false;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let Ok(mut line) = serde_json::to_string(cmd) else {
-        return false;
-    };
+    let mut stream =
+        UnixStream::connect(path).map_err(|e| StageIpcError::Connect(e.to_string()))?;
+    let timeout = Some(Duration::from_millis(250));
+    let _ = stream.set_write_timeout(timeout);
+    let _ = stream.set_read_timeout(timeout);
+    let mut line =
+        serde_json::to_string(cmd).map_err(|e| StageIpcError::Serialize(e.to_string()))?;
     line.push('\n');
-    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-        return false;
-    }
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| StageIpcError::Io(e.to_string()))?;
     let mut ack = String::new();
-    BufReader::new(stream).read_line(&mut ack).is_ok() && ack.trim() == "ok"
+    let limited = stream.take(1024);
+    BufReader::new(limited)
+        .read_line(&mut ack)
+        .map_err(|e| StageIpcError::Io(e.to_string()))?;
+    if ack.trim() == "ok" {
+        Ok(())
+    } else {
+        Err(StageIpcError::NoAck)
+    }
+}
+
+#[cfg(unix)]
+pub fn send_stage_ipc_at(path: &std::path::Path, cmd: &StageIpcCommand) -> bool {
+    send_stage_ipc_at_checked(path, cmd).is_ok()
 }
 
 #[cfg(unix)]
 pub struct StageIpcServer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path: PathBuf,
+    inode: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -220,16 +267,45 @@ impl StageIpcServer {
     }
 
     pub fn start_at(path: PathBuf) -> Option<(Self, std::sync::mpsc::Receiver<StageIpcCommand>)> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, mpsc};
+        use std::time::Duration;
 
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::remove_file(&path);
+        // Probe an existing socket before unlinking so we never hijack a live instance.
+        if path.exists() {
+            match UnixStream::connect(&path) {
+                Ok(_) => {
+                    eprintln!(
+                        "slate ipc: active instance already owns socket {}; refusing to replace",
+                        path.display()
+                    );
+                    return None;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "slate ipc: cannot probe existing socket {} ({err}); refusing to remove",
+                        path.display()
+                    );
+                    return None;
+                }
+            }
+        }
         let listener = UnixListener::bind(&path).ok()?;
+        let inode = std::fs::symlink_metadata(&path).ok().map(|m| m.ino());
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let (tx, rx) = mpsc::channel();
@@ -237,6 +313,7 @@ impl StageIpcServer {
         std::thread::Builder::new()
             .name("slate-stage-ipc".into())
             .spawn(move || {
+                let io_timeout = Some(Duration::from_millis(IPC_READ_WRITE_TIMEOUT_MS));
                 for stream in listener.incoming() {
                     if stop_thread.load(Ordering::Relaxed) {
                         break;
@@ -244,17 +321,23 @@ impl StageIpcServer {
                     let Ok(mut stream) = stream else {
                         continue;
                     };
-                    let mut buf = String::new();
-                    let ok = BufReader::new(match stream.try_clone() {
+                    let _ = stream.set_read_timeout(io_timeout);
+                    let _ = stream.set_write_timeout(io_timeout);
+                    let reader_stream = match stream.try_clone() {
                         Ok(s) => s,
                         Err(_) => continue,
-                    })
-                    .read_line(&mut buf)
-                    .is_ok();
-                    if !ok {
+                    };
+                    let mut buf = Vec::new();
+                    let read_res =
+                        BufReader::new(reader_stream.take((IPC_MAX_LINE_BYTES + 1) as u64))
+                            .read_until(b'\n', &mut buf);
+                    if read_res.is_err() || buf.len() > IPC_MAX_LINE_BYTES {
                         continue;
                     }
-                    let Ok(cmd) = serde_json::from_str::<StageIpcCommand>(buf.trim()) else {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        continue;
+                    };
+                    let Ok(cmd) = serde_json::from_str::<StageIpcCommand>(line.trim()) else {
                         continue;
                     };
                     let _ = stream.write_all(b"ok\n");
@@ -266,20 +349,34 @@ impl StageIpcServer {
             })
             .ok()?;
 
-        Some((Self { stop, path }, rx))
+        Some((Self { stop, path, inode }, rx))
     }
 }
 
 #[cfg(unix)]
 impl Drop for StageIpcServer {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::net::UnixStream;
         use std::sync::atomic::Ordering;
+        use std::time::Duration;
 
         self.stop.store(true, Ordering::Relaxed);
         // Unblock the blocking `accept()` loop cleanly.
-        let _ = UnixStream::connect(&self.path);
-        let _ = std::fs::remove_file(&self.path);
+        if let Ok(stream) = UnixStream::connect(&self.path) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        }
+        // Only remove the socket if it still matches the inode this server bound.
+        let same_inode = match self.inode {
+            Some(expected) => std::fs::symlink_metadata(&self.path)
+                .ok()
+                .is_some_and(|m| m.ino() == expected),
+            None => true,
+        };
+        if same_inode {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

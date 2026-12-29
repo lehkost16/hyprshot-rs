@@ -24,8 +24,9 @@ use slate_ui::ocr::{self, OcrModelPreset, TranslateDirection, TranslateResult};
 use slate_ui::qr;
 use slate_ui::renderer::{render_text_card, rgba_to_render_image};
 use slate_ui::ui::primitives::{
-    PillTone, hairline_divider, inspector_section_label, keycap, segmented_pill, segmented_trough,
-    studio_card, studio_pill_button, studio_toggle,
+    ButtonSize, ButtonVariant, hairline_divider, inspector_section_label, keycap, mono_text,
+    segmented_item, segmented_trough, status_dot, studio_button, studio_card, studio_icon_button,
+    toggle_switch,
 };
 use slate_ui::ui::text_input::{TextEditor, TextEditorEvent};
 use slate_ui::ui::theme::{self, StudioTheme};
@@ -54,7 +55,6 @@ enum ToastState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     Stage,
-    Vault,
     ToolOcr,
     ToolColor,
     ToolQr,
@@ -63,11 +63,9 @@ enum Route {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection {
-    General,
-    Stage,
+    GeneralStage,
     Capture,
-    OcrModels,
-    External,
+    ModelsTools,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +148,8 @@ pub struct HubView {
     vault_filter: VaultFilter,
     vault_sort: VaultSort,
     gallery_search_input: Entity<TextEditor>,
+    focus_search_pending: bool,
+    blur_search_pending: bool,
     config: HubConfig,
     default_config: HubConfig,
     status: HubRuntimeStatus,
@@ -166,12 +166,11 @@ pub struct HubView {
     on_run_cleanup: RunCleanupCallback,
     selected_action: Arc<Mutex<Option<HubAction>>>,
     toast: ToastState,
-    last_seen_toast: ToastState,
     toast_gen: u64,
     confirm_reset: bool,
     titlebar_drag_origin: Option<gpui::Point<gpui::Pixels>>,
 
-    // Vault + Inspector state
+    // Stage Grid + Inspector state
     selected_vault: Option<VaultSelection>,
     pending_delete: Option<VaultSelection>,
     renaming_note_id: Option<String>,
@@ -179,6 +178,7 @@ pub struct HubView {
     focus_note_rename_pending: bool,
     favorites: slate_core::VaultFavorites,
     sticky_notes: Vec<slate_core::note_store::StickyNoteSummary>,
+    active_note_tint: slate_core::NoteTint,
     thumbnails: HashMap<PathBuf, Arc<RenderImage>>,
     thumb_rgba: HashMap<PathBuf, Arc<RgbaImage>>,
     thumbs_loading: HashSet<PathBuf>,
@@ -207,6 +207,7 @@ pub struct HubView {
     card_text_input: Entity<TextEditor>,
     card_preview_rgba: Option<RgbaImage>,
     card_preview_img: Option<Arc<RenderImage>>,
+    card_preview_error: Option<String>,
     card_decoded_qr: Option<String>,
 
     // Settings state
@@ -214,8 +215,10 @@ pub struct HubView {
     new_tool_cmd_input: Entity<TextEditor>,
     ocr_installed: [bool; 3],
     ocr_downloading: Option<OcrModelPreset>,
+    confirm_delete_ocr: Option<OcrModelPreset>,
     asr_installed: [bool; 3],
     asr_downloading: Option<AsrLanguage>,
+    confirm_delete_asr: Option<AsrLanguage>,
     recording_hotkey: Option<HotkeyTarget>,
     _hub_ipc: Option<slate_core::StageIpcServer>,
 }
@@ -226,6 +229,17 @@ enum HotkeyTarget {
     Record,
     Longshot,
     Ocr,
+}
+
+fn route_from_ipc_id(id: &str) -> Route {
+    match id {
+        "settings" => Route::Settings,
+        "ocr" => Route::ToolOcr,
+        "color" => Route::ToolColor,
+        "qr" => Route::ToolQr,
+        // `capture` / `history` / `vault` all land smoothly on the unified Stage workspace.
+        _ => Route::Stage,
+    }
 }
 
 fn key_event_to_hotkey_spec(
@@ -339,42 +353,44 @@ impl HubView {
     ) -> Self {
         let theme = StudioTheme::detect_with_ui_scale();
         let ui_scale = theme.ui_scale();
-        let text_rgba = hex_rgb_to_rgba_u8(theme.text_primary);
-        let muted_rgba = hex_rgb_to_rgba_u8(theme.text_muted);
         let default_accent_rgb = hex_rgb_to_array(theme.accent);
 
         let (route, settings_section) = match initial_tab {
-            HubTab::Capture => (Route::Stage, SettingsSection::General),
-            HubTab::History => (Route::Vault, SettingsSection::General),
-            HubTab::Settings => (Route::Settings, SettingsSection::General),
+            HubTab::Capture | HubTab::History => (Route::Stage, SettingsSection::GeneralStage),
+            HubTab::Settings => (Route::Settings, SettingsSection::GeneralStage),
         };
 
         let gallery_search_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
             ed.single_line = true;
             ed.min_height = (20.0 * ui_scale).round();
             ed.font_size = 13.0 * ui_scale;
-            ed.color = text_rgba;
             ed.placeholder = "搜索".to_string();
-            ed.placeholder_color = muted_rgba;
             ed
         });
-        cx.subscribe(&gallery_search_input, |_, _, ev: &TextEditorEvent, cx| {
-            if matches!(ev, TextEditorEvent::Changed | TextEditorEvent::Commit) {
-                cx.notify();
-            }
-        })
+        cx.subscribe(
+            &gallery_search_input,
+            |this: &mut HubView, _, ev: &TextEditorEvent, cx| match ev {
+                TextEditorEvent::Changed | TextEditorEvent::Commit => cx.notify(),
+                TextEditorEvent::Cancel => {
+                    this.blur_search_pending = true;
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         let ocr_source_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
-            ed.min_height = (132.0 * ui_scale).round();
-            ed.font_size = 14.5 * ui_scale;
-            ed.color = text_rgba;
+            ed.soft_wrap = true;
+            ed.min_height = (148.0 * ui_scale).round();
+            ed.font_size = 14.0 * ui_scale;
             ed
         });
         cx.subscribe(
@@ -389,18 +405,21 @@ impl HubView {
 
         let card_text_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
-            ed.color = text_rgba;
+            ed.enter_inserts_newline = true;
+            ed.soft_wrap = true;
+            ed.min_height = (136.0 * ui_scale).round();
+            ed.font_size = 13.5 * ui_scale;
             ed
         });
         cx.subscribe(
             &card_text_input,
             |this: &mut HubView, _, ev: &TextEditorEvent, cx| match ev {
-                TextEditorEvent::Changed => cx.notify(),
-                TextEditorEvent::Commit => this.rebuild_card_preview(cx),
+                TextEditorEvent::Changed | TextEditorEvent::Commit => {
+                    this.rebuild_card_preview(cx);
+                }
                 TextEditorEvent::Cancel => {}
             },
         )
@@ -408,11 +427,12 @@ impl HubView {
 
         let new_tool_name_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
-            ed.color = text_rgba;
+            ed.single_line = true;
+            ed.min_height = (20.0 * ui_scale).round();
+            ed.font_size = 13.0 * ui_scale;
             ed
         });
         cx.subscribe(&new_tool_name_input, |_, _, ev: &TextEditorEvent, cx| {
@@ -421,13 +441,15 @@ impl HubView {
             }
         })
         .detach();
+
         let new_tool_cmd_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
-            ed.color = text_rgba;
+            ed.single_line = true;
+            ed.min_height = (20.0 * ui_scale).round();
+            ed.font_size = 13.0 * ui_scale;
             ed
         });
         cx.subscribe(
@@ -442,13 +464,12 @@ impl HubView {
 
         let note_rename_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
             ed.single_line = true;
             ed.min_height = (20.0 * ui_scale).round();
             ed.font_size = 13.0 * ui_scale;
-            ed.color = text_rgba;
-            ed.placeholder_color = [142, 142, 152, 200];
             ed.placeholder = "输入名称（留空恢复默认）".to_string();
             ed
         });
@@ -476,6 +497,7 @@ impl HubView {
         let active_color = color_palette.first().copied().unwrap_or(default_accent_rgb);
         let favorites = slate_core::load_favorites();
         let sticky_notes = slate_core::note_store::list_sticky_notes();
+        let active_note_tint = slate_core::note_store::load_workspace().tint;
         let selected_vault = status
             .catalog_items
             .first()
@@ -511,6 +533,8 @@ impl HubView {
             vault_filter: VaultFilter::All,
             vault_sort: VaultSort::Newest,
             gallery_search_input,
+            focus_search_pending: false,
+            blur_search_pending: false,
             config,
             default_config,
             status,
@@ -527,7 +551,6 @@ impl HubView {
             on_run_cleanup,
             selected_action,
             toast: ToastState::Idle,
-            last_seen_toast: ToastState::Idle,
             toast_gen: 0,
             confirm_reset: false,
             titlebar_drag_origin: None,
@@ -538,6 +561,7 @@ impl HubView {
             focus_note_rename_pending: false,
             favorites,
             sticky_notes,
+            active_note_tint,
             thumbnails: HashMap::new(),
             thumb_rgba: HashMap::new(),
             thumbs_loading: HashSet::new(),
@@ -560,13 +584,16 @@ impl HubView {
             card_text_input,
             card_preview_rgba: None,
             card_preview_img: None,
+            card_preview_error: None,
             card_decoded_qr: None,
             new_tool_name_input,
             new_tool_cmd_input,
             ocr_installed,
             ocr_downloading: None,
+            confirm_delete_ocr: None,
             asr_installed,
             asr_downloading: None,
+            confirm_delete_asr: None,
             recording_hotkey: None,
             _hub_ipc: hub_ipc,
         };
@@ -588,12 +615,7 @@ impl HubView {
                             for cmd in cmds {
                                 match cmd {
                                     slate_core::StageIpcCommand::ActivateTab { id } => {
-                                        let next = match id.as_str() {
-                                            "history" | "vault" => Route::Vault,
-                                            "settings" => Route::Settings,
-                                            _ => Route::Stage,
-                                        };
-                                        view.navigate(next, cx);
+                                        view.navigate(route_from_ipc_id(&id), cx);
                                         cx.activate(true);
                                     }
                                     slate_core::StageIpcCommand::FocusHub => {
@@ -650,34 +672,37 @@ impl HubView {
             return false;
         }
         self.theme = fresh;
-        let ui_scale = self.theme.ui_scale();
-        let text_rgba = hex_rgb_to_rgba_u8(self.theme.text_primary);
-        let muted_rgba = hex_rgb_to_rgba_u8(self.theme.text_muted);
+        let t = &self.theme;
+        let ui_scale = t.ui_scale();
         self.gallery_search_input.update(cx, |ed, _| {
-            ed.color = text_rgba;
-            ed.placeholder_color = muted_rgba;
+            ed.apply_theme(t);
             ed.min_height = (20.0 * ui_scale).round();
             ed.font_size = 13.0 * ui_scale;
         });
         self.ocr_source_input.update(cx, |ed, _| {
-            ed.color = text_rgba;
-            ed.min_height = (132.0 * ui_scale).round();
-            ed.font_size = 14.5 * ui_scale;
+            ed.apply_theme(t);
+            ed.min_height = (148.0 * ui_scale).round();
+            ed.font_size = 14.0 * ui_scale;
         });
         self.card_text_input.update(cx, |ed, _| {
-            ed.color = text_rgba;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
+            ed.apply_theme(t);
+            ed.min_height = (136.0 * ui_scale).round();
+            ed.font_size = 13.5 * ui_scale;
         });
         self.new_tool_name_input.update(cx, |ed, _| {
-            ed.color = text_rgba;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
+            ed.apply_theme(t);
+            ed.min_height = (20.0 * ui_scale).round();
+            ed.font_size = 13.0 * ui_scale;
         });
         self.new_tool_cmd_input.update(cx, |ed, _| {
-            ed.color = text_rgba;
-            ed.min_height = (22.0 * ui_scale).round();
-            ed.font_size = 14.0 * ui_scale;
+            ed.apply_theme(t);
+            ed.min_height = (20.0 * ui_scale).round();
+            ed.font_size = 13.0 * ui_scale;
+        });
+        self.note_rename_input.update(cx, |ed, _| {
+            ed.apply_theme(t);
+            ed.min_height = (20.0 * ui_scale).round();
+            ed.font_size = 13.0 * ui_scale;
         });
         true
     }
@@ -697,7 +722,7 @@ impl HubView {
         .detach();
     }
 
-    /// Periodically refreshes runtime session status, media directories, and desktop theme
+    /// Periodically refreshes runtime session status, media directories, workspace tint, and desktop theme
     /// on a background executor without stalling UI frames.
     fn start_live_watcher(&self, cx: &mut Context<Self>) {
         let on_status = self.on_refresh_status.clone();
@@ -720,14 +745,15 @@ impl HubView {
                 };
                 let status_cb = on_status.clone();
                 let recent_cb = on_recent.clone();
-                let (live_status, fresh_items, fresh_notes, fresh_theme) = cx
+                let (live_status, fresh_items, fresh_notes, fresh_tint, fresh_theme) = cx
                     .background_executor()
                     .spawn(async move {
                         let st = status_cb();
                         let items = recent_cb(&s_dir, &r_dir);
                         let notes = slate_core::note_store::list_sticky_notes();
+                        let tint = slate_core::note_store::load_workspace().tint;
                         let theme = StudioTheme::detect_with_ui_scale();
-                        (st, items, notes, theme)
+                        (st, items, notes, tint, theme)
                     })
                     .await;
                 let updated = this.update(cx, |view, cx| {
@@ -742,6 +768,10 @@ impl HubView {
                         view.status.longshot_active = ls;
                         view.status.voice_active = voice;
                         view.status.tray_running = tray;
+                        changed = true;
+                    }
+                    if view.active_note_tint != fresh_tint {
+                        view.active_note_tint = fresh_tint;
                         changed = true;
                     }
                     if view.apply_detected_theme(fresh_theme, cx) {
@@ -788,7 +818,7 @@ impl HubView {
 
     fn any_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         match self.route {
-            Route::Vault => {
+            Route::Stage => {
                 self.gallery_search_input
                     .read(cx)
                     .focus_handle
@@ -820,7 +850,7 @@ impl HubView {
                         .focus_handle
                         .is_focused(window)
             }
-            Route::Stage | Route::ToolColor => false,
+            Route::ToolColor => false,
         }
     }
 
@@ -835,7 +865,7 @@ impl HubView {
             if let Some(latest) = self.color_palette.first().copied() {
                 self.active_color = latest;
             }
-        } else if matches!(route, Route::Stage | Route::Vault) {
+        } else if route == Route::Stage {
             self.refresh_sticky_notes();
         }
         cx.notify();
@@ -843,6 +873,7 @@ impl HubView {
 
     fn refresh_sticky_notes(&mut self) {
         self.sticky_notes = slate_core::note_store::list_sticky_notes();
+        self.active_note_tint = slate_core::note_store::load_workspace().tint;
     }
 
     fn navigate_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
@@ -853,6 +884,17 @@ impl HubView {
         self.pending_delete = None;
         self.recording_hotkey = None;
         cx.notify();
+    }
+
+    fn cycle_self_timer(&mut self, cx: &mut Context<Self>) {
+        let next = next_self_timer_secs(self.config.self_timer_seconds);
+        self.config.self_timer_seconds = next;
+        let label = if next == 0 {
+            "已设为即刻截图"
+        } else {
+            "已更新截图延时"
+        };
+        self.persist_change(label, cx);
     }
 
     fn dispatch_action(&mut self, action: HubAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -957,10 +999,12 @@ impl HubView {
                 {
                     continue;
                 }
+                let fmt_label = note_format_label(note.format_tag).to_lowercase();
                 if query.is_empty()
                     || note.title.to_lowercase().contains(&query)
                     || note.content.to_lowercase().contains(&query)
                     || note.format_tag.to_lowercase().contains(&query)
+                    || fmt_label.contains(&query)
                 {
                     entries.push(VaultEntry::Note(note.clone()));
                 }
@@ -986,16 +1030,6 @@ impl HubView {
             }
         }
         entries
-    }
-
-    fn unified_stage_catalog(&self) -> slate_core::StageCatalog {
-        let media = self
-            .status
-            .recent_items
-            .iter()
-            .map(HubRecentItem::to_stage_item)
-            .collect();
-        slate_core::StageCatalog::from_parts(media, &self.sticky_notes)
     }
 
     fn step_vault_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1279,7 +1313,7 @@ impl HubView {
             self.ensure_preview_loaded(&sel, cx);
         }
         if notify_toast {
-            self.set_toast(ToastState::Success("已刷新暂存库".to_string()), true, cx);
+            self.set_toast(ToastState::Success("已刷新舞台".to_string()), true, cx);
         } else {
             cx.notify();
         }
@@ -1525,8 +1559,7 @@ impl HubView {
     fn clear_ocr_workspace(&mut self, cx: &mut Context<Self>) {
         self.ocr_auto_translate_after_ocr = false;
         self.set_ocr_source(None, String::new(), cx);
-        self.toast = ToastState::Idle;
-        cx.notify();
+        self.set_toast(ToastState::Idle, false, cx);
     }
 
     fn start_in_app_ocr_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -1546,8 +1579,7 @@ impl HubView {
         self.ocr_translated = None;
         self.ocr_translate_error = None;
         self.route = Route::ToolOcr;
-        self.toast = ToastState::Success("正在识别文字…".to_string());
-        cx.notify();
+        self.set_toast(ToastState::Success("正在识别文字…".to_string()), false, cx);
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1577,8 +1609,11 @@ impl HubView {
         self.ocr_translated = None;
         self.ocr_translate_error = None;
         self.route = Route::ToolOcr;
-        self.toast = ToastState::Success("正在识别剪贴板图片…".to_string());
-        cx.notify();
+        self.set_toast(
+            ToastState::Success("正在识别剪贴板图片…".to_string()),
+            false,
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1609,14 +1644,20 @@ impl HubView {
             if !trimmed.is_empty() {
                 self.route = Route::ToolOcr;
                 self.set_ocr_source(Some("剪贴板文本".to_string()), trimmed, cx);
-                self.toast = ToastState::Success("已载入剪贴板文字".to_string());
-                cx.notify();
+                self.set_toast(
+                    ToastState::Success("已载入剪贴板文字".to_string()),
+                    true,
+                    cx,
+                );
                 return;
             }
         }
 
-        self.toast = ToastState::Error("剪贴板中没有图片或文字".to_string());
-        cx.notify();
+        self.set_toast(
+            ToastState::Error("剪贴板中没有图片或文字".to_string()),
+            true,
+            cx,
+        );
     }
 
     fn pick_and_ocr_file(&mut self, cx: &mut Context<Self>) {
@@ -1653,7 +1694,7 @@ impl HubView {
                     ed.reset("");
                     cx.notify();
                 });
-                self.toast = ToastState::Success("未检测到文字".to_string());
+                self.set_toast(ToastState::Success("未检测到文字".to_string()), true, cx);
             }
             Ok(lines) => {
                 let joined = lines.join("\n");
@@ -1666,13 +1707,16 @@ impl HubView {
                     self.run_translation_for(joined, cx);
                     return;
                 }
-                self.toast = ToastState::Success("识别完成并已复制原文".to_string());
+                self.set_toast(
+                    ToastState::Success("识别完成并已复制原文".to_string()),
+                    true,
+                    cx,
+                );
             }
             Err(err) => {
-                self.toast = ToastState::Error(format!("识别失败: {err}"));
+                self.set_toast(ToastState::Error(format!("识别失败: {err}")), true, cx);
             }
         }
-        cx.notify();
     }
 
     fn translate_ocr_content(&mut self, cx: &mut Context<Self>) {
@@ -1681,9 +1725,11 @@ impl HubView {
         }
         let source = self.ocr_source_input.read(cx).content.trim().to_string();
         if source.is_empty() {
-            self.toast =
-                ToastState::Error("请先在原文框输入/粘贴内容，或点击“直接译剪贴板”".to_string());
-            cx.notify();
+            self.set_toast(
+                ToastState::Error("请先输入原文，或点击「导入剪贴板」".to_string()),
+                true,
+                cx,
+            );
             return;
         }
         self.run_translation_for(source, cx);
@@ -1693,8 +1739,7 @@ impl HubView {
         let direction = self.ocr_translate_dir;
         self.ocr_translating = true;
         self.ocr_translate_error = None;
-        self.toast = ToastState::Success("正在翻译…".to_string());
-        cx.notify();
+        self.set_toast(ToastState::Success("正在翻译…".to_string()), false, cx);
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1707,15 +1752,14 @@ impl HubView {
                     Ok(res) => {
                         view.ocr_translated = Some(res);
                         view.ocr_translate_error = None;
-                        view.toast = ToastState::Success("翻译完成".to_string());
+                        view.set_toast(ToastState::Success("翻译完成".to_string()), true, cx);
                     }
                     Err(err) => {
                         let msg = err.to_string();
                         view.ocr_translate_error = Some(msg.clone());
-                        view.toast = ToastState::Error(format!("翻译失败: {msg}"));
+                        view.set_toast(ToastState::Error(format!("翻译失败: {msg}")), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -1742,15 +1786,13 @@ impl HubView {
         self.active_color = rgb_val;
         let hex = color_history::format_hex(rgb_val);
         let _ = slate_ui::clipboard::copy_text_to_clipboard(&hex);
-        self.toast = ToastState::Success(format!("已复制 {hex}"));
-        cx.notify();
+        self.set_toast(ToastState::Success(format!("已复制 {hex}")), true, cx);
     }
 
     fn copy_active_color_format(&mut self, fmt: ColorFormat, cx: &mut Context<Self>) {
         let formatted = format_color(self.active_color, fmt);
         let _ = slate_ui::clipboard::copy_text_to_clipboard(&formatted);
-        self.toast = ToastState::Success(format!("已复制 {formatted}"));
-        cx.notify();
+        self.set_toast(ToastState::Success(format!("已复制 {formatted}")), true, cx);
     }
 
     fn remove_palette_color(&mut self, rgb_val: [u8; 3], cx: &mut Context<Self>) {
@@ -1768,8 +1810,7 @@ impl HubView {
     fn clear_palette(&mut self, cx: &mut Context<Self>) {
         color_history::clear_history();
         self.color_palette.clear();
-        self.toast = ToastState::Success("已清空色板".to_string());
-        cx.notify();
+        self.set_toast(ToastState::Success("已清空色板".to_string()), true, cx);
     }
 
     // -------------------------------------------------------------------------
@@ -1795,6 +1836,7 @@ impl HubView {
         if raw.is_empty() {
             self.card_preview_rgba = None;
             self.card_preview_img = None;
+            self.card_preview_error = None;
             cx.notify();
             return;
         }
@@ -1803,15 +1845,19 @@ impl HubView {
                 Ok(rgba) => {
                     self.card_preview_img = Some(rgba_to_render_image(&rgba));
                     self.card_preview_rgba = Some(rgba);
+                    self.card_preview_error = None;
                 }
                 Err(err) => {
-                    self.toast = ToastState::Error(format!("{err}"));
+                    self.card_preview_img = None;
+                    self.card_preview_rgba = None;
+                    self.card_preview_error = Some(format!("{err}"));
                 }
             },
             CardMode::TextNote => {
                 let rgba = render_text_card(&raw);
                 self.card_preview_img = Some(rgba_to_render_image(&rgba));
                 self.card_preview_rgba = Some(rgba);
+                self.card_preview_error = None;
             }
         }
         cx.notify();
@@ -1824,12 +1870,19 @@ impl HubView {
                 self.card_text_input.update(cx, |ed, _| ed.reset(&trimmed));
                 self.card_decoded_qr = None;
                 self.rebuild_card_preview(cx);
-                self.toast = ToastState::Success("已载入剪贴板文本".to_string());
+                self.set_toast(
+                    ToastState::Success("已载入剪贴板文本".to_string()),
+                    true,
+                    cx,
+                );
                 return;
             }
         }
-        self.toast = ToastState::Error("剪贴板中没有文本内容".to_string());
-        cx.notify();
+        self.set_toast(
+            ToastState::Error("剪贴板中没有文本内容".to_string()),
+            true,
+            cx,
+        );
     }
 
     fn pick_and_scan_qr_file(&mut self, cx: &mut Context<Self>) {
@@ -1858,8 +1911,11 @@ impl HubView {
 
     fn scan_qr_from_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let target = path.to_path_buf();
-        self.toast = ToastState::Success("正在解析二维码…".to_string());
-        cx.notify();
+        self.set_toast(
+            ToastState::Success("正在解析二维码…".to_string()),
+            false,
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1869,26 +1925,22 @@ impl HubView {
                     qr::decode_image(&rgba)
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(Some(decoded)) => {
-                        let _ = slate_ui::clipboard::copy_text_to_clipboard(&decoded);
-                        view.open_in_card_page(
-                            CardMode::QrCode,
-                            &decoded,
-                            Some(decoded.clone()),
-                            cx,
-                        );
-                        view.toast = ToastState::Success("已解码并复制".to_string());
-                    }
-                    Ok(None) => {
-                        view.toast = ToastState::Error("图片中未检测到二维码".to_string());
-                    }
-                    Err(err) => {
-                        view.toast = ToastState::Error(format!("扫码失败: {err}"));
-                    }
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(Some(decoded)) => {
+                    let _ = slate_ui::clipboard::copy_text_to_clipboard(&decoded);
+                    view.open_in_card_page(CardMode::QrCode, &decoded, Some(decoded.clone()), cx);
+                    view.set_toast(ToastState::Success("已解码并复制".to_string()), true, cx);
                 }
-                cx.notify();
+                Ok(None) => {
+                    view.set_toast(
+                        ToastState::Error("图片中未检测到二维码".to_string()),
+                        true,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.set_toast(ToastState::Error(format!("扫码失败: {err}")), true, cx);
+                }
             });
         })
         .detach();
@@ -1896,15 +1948,17 @@ impl HubView {
 
     fn copy_card_preview(&mut self, cx: &mut Context<Self>) {
         let Some(rgba) = &self.card_preview_rgba else {
-            self.toast = ToastState::Error("请先输入内容生成卡片".to_string());
-            cx.notify();
+            self.set_toast(
+                ToastState::Error("请先输入内容生成卡片".to_string()),
+                true,
+                cx,
+            );
             return;
         };
         match slate_ui::clipboard::copy_to_clipboard(rgba) {
-            Ok(()) => self.toast = ToastState::Success("卡片图片已复制".to_string()),
-            Err(err) => self.toast = ToastState::Error(format!("复制失败: {err}")),
+            Ok(()) => self.set_toast(ToastState::Success("卡片图片已复制".to_string()), true, cx),
+            Err(err) => self.set_toast(ToastState::Error(format!("复制失败: {err}")), true, cx),
         }
-        cx.notify();
     }
 
     fn save_card_preview(&mut self, cx: &mut Context<Self>) {
@@ -1953,7 +2007,7 @@ impl HubView {
     }
 
     // -------------------------------------------------------------------------
-    // Settings & OCR Model Management
+    // Settings & Offline Model Management
     // -------------------------------------------------------------------------
 
     fn set_hotkey_value(
@@ -2016,8 +2070,7 @@ impl HubView {
             .to_ascii_lowercase();
         let command = self.new_tool_cmd_input.read(cx).content.trim().to_string();
         if name.is_empty() || command.is_empty() {
-            self.toast = ToastState::Error("需填名称与命令".to_string());
-            cx.notify();
+            self.set_toast(ToastState::Error("需填名称与命令".to_string()), true, cx);
             return;
         }
         self.config
@@ -2042,6 +2095,7 @@ impl HubView {
         let preserved_external = self.config.external.clone();
         self.config = self.default_config.clone();
         self.config.external = preserved_external;
+        self.active_note_tint = self.config.stage.note_tint();
         self.refresh_ocr_installed();
         self.persist_change("已恢复默认", cx);
     }
@@ -2095,13 +2149,19 @@ impl HubView {
 
     fn download_ocr_preset(&mut self, preset: OcrModelPreset, cx: &mut Context<Self>) {
         if self.ocr_downloading.is_some() {
-            self.toast = ToastState::Success("已有模型正在下载，请稍候".to_string());
-            cx.notify();
+            self.set_toast(
+                ToastState::Success("已有模型正在下载，请稍候".to_string()),
+                true,
+                cx,
+            );
             return;
         }
         self.ocr_downloading = Some(preset);
-        self.toast = ToastState::Success(format!("正在下载 {}…", preset.label()));
-        cx.notify();
+        self.set_toast(
+            ToastState::Success(format!("正在下载 {}…", preset.label())),
+            false,
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2113,29 +2173,36 @@ impl HubView {
                 view.refresh_ocr_installed();
                 match result {
                     Ok(_) => {
-                        view.toast = ToastState::Success(format!("已下载 {}", preset.label()));
+                        view.set_toast(
+                            ToastState::Success(format!("已下载 {}", preset.label())),
+                            true,
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        view.toast = ToastState::Error(format!("下载失败: {err}"));
+                        view.set_toast(ToastState::Error(format!("下载失败: {err}")), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn delete_ocr_preset(&mut self, preset: OcrModelPreset, cx: &mut Context<Self>) {
+        self.confirm_delete_ocr = None;
         match ocr::delete_preset_files(preset) {
             Ok(()) => {
                 self.refresh_ocr_installed();
-                self.toast = ToastState::Success(format!("已删除 {}", preset.label()));
+                self.set_toast(
+                    ToastState::Success(format!("已删除 {}", preset.label())),
+                    true,
+                    cx,
+                );
             }
             Err(err) => {
-                self.toast = ToastState::Error(format!("删除失败: {err}"));
+                self.set_toast(ToastState::Error(format!("删除失败: {err}")), true, cx);
             }
         }
-        cx.notify();
     }
 
     fn is_asr_cached_installed(&self, lang: AsrLanguage) -> bool {
@@ -2157,13 +2224,19 @@ impl HubView {
 
     fn download_asr_language(&mut self, lang: AsrLanguage, cx: &mut Context<Self>) {
         if self.asr_downloading.is_some() {
-            self.toast = ToastState::Success("已有语音模型正在下载，请稍候".to_string());
-            cx.notify();
+            self.set_toast(
+                ToastState::Success("已有语音模型正在下载，请稍候".to_string()),
+                true,
+                cx,
+            );
             return;
         }
         self.asr_downloading = Some(lang);
-        self.toast = ToastState::Success(format!("正在下载 {}…", lang.label()));
-        cx.notify();
+        self.set_toast(
+            ToastState::Success(format!("正在下载 {}…", lang.label())),
+            false,
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2175,66 +2248,56 @@ impl HubView {
                 view.refresh_asr_installed();
                 match result {
                     Ok(_) => {
-                        view.toast = ToastState::Success(format!("已下载 {}", lang.label()));
+                        view.set_toast(
+                            ToastState::Success(format!("已下载 {}", lang.label())),
+                            true,
+                            cx,
+                        );
                     }
                     Err(err) => {
-                        view.toast = ToastState::Error(format!("下载失败: {err}"));
+                        view.set_toast(ToastState::Error(format!("下载失败: {err}")), true, cx);
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     fn delete_asr_language(&mut self, lang: AsrLanguage, cx: &mut Context<Self>) {
+        self.confirm_delete_asr = None;
         match asr::delete_language_files(lang) {
             Ok(()) => {
                 self.refresh_asr_installed();
-                self.toast = ToastState::Success(format!("已删除 {}", lang.label()));
+                self.set_toast(
+                    ToastState::Success(format!("已删除 {}", lang.label())),
+                    true,
+                    cx,
+                );
             }
             Err(err) => {
-                self.toast = ToastState::Error(format!("删除失败: {err}"));
+                self.set_toast(ToastState::Error(format!("删除失败: {err}")), true, cx);
             }
         }
-        cx.notify();
     }
 }
 
 impl Render for HubView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(self.theme.rem_size_px()));
-        if !self.any_input_focused(window, cx) && !self.focus_handle.is_focused(window) {
+        if self.blur_search_pending {
+            self.blur_search_pending = false;
             self.focus_handle.focus(window);
-        }
-        if self.toast != self.last_seen_toast {
-            self.last_seen_toast = self.toast.clone();
-            let is_busy = match &self.toast {
-                ToastState::Idle => true,
-                ToastState::Success(m) | ToastState::Error(m) => m.ends_with('…'),
-            };
-            if !is_busy {
-                self.toast_gen = self.toast_gen.wrapping_add(1);
-                let token = self.toast_gen;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(3200))
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        if view.toast_gen == token {
-                            view.toast = ToastState::Idle;
-                            view.last_seen_toast = ToastState::Idle;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
-        }
-
-        if self.focus_note_rename_pending {
+        } else if self.focus_search_pending {
+            self.focus_search_pending = false;
+            self.gallery_search_input
+                .read(cx)
+                .focus_handle
+                .focus(window);
+        } else if self.focus_note_rename_pending {
             self.focus_note_rename_pending = false;
             self.note_rename_input.read(cx).focus_handle.focus(window);
+        } else if !self.any_input_focused(window, cx) && !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window);
         }
 
         let viewport_w = f32::from(window.viewport_size().width);
@@ -2275,41 +2338,64 @@ impl Render for HubView {
                     this.handle_hotkey_record_key(target, ev, cx);
                     return;
                 }
+                let mods = &ev.keystroke.modifiers;
+                let key = ev.keystroke.key.as_str();
+                // Global `Ctrl+K` / `Cmd+K` focuses Stage search from any route.
+                if (mods.control || mods.platform) && !mods.alt && matches!(key, "k" | "K") {
+                    cx.stop_propagation();
+                    if this.route != Route::Stage {
+                        this.navigate(Route::Stage, cx);
+                    }
+                    this.focus_search_pending = true;
+                    cx.notify();
+                    return;
+                }
                 if this.any_input_focused(window, cx)
                     || window.focused(cx).is_some_and(|h| h != this.focus_handle)
                 {
                     return;
                 }
-                let mods = &ev.keystroke.modifiers;
                 if mods.control || mods.alt || mods.platform {
                     return;
                 }
-                let key = ev.keystroke.key.as_str();
                 match key {
                     "escape" | "Escape" => {
                         if this.lightbox_path.is_some() {
                             this.close_media_lightbox(cx);
-                        } else if this.confirm_reset || this.pending_delete.is_some() {
+                        } else if this.confirm_reset
+                            || this.pending_delete.is_some()
+                            || this.confirm_delete_ocr.is_some()
+                            || this.confirm_delete_asr.is_some()
+                        {
                             this.confirm_reset = false;
                             this.pending_delete = None;
+                            this.confirm_delete_ocr = None;
+                            this.confirm_delete_asr = None;
+                            cx.notify();
+                        } else if this.route == Route::Stage
+                            && !this.gallery_search_input.read(cx).content.is_empty()
+                        {
+                            this.gallery_search_input.update(cx, |ed, _| ed.reset(""));
                             cx.notify();
                         } else {
                             window.remove_window();
                             cx.quit();
                         }
                     }
-                    "1" => this.navigate(Route::Stage, cx),
-                    "2" => this.navigate(Route::Vault, cx),
-                    "3" => {
-                        if !matches!(
-                            this.route,
-                            Route::ToolOcr | Route::ToolColor | Route::ToolQr
-                        ) {
-                            this.navigate(Route::ToolOcr, cx);
+                    "/" => {
+                        cx.stop_propagation();
+                        if this.route != Route::Stage {
+                            this.navigate(Route::Stage, cx);
                         }
+                        this.focus_search_pending = true;
+                        cx.notify();
                     }
-                    "4" => this.navigate(Route::Settings, cx),
-                    "s" | "S" | "a" | "A" | "space" if this.route == Route::Stage => {
+                    "1" => this.navigate(Route::Stage, cx),
+                    "2" => this.navigate(Route::ToolOcr, cx),
+                    "3" => this.navigate(Route::ToolColor, cx),
+                    "4" => this.navigate(Route::ToolQr, cx),
+                    "5" => this.navigate(Route::Settings, cx),
+                    "s" | "S" => {
                         let secs = this.config.self_timer_seconds;
                         let act = if secs == 0 {
                             HubAction::SmartCapture
@@ -2318,33 +2404,32 @@ impl Render for HubView {
                         };
                         this.dispatch_action(act, window, cx);
                     }
-                    "v" | "V" => this.dispatch_action(HubAction::VoiceNote, window, cx),
-                    "p" | "P" => this.dispatch_action(HubAction::PinClipboard, window, cx),
-                    "n" | "N" => this.dispatch_action(HubAction::StickyNote, window, cx),
+                    "space" if this.route == Route::Stage => {
+                        let secs = this.config.self_timer_seconds;
+                        let act = if secs == 0 {
+                            HubAction::SmartCapture
+                        } else {
+                            HubAction::SmartCaptureDelayed(secs)
+                        };
+                        this.dispatch_action(act, window, cx);
+                    }
                     "r" | "R" => this.dispatch_action(HubAction::Record, window, cx),
-                    "l" | "L" if this.route == Route::Stage => {
-                        this.dispatch_action(HubAction::Longshot, window, cx);
-                    }
-                    "t" | "T" if this.route == Route::Stage => {
-                        this.dispatch_action(HubAction::Ocr, window, cx);
-                    }
-                    "c" | "C" if this.route == Route::Stage => {
-                        this.dispatch_action(HubAction::ColorPicker, window, cx);
-                    }
-                    "q" | "Q" if this.route == Route::Stage => {
-                        this.dispatch_action(HubAction::ScanQr, window, cx);
-                    }
+                    "l" | "L" => this.dispatch_action(HubAction::Longshot, window, cx),
+                    "n" | "N" => this.dispatch_action(HubAction::StickyNote, window, cx),
+                    "p" | "P" => this.dispatch_action(HubAction::PinClipboard, window, cx),
+                    "v" | "V" => this.dispatch_action(HubAction::VoiceNote, window, cx),
+                    "t" | "T" => this.dispatch_action(HubAction::Ocr, window, cx),
+                    "c" | "C" => this.dispatch_action(HubAction::ColorPicker, window, cx),
+                    "q" | "Q" => this.dispatch_action(HubAction::ScanQr, window, cx),
                     "o" | "O" => this.pick_and_edit_image(cx),
-                    "left" | "Left" | "up" | "Up" | "k" | "h" if this.route == Route::Vault => {
+                    "left" | "Left" | "up" | "Up" if this.route == Route::Stage => {
                         this.step_vault_selection(-1, cx);
                     }
-                    "right" | "Right" | "down" | "Down" | "j" | "l"
-                        if this.route == Route::Vault =>
-                    {
+                    "right" | "Right" | "down" | "Down" if this.route == Route::Stage => {
                         this.step_vault_selection(1, cx);
                     }
                     "delete" | "Delete" | "backspace" | "Backspace"
-                        if this.route == Route::Vault =>
+                        if this.route == Route::Stage =>
                     {
                         match this.selected_vault.clone() {
                             Some(VaultSelection::Media(sel)) => this.delete_recent_item(&sel, cx),
@@ -2352,7 +2437,7 @@ impl Render for HubView {
                             None => {}
                         }
                     }
-                    "enter" | "Return" if this.route == Route::Vault => {
+                    "enter" | "Return" if this.route == Route::Stage => {
                         match this.selected_vault.clone() {
                             Some(VaultSelection::Media(sel)) => {
                                 if let Some(item) =
@@ -2388,12 +2473,11 @@ impl Render for HubView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_stage_header(cx))
+                    .child(self.render_stage_header(window, cx))
                     .child(match self.route {
-                        Route::Stage => self.render_overview(window, cx).into_any_element(),
-                        Route::Vault => self.render_vault(window, cx).into_any_element(),
+                        Route::Stage => self.render_stage_workspace(window, cx).into_any_element(),
                         Route::ToolOcr => self.render_tool_ocr(window, cx).into_any_element(),
-                        Route::ToolColor => self.render_tool_color(cx).into_any_element(),
+                        Route::ToolColor => self.render_tool_color(window, cx).into_any_element(),
                         Route::ToolQr => self.render_tool_qr(window, cx).into_any_element(),
                         Route::Settings => self.render_settings(window, cx).into_any_element(),
                     }),
@@ -2444,5 +2528,16 @@ mod hotkey_tests {
         );
         assert_eq!(format_hotkey_display(""), "未设置");
         assert_eq!(format_hotkey_display("ctrl+alt+a"), "Ctrl + Alt + A");
+    }
+
+    #[test]
+    fn ipc_tab_aliases_route_cleanly_to_unified_stage_and_tools() {
+        assert_eq!(route_from_ipc_id("capture"), Route::Stage);
+        assert_eq!(route_from_ipc_id("history"), Route::Stage);
+        assert_eq!(route_from_ipc_id("vault"), Route::Stage);
+        assert_eq!(route_from_ipc_id("settings"), Route::Settings);
+        assert_eq!(route_from_ipc_id("ocr"), Route::ToolOcr);
+        assert_eq!(route_from_ipc_id("color"), Route::ToolColor);
+        assert_eq!(route_from_ipc_id("qr"), Route::ToolQr);
     }
 }

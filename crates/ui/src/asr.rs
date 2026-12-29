@@ -208,9 +208,13 @@ fn download_and_gunzip(url: &str, final_path: &Path, min_bytes: u64, label: &str
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let gz_part = dir.join(format!(".{fname}.gz.part.{pid}"));
-    let raw_part = dir.join(format!(".{fname}.part.{pid}"));
+    let gz_part = dir.join(format!(".{fname}.gz.part.{pid}.{seq}"));
+    let hdr_part = dir.join(format!(".{fname}.hdr.{pid}.{seq}"));
+    let raw_part = dir.join(format!(".{fname}.part.{pid}.{seq}"));
 
     let mut cmd = Command::new("curl");
     #[cfg(target_os = "windows")]
@@ -227,18 +231,44 @@ fn download_and_gunzip(url: &str, final_path: &Path, min_bytes: u64, label: &str
             "20",
             "--max-time",
             "300",
-            "-o",
+            "-D",
         ])
+        .arg(&hdr_part)
+        .arg("-o")
         .arg(&gz_part)
         .arg(url)
         .stdin(Stdio::null())
         .output()
         .context("无法启动 curl 下载语音模型")?;
 
+    let expected_gz_len = fs::read_to_string(&hdr_part).ok().and_then(|raw| {
+        raw.lines()
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+            .next_back()
+    });
+    let _ = fs::remove_file(&hdr_part);
+
     if !output.status.success() {
         let _ = fs::remove_file(&gz_part);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         bail!("下载 {label} 失败: {stderr}");
+    }
+
+    let gz_size = fs::metadata(&gz_part)
+        .with_context(|| format!("无法校验已下载压缩包: {}", gz_part.display()))?
+        .len();
+    if gz_size == 0 || expected_gz_len.is_some_and(|exp| exp > 0 && gz_size != exp) {
+        let _ = fs::remove_file(&gz_part);
+        bail!(
+            "下载 {label} 压缩包不完整 ({gz_size} B, 预期 {:?} B)",
+            expected_gz_len
+        );
     }
 
     let decompress_res = (|| -> Result<u64> {
@@ -249,6 +279,8 @@ fn download_and_gunzip(url: &str, final_path: &Path, min_bytes: u64, label: &str
             .with_context(|| format!("无法写入解压模型文件: {}", raw_part.display()))?;
         let written =
             io::copy(&mut decoder, &mut dst).with_context(|| format!("解压 {label} 失败"))?;
+        dst.sync_all()
+            .with_context(|| format!("落盘 {label} 失败"))?;
         Ok(written)
     })();
     let _ = fs::remove_file(&gz_part);

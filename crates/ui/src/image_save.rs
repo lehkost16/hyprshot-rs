@@ -40,7 +40,7 @@ pub fn save_png(bytes: &[u8], directory: &Path) -> io::Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    for suffix in 0.. {
+    for suffix in 0u64..100_000 {
         let name = if suffix == 0 {
             format!("slate-{timestamp}.png")
         } else {
@@ -53,7 +53,10 @@ pub fn save_png(bytes: &[u8], directory: &Path) -> io::Result<PathBuf> {
             Err(err) => return Err(err),
         }
     }
-    unreachable!("the filename suffix iterator never ends")
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not find a unique output filename",
+    ))
 }
 
 /// Encodes `img` according to user `SavePreferences` (format, compression, and filename template)

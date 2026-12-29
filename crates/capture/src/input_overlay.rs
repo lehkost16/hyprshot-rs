@@ -4,7 +4,72 @@
 //! Outputs premultiplied Wayland `ARGB8888` (`[B, G, R, A]` on little-endian) bytes.
 
 use slate_ui::renderer::{build_rounded_rect_path, measure_text_size, render_text_at};
+use slate_ui::ui::theme::{self, R_CARD, StudioTheme};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+#[derive(Clone, Copy)]
+struct OverlayPalette {
+    is_dark: bool,
+    capsule_bg: Color,
+    capsule_border: Color,
+    key_bg: Color,
+    key_border: Color,
+    key_lip: Color,
+    key_fg: [u8; 4],
+    plus_fg: [u8; 4],
+    accent_rgb: (u8, u8, u8),
+    accent_fill: Color,
+    accent_border: Color,
+    accent_fg: [u8; 4],
+    active_badge_fg: [u8; 4],
+    inactive_badge_fg: [u8; 4],
+    click_right_rgb: (u8, u8, u8),
+    click_middle_rgb: (u8, u8, u8),
+}
+
+fn hex_to_tuple(hex: u32) -> (u8, u8, u8) {
+    (
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
+}
+
+fn hex_to_color(hex: u32, a: u8) -> Color {
+    let (r, g, b) = hex_to_tuple(hex);
+    Color::from_rgba8(r, g, b, a)
+}
+
+fn overlay_palette() -> OverlayPalette {
+    static PALETTE: std::sync::OnceLock<OverlayPalette> = std::sync::OnceLock::new();
+    *PALETTE.get_or_init(|| {
+        let t = StudioTheme::detect_with_ui_scale();
+        let accent_fg_hex = t.accent_fg_safe();
+        let key_hex = if t.is_dark { t.bg_sidebar } else { t.bg_canvas };
+        OverlayPalette {
+            is_dark: t.is_dark,
+            capsule_bg: hex_to_color(t.bg_surface, if t.is_dark { 240 } else { 246 }),
+            capsule_border: hex_to_color(t.text_primary, if t.is_dark { 38 } else { 34 }),
+            key_bg: hex_to_color(key_hex, 255),
+            key_border: hex_to_color(t.text_primary, if t.is_dark { 40 } else { 36 }),
+            key_lip: hex_to_color(t.text_primary, if t.is_dark { 26 } else { 28 }),
+            key_fg: theme::rgb_u32_to_rgba_u8(t.text_primary),
+            plus_fg: theme::rgb_u32_to_rgba_u8(t.text_muted),
+            accent_rgb: hex_to_tuple(t.accent),
+            accent_fill: hex_to_color(t.accent, 255),
+            accent_border: hex_to_color(theme::mix_rgb(t.accent, accent_fg_hex, 0.22), 200),
+            accent_fg: theme::rgb_u32_to_rgba_u8(accent_fg_hex),
+            active_badge_fg: theme::rgb_u32_to_rgba_u8(theme::mix_rgb(
+                accent_fg_hex,
+                t.accent,
+                0.18,
+            )),
+            inactive_badge_fg: theme::rgb_u32_to_rgba_u8(t.accent),
+            click_right_rgb: hex_to_tuple(t.amber),
+            click_middle_rgb: hex_to_tuple(t.teal),
+        }
+    })
+}
 
 pub const INPUT_OVERLAY_LOGICAL_HEIGHT: u32 = 72;
 
@@ -59,10 +124,11 @@ pub enum ClickFeedbackKind {
 
 impl ClickFeedbackKind {
     fn accent_rgb(self) -> (u8, u8, u8) {
+        let pal = overlay_palette();
         match self {
-            Self::Left => (45, 110, 198),   // Calm Cerulean Ink
-            Self::Right => (138, 86, 172),  // Muted Plum Violet
-            Self::Middle => (22, 138, 123), // Jade Teal
+            Self::Left => pal.accent_rgb,
+            Self::Right => pal.click_right_rgb,
+            Self::Middle => pal.click_middle_rgb,
         }
     }
 }
@@ -263,7 +329,7 @@ fn build_tapered_ribbon_path(
         let nx = -ty;
         let ny = tx;
         let u = (i as f32 / denom).clamp(0.0, 1.0);
-        let hw = max_half_w * u.powf(1.35);
+        let hw = max_half_w * u.powf(1.05);
         let sx = p.x * scale;
         let sy = p.y * scale;
         left_pts.push((sx + nx * hw, sy + ny * hw));
@@ -310,24 +376,13 @@ fn draw_cursor_trail(pixmap: &mut Pixmap, trail: &[CursorTrailPoint], scale: f32
         return;
     }
 
-    let i_mid = (n as f32 * 0.28).floor() as usize;
-    let i_core = (n as f32 * 0.58).floor() as usize;
+    let (r, g, b) = overlay_palette().accent_rgb;
+    let i_lead = (n as f32 * 0.48).floor() as usize;
 
-    // 3 nested single-polygon ribbons: zero joint overlap, smooth tapered comet tail.
-    for (slice, max_half_w, (r, g, b), base_alpha) in [
-        (&samples[..], 5.0 * scale, (56u8, 152u8, 236u8), 26.0f32),
-        (
-            &samples[i_mid.min(n - 2)..],
-            3.1 * scale,
-            (56u8, 152u8, 236u8),
-            78.0f32,
-        ),
-        (
-            &samples[i_core.min(n - 2)..],
-            1.55 * scale,
-            (215u8, 240u8, 255u8),
-            140.0f32,
-        ),
+    // Clean drafting-ink tapered spine (no neon multi-layer cyan glow halo).
+    for (slice, max_half_w, base_alpha) in [
+        (&samples[..], 3.0 * scale, 68.0f32),
+        (&samples[i_lead.min(n - 2)..], 1.5 * scale, 148.0f32),
     ] {
         if let Some(path) = build_tapered_ribbon_path(slice, max_half_w, scale) {
             let alpha = (base_alpha * head_fresh).round().clamp(1.0, 255.0) as u8;
@@ -349,12 +404,12 @@ fn draw_cursor_hold(pixmap: &mut Pixmap, hold: CursorHighlight, scale: f32) {
     let cx = hold.x * scale;
     let cy = hold.y * scale;
     let (r, g, b) = hold.kind.accent_rgb();
-    let radius = 11.0 * scale;
+    let radius = 10.0 * scale;
     let mut pb = PathBuilder::new();
     pb.push_circle(cx, cy, radius);
     if let Some(circle) = pb.finish() {
         let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(r, g, b, 24));
+        fill.set_color(Color::from_rgba8(r, g, b, 18));
         fill.anti_alias = true;
         pixmap.fill_path(
             &circle,
@@ -365,7 +420,7 @@ fn draw_cursor_hold(pixmap: &mut Pixmap, hold: CursorHighlight, scale: f32) {
         );
 
         let mut rim = Paint::default();
-        rim.set_color(Color::from_rgba8(r, g, b, 150));
+        rim.set_color(Color::from_rgba8(r, g, b, 165));
         rim.anti_alias = true;
         let stroke = Stroke {
             width: (1.25 * scale).max(1.0),
@@ -381,15 +436,15 @@ fn draw_click_ripple(pixmap: &mut Pixmap, ripple: ClickRipple, scale: f32) {
         return;
     }
     let ease = 1.0 - (1.0 - t).powi(3);
-    let fade = (1.0 - t).powf(1.45);
+    let fade = (1.0 - t).powf(1.4);
     let cx = ripple.x * scale;
     let cy = ripple.y * scale;
     let (r, g, b) = ripple.kind.accent_rgb();
 
-    // Brief soft center impact pulse on press.
-    if t < 0.42 {
-        let pulse_fade = 1.0 - (t / 0.42);
-        let fill_r = (4.0 + 7.0 * ease) * scale;
+    // Brief tactile center impact dot on press.
+    if t < 0.32 {
+        let pulse_fade = 1.0 - (t / 0.32);
+        let fill_r = (3.5 + 4.5 * ease) * scale;
         let mut pb = PathBuilder::new();
         pb.push_circle(cx, cy, fill_r);
         if let Some(path) = pb.finish() {
@@ -398,7 +453,7 @@ fn draw_click_ripple(pixmap: &mut Pixmap, ripple: ClickRipple, scale: f32) {
                 r,
                 g,
                 b,
-                (pulse_fade * 52.0).round().clamp(0.0, 255.0) as u8,
+                (pulse_fade * 46.0).round().clamp(0.0, 255.0) as u8,
             ));
             paint.anti_alias = true;
             pixmap.fill_path(
@@ -411,26 +466,12 @@ fn draw_click_ripple(pixmap: &mut Pixmap, ripple: ClickRipple, scale: f32) {
         }
     }
 
-    // Soft colored halo + crisp expanding ring + delicate white inner highlight rim.
-    let outer_r = (7.0 + 18.5 * ease) * scale;
-    let outer_w = ((2.0 - 1.1 * t).max(0.85)) * scale;
+    // Single crisp expanding ring without colored glow halo or echo rings.
+    let outer_r = (6.0 + 16.0 * ease) * scale;
+    let outer_w = ((1.75 - 0.75 * t).max(1.0)) * scale;
     let mut pb = PathBuilder::new();
     pb.push_circle(cx, cy, outer_r);
     if let Some(ring) = pb.finish() {
-        let mut halo = Paint::default();
-        halo.set_color(Color::from_rgba8(
-            r,
-            g,
-            b,
-            (fade * 52.0).round().clamp(0.0, 255.0) as u8,
-        ));
-        halo.anti_alias = true;
-        let halo_stroke = Stroke {
-            width: outer_w + 3.2 * scale,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&ring, &halo, &halo_stroke, Transform::identity(), None);
-
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(
             r,
@@ -444,56 +485,6 @@ fn draw_click_ripple(pixmap: &mut Pixmap, ripple: ClickRipple, scale: f32) {
             ..Default::default()
         };
         pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
-    }
-
-    let inner_r = (outer_r - outer_w * 0.65).max(1.0);
-    let mut inner_pb = PathBuilder::new();
-    inner_pb.push_circle(cx, cy, inner_r);
-    if let Some(inner_ring) = inner_pb.finish() {
-        let mut highlight = Paint::default();
-        highlight.set_color(Color::from_rgba8(
-            248,
-            252,
-            255,
-            (fade * 140.0).round().clamp(0.0, 255.0) as u8,
-        ));
-        highlight.anti_alias = true;
-        let hl_stroke = Stroke {
-            width: (0.9 * scale).max(0.75),
-            ..Default::default()
-        };
-        pixmap.stroke_path(
-            &inner_ring,
-            &highlight,
-            &hl_stroke,
-            Transform::identity(),
-            None,
-        );
-    }
-
-    // Delicate inner harmonic echo ring.
-    if t > 0.14 {
-        let echo_t = ((t - 0.14) / 0.86).clamp(0.0, 1.0);
-        let echo_ease = 1.0 - (1.0 - echo_t).powi(3);
-        let echo_fade = (1.0 - echo_t).powf(1.6);
-        let echo_r = (5.0 + 14.0 * echo_ease) * scale;
-        let mut pb = PathBuilder::new();
-        pb.push_circle(cx, cy, echo_r);
-        if let Some(ring) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(
-                248,
-                250,
-                252,
-                (echo_fade * 110.0).round().clamp(0.0, 255.0) as u8,
-            ));
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: (1.0 * scale).max(0.85),
-                ..Default::default()
-            };
-            pixmap.stroke_path(&ring, &paint, &stroke, Transform::identity(), None);
-        }
     }
 }
 
@@ -513,16 +504,17 @@ fn draw_keyboard_capsule(
         return;
     };
 
-    let key_font_px = 13.5 * s;
+    let pal = overlay_palette();
+    let key_font_px = 13.0 * s;
     let badge_font_px = 11.0 * s;
     let plus_font_px = 12.0 * s;
-    let pad_x = 12.0 * s;
-    let key_pad_x = 9.5 * s;
-    let key_min_w = 30.0 * s;
+    let pad_x = 8.0 * s;
+    let key_pad_x = 8.0 * s;
+    let key_min_w = 32.0 * s;
     let key_h = 32.0 * s;
-    let pill_h = 50.0 * s;
-    let seq_gap = 7.0 * s;
-    let plus_gap = 15.0 * s;
+    let pill_h = 48.0 * s;
+    let seq_gap = 8.0 * s;
+    let plus_gap = 16.0 * s;
 
     let mut measured: Vec<MeasuredKeycap<'_>> = frame
         .keycaps
@@ -574,32 +566,35 @@ fn draw_keyboard_capsule(
         KeyOverlayPosition::BottomRight => (phys_w as f32 - pill_w - inset_x).max(2.0 * s),
     };
     let pill_y = ((strip_h as f32 - pill_h) * 0.5 - 2.0 * s).max(2.0 * s);
-    let pill_r = 13.0 * s;
+    let pill_r = R_CARD * s;
 
-    for (dy, expand, alpha) in [(4.0 * s, 2.5 * s, 44u8), (2.0 * s, 1.0 * s, 56u8)] {
-        if let Some(shadow_path) = build_rounded_rect_path(
-            pill_x - expand,
-            pill_y + dy - expand * 0.3,
-            pill_w + expand * 2.0,
-            pill_h + expand * 1.4,
-            pill_r + expand,
-        ) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(8, 10, 16, alpha));
-            paint.anti_alias = true;
-            strip.fill_path(
-                &shadow_path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+    // Soft neutral contact shadow in light mode; dark mode relies on surface step + hairline.
+    if !pal.is_dark {
+        for (dy, expand, alpha) in [(3.0 * s, 2.0 * s, 20u8), (1.0 * s, 1.0 * s, 28u8)] {
+            if let Some(shadow_path) = build_rounded_rect_path(
+                pill_x - expand,
+                pill_y + dy - expand * 0.3,
+                pill_w + expand * 2.0,
+                pill_h + expand * 1.2,
+                pill_r + expand,
+            ) {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
+                paint.anti_alias = true;
+                strip.fill_path(
+                    &shadow_path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
     }
 
     if let Some(pill_path) = build_rounded_rect_path(pill_x, pill_y, pill_w, pill_h, pill_r) {
         let mut bg = Paint::default();
-        bg.set_color(Color::from_rgba8(20, 22, 29, 226));
+        bg.set_color(pal.capsule_bg);
         bg.anti_alias = true;
         strip.fill_path(
             &pill_path,
@@ -610,7 +605,7 @@ fn draw_keyboard_capsule(
         );
 
         let mut rim = Paint::default();
-        rim.set_color(Color::from_rgba8(255, 255, 255, 42));
+        rim.set_color(pal.capsule_border);
         rim.anti_alias = true;
         let stroke = Stroke {
             width: (1.0 * s).max(1.0),
@@ -621,7 +616,7 @@ fn draw_keyboard_capsule(
 
     let mut cursor_x = pill_x + pad_x;
     let cap_y = pill_y + (pill_h - key_h) * 0.5;
-    let cap_r = 7.0 * s;
+    let cap_r = 6.0 * s;
 
     for (idx, cap) in measured.iter().enumerate() {
         draw_keycap(
@@ -632,6 +627,7 @@ fn draw_keyboard_capsule(
             key_h,
             cap_r,
             s,
+            pal,
             cap.item.active,
             &cap.item.label,
             cap.label_w,
@@ -650,7 +646,7 @@ fn draw_keyboard_capsule(
                     cursor_x + plus_gap * 0.5,
                     cap_y + key_h * 0.5,
                     plus_font_px,
-                    [156, 163, 175, 235],
+                    pal.plus_fg,
                     true,
                 );
                 cursor_x += plus_gap;
@@ -660,7 +656,7 @@ fn draw_keyboard_capsule(
         }
     }
 
-    let bottom_inset = (14.0 * s).round() as u32;
+    let bottom_inset = (16.0 * s).round() as u32;
     let dst_y = phys_h.saturating_sub(strip_h + bottom_inset) as i32;
     let paint = tiny_skia::PixmapPaint {
         opacity,
@@ -685,6 +681,7 @@ fn draw_keycap(
     h: f32,
     r: f32,
     scale: f32,
+    pal: OverlayPalette,
     active: bool,
     label: &str,
     label_w: f32,
@@ -693,17 +690,13 @@ fn draw_keycap(
     label_font_px: f32,
     badge_font_px: f32,
 ) {
-    let bevel = 2.0 * scale;
-    if let Some(base_path) = build_rounded_rect_path(x, y + bevel, w, h, r) {
+    // Tactile 1px bottom lip on inactive keys only; active key sits flush with solid accent fill.
+    if !active && let Some(lip_path) = build_rounded_rect_path(x, y + 1.0 * scale, w, h, r) {
         let mut paint = Paint::default();
-        paint.set_color(if active {
-            Color::from_rgba8(7, 89, 184, 245)
-        } else {
-            Color::from_rgba8(14, 16, 22, 240)
-        });
+        paint.set_color(pal.key_lip);
         paint.anti_alias = true;
         pixmap.fill_path(
-            &base_path,
+            &lip_path,
             &paint,
             FillRule::Winding,
             Transform::identity(),
@@ -711,14 +704,11 @@ fn draw_keycap(
         );
     }
 
-    let face_y = if active { y + 0.8 * scale } else { y };
-    if let Some(face_path) = build_rounded_rect_path(x, face_y, w, h - 1.0 * scale, r) {
+    let face_y = if active { y + 0.5 * scale } else { y };
+    let face_h = h - 1.0 * scale;
+    if let Some(face_path) = build_rounded_rect_path(x, face_y, w, face_h, r) {
         let mut fill = Paint::default();
-        fill.set_color(if active {
-            Color::from_rgba8(10, 124, 255, 255)
-        } else {
-            Color::from_rgba8(44, 49, 63, 255)
-        });
+        fill.set_color(if active { pal.accent_fill } else { pal.key_bg });
         fill.anti_alias = true;
         pixmap.fill_path(
             &face_path,
@@ -730,9 +720,9 @@ fn draw_keycap(
 
         let mut rim = Paint::default();
         rim.set_color(if active {
-            Color::from_rgba8(186, 230, 253, 120)
+            pal.accent_border
         } else {
-            Color::from_rgba8(255, 255, 255, 48)
+            pal.key_border
         });
         rim.anti_alias = true;
         let stroke = Stroke {
@@ -742,7 +732,7 @@ fn draw_keycap(
         pixmap.stroke_path(&face_path, &rim, &stroke, Transform::identity(), None);
     }
 
-    let text_cy = face_y + (h - 1.0 * scale) * 0.5;
+    let text_cy = face_y + face_h * 0.5;
     let content_w = label_w + badge_w;
     let start_x = x + (w - content_w) * 0.5;
     render_text_at(
@@ -751,7 +741,7 @@ fn draw_keycap(
         start_x + label_w * 0.5,
         text_cy,
         label_font_px,
-        [248, 250, 252, 255],
+        if active { pal.accent_fg } else { pal.key_fg },
         true,
     );
 
@@ -763,9 +753,9 @@ fn draw_keycap(
             text_cy + 0.5 * scale,
             badge_font_px,
             if active {
-                [224, 242, 254, 250]
+                pal.active_badge_fg
             } else {
-                [125, 211, 252, 240]
+                pal.inactive_badge_fg
             },
             true,
         );

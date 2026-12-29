@@ -45,7 +45,7 @@ impl NoteTint {
     }
 }
 
-use crate::table::ParsedTable;
+use crate::table::{ParsedTable, SortOrder};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -211,8 +211,16 @@ impl StickyWorkspace {
                 tab.custom_size = None;
             }
         }
-        self.font_size = self.font_size.clamp(12.0, 22.0);
-        self.opacity = self.opacity.clamp(0.35, 1.0);
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size.clamp(12.0, 22.0)
+        } else {
+            14.5
+        };
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.35, 1.0)
+        } else {
+            1.0
+        };
     }
 
     pub fn has_content(&self) -> bool {
@@ -260,10 +268,41 @@ pub fn load_workspace_from_with_defaults(
     path: &Path,
     fallback: StickyWorkspace,
 ) -> StickyWorkspace {
-    let mut ws: StickyWorkspace = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(fallback);
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut ws = fallback;
+            ws.normalize();
+            return ws;
+        }
+        Err(err) => {
+            eprintln!("slate note_store: failed to read {}: {err}", path.display());
+            let mut ws = fallback;
+            ws.normalize();
+            return ws;
+        }
+    };
+    let mut ws: StickyWorkspace = match serde_json::from_str(&raw) {
+        Ok(ws) => ws,
+        Err(err) => {
+            if !raw.trim().is_empty() {
+                let backup = path.with_extension(format!("json.bak.{}", now_unix_secs()));
+                if let Err(b_err) = fs::copy(path, &backup) {
+                    eprintln!(
+                        "slate note_store: corrupt {} ({err}); backup failed: {b_err}",
+                        path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "slate note_store: corrupt {} ({err}); backed up to {}",
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            }
+            fallback
+        }
+    };
     ws.normalize();
     ws
 }
@@ -303,12 +342,7 @@ pub fn save_workspace(ws: &StickyWorkspace) {
 }
 
 pub fn load_workspace_from(path: &Path) -> StickyWorkspace {
-    let mut ws: StickyWorkspace = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    ws.normalize();
-    ws
+    load_workspace_from_with_defaults(path, StickyWorkspace::default())
 }
 
 pub fn sticky_workspace_has_content() -> bool {
@@ -567,16 +601,31 @@ pub fn seed_workspace_at(
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let json = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(&json)?;
-    file.flush()?;
-    fs::rename(&tmp, path)
+    let res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(err) = &res {
+        let _ = fs::remove_file(&tmp);
+        eprintln!(
+            "slate note_store: atomic write failed for {}: {err}",
+            path.display()
+        );
+    }
+    res
 }
 
 pub fn new_tab_id() -> String {
@@ -587,10 +636,12 @@ pub fn new_tab_id() -> String {
     format!("tab-{nanos:x}")
 }
 
-/// Lightweight table state holding the parsed table and cached search-filtered row indices.
+/// Lightweight table state holding the parsed table, sort order, and cached search-filtered row indices.
 pub struct TableState {
     table: Arc<ParsedTable>,
     cached_query: String,
+    sort_col: Option<usize>,
+    sort_order: SortOrder,
     cached_visible_rows: Vec<usize>,
 }
 
@@ -600,12 +651,34 @@ impl TableState {
         Self {
             table: Arc::new(table),
             cached_query: String::new(),
+            sort_col: None,
+            sort_order: SortOrder::None,
             cached_visible_rows: all_rows,
         }
     }
 
     pub fn table(&self) -> &Arc<ParsedTable> {
         &self.table
+    }
+
+    pub fn sort(&self) -> (Option<usize>, SortOrder) {
+        (self.sort_col, self.sort_order)
+    }
+
+    pub fn toggle_sort(&mut self, col: usize) -> (Option<usize>, SortOrder) {
+        let (next_col, next_order) = if self.sort_col == Some(col) {
+            match self.sort_order {
+                SortOrder::None => (Some(col), SortOrder::Asc),
+                SortOrder::Asc => (Some(col), SortOrder::Desc),
+                SortOrder::Desc => (None, SortOrder::None),
+            }
+        } else {
+            (Some(col), SortOrder::Asc)
+        };
+        self.sort_col = next_col;
+        self.sort_order = next_order;
+        self.recompute_visible_rows();
+        (self.sort_col, self.sort_order)
     }
 
     pub fn mutate(&mut self, f: impl FnOnce(&mut ParsedTable)) {
@@ -626,14 +699,18 @@ impl TableState {
     }
 
     fn recompute_visible_rows(&mut self) {
+        let ordered = self
+            .table
+            .sorted_row_indices(self.sort_col, self.sort_order);
         let q = self.cached_query.trim();
         if q.is_empty() {
-            self.cached_visible_rows = (0..self.table.row_count()).collect();
+            self.cached_visible_rows = ordered;
             return;
         }
         let q_lower = q.to_lowercase();
         let has_header = self.table.has_header;
-        self.cached_visible_rows = (0..self.table.row_count())
+        self.cached_visible_rows = ordered
+            .into_iter()
             .filter(|&row_idx| {
                 (has_header && row_idx == 0)
                     || self.table.rows[row_idx]

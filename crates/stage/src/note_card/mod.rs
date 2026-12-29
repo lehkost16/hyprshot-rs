@@ -14,20 +14,21 @@ mod theme;
 
 use self::theme::{NoteTint, NoteTintExt, hex_rgb_to_rgba_u8, ink_alpha, surface_alpha};
 use anyhow::Result;
-use gpui::{
-    App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, MouseButton, Render, ScrollDelta, ScrollWheelEvent, SharedString, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions, div,
-    prelude::*, px, rgb, size, svg,
-};
 #[cfg(target_os = "windows")]
-use gpui::{MouseMoveEvent, MouseUpEvent};
+use gpui::MouseMoveEvent;
+use gpui::{
+    AnyView, App, AppContext, Application, Bounds, Context, Entity, FocusHandle, Focusable,
+    IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, Render, ScrollDelta, ScrollWheelEvent,
+    SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    WindowOptions, div, prelude::*, px, rgb, size, svg,
+};
 use slate_core::note_format::{
     ChecklistRow, DetectedFormatKind, ParsedNote, append_checklist_item, detect_note_format,
     update_checklist_item_in_text, update_kv_entry_in_text,
 };
 use slate_core::note_store::{
-    StickyTab, StickyWorkspace, TableState, load_workspace, now_unix_secs, save_workspace,
+    StickyTab, StickyWorkspace, TableState, is_line_checked, load_workspace, now_unix_secs,
+    save_workspace,
 };
 use slate_core::stage as ipc;
 use slate_core::table::ParsedTable;
@@ -36,8 +37,9 @@ use slate_ui::clipboard::{
     copy_text_to_clipboard, read_html_from_clipboard, read_text_from_clipboard,
 };
 use slate_ui::ui::text_input::{HoveredLogicalLine, TextEditor, TextEditorEvent};
-use slate_ui::ui::theme::StudioTheme;
-use std::time::{Duration, Instant};
+use slate_ui::ui::theme::{self as ui_theme, StudioTheme, with_alpha};
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 pub use slate_core::note_store::{
     StickyNoteSummary, activate_sticky_tab, append_sticky_workspace, list_sticky_notes,
@@ -48,11 +50,23 @@ pub use slate_core::stage::{StageIpcCommand, send_stage_ipc};
 
 const MIN_WINDOW_W: f32 = 340.0;
 const MIN_WINDOW_H: f32 = 160.0;
-const WORKING_HEADER_H: f32 = 34.0;
-const EPHEMERAL_HEADER_H: f32 = 26.0;
+const WORKING_HEADER_H: f32 = 36.0;
+const EPHEMERAL_HEADER_H: f32 = 28.0;
 const MIN_FONT_SIZE: f32 = 12.0;
 const MAX_FONT_SIZE: f32 = 22.0;
 const SYNC_SAVE_MAX_BYTES: usize = 8192;
+const DEFERRED_CLICK_COPY_MS: u64 = 220;
+
+/// Returns true only when a plain single click on an already-focused window should
+/// schedule a deferred clipboard copy (preventing focus-clicks and double-clicks from
+/// clobbering the user's clipboard).
+pub(crate) fn should_defer_single_click_copy(
+    window_active: bool,
+    click_count: usize,
+    drag_moved: bool,
+) -> bool {
+    window_active && click_count == 1 && !drag_moved
+}
 
 fn chrome_scale(t: &StudioTheme) -> f32 {
     // Cap header chrome scaling so floating card titlebars stay compact on large desktop fonts.
@@ -61,6 +75,14 @@ fn chrome_scale(t: &StudioTheme) -> f32 {
 
 fn header_px(t: &StudioTheme, base: f32) -> gpui::Pixels {
     px((base * chrome_scale(t)).round())
+}
+
+/// Shared line-number gutter width across search, KV, checklist, and code views
+/// so the vertical sidebar rule stays aligned when switching views.
+pub(crate) fn gutter_col_width(max_line_no: usize, ui_scale: f32) -> f32 {
+    ((max_line_no.max(1).to_string().len().max(2) as f32) * (9.0 * ui_scale) + 22.0 * ui_scale)
+        .max(40.0 * ui_scale)
+        .round()
 }
 
 #[derive(Clone, Debug)]
@@ -89,9 +111,35 @@ pub(crate) enum InlineEditTarget {
     Checklist(usize),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableSelection {
+    pub(crate) anchor: (usize, usize),
+    pub(crate) cells: BTreeSet<(usize, usize)>,
+}
+
+impl TableSelection {
+    pub(crate) fn single(row: usize, col: usize) -> Self {
+        let mut cells = BTreeSet::new();
+        cells.insert((row, col));
+        Self {
+            anchor: (row, col),
+            cells,
+        }
+    }
+
+    pub(crate) fn contains(&self, row: usize, col: usize) -> bool {
+        self.cells.contains(&(row, col))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.cells.len()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum CopiedFlash {
     Cell(usize, usize),
+    Selection,
     Line(usize),
     KvKey(usize),
     KvVal(usize),
@@ -132,23 +180,58 @@ struct ScreenFitLayout {
     compact: bool,
 }
 
-/// Scales table column widths proportionally into `max_w` so wide tables fit on screen
-/// without horizontal scrolling (wrapping cell text inside columns instead).
+/// Scales table column widths proportionally into `max_w` while accounting for the exact
+/// rendered horizontal cell padding so short tokens (e.g. `Wayland`, `OCR-MNN`) never wrap mid-word.
 pub(crate) fn fit_table_column_widths(
     tbl: &ParsedTable,
     eff_fs: f32,
     max_w: f32,
     ui_scale: f32,
+    compact: bool,
 ) -> Vec<f32> {
-    let mut widths = tbl.estimate_column_widths(eff_fs);
-    if widths.is_empty() {
-        return widths;
+    let cols = tbl.col_count();
+    if cols == 0 {
+        return Vec::new();
     }
+    let cell_px = (if compact { 12.0 } else { 16.0 } * ui_scale).round();
+    let pad_x_total = cell_px * 2.0 + 1.0;
+    let char_px = (eff_fs * 0.68).max(7.5);
+    let min_natural = (eff_fs * 4.5 + pad_x_total * 0.5)
+        .clamp(68.0 * ui_scale, 116.0 * ui_scale)
+        .round();
+    let max_natural = (eff_fs * 22.0 + pad_x_total)
+        .clamp(260.0 * ui_scale, 440.0 * ui_scale)
+        .round();
+    let sort_reserve = (14.0 * ui_scale).round();
+    let extra_margin = (8.0 * ui_scale).round();
+
+    let mut widths: Vec<f32> = (0..cols)
+        .map(|col| {
+            let mut max_units = 4.0f32;
+            let mut header_is_widest = false;
+            for (row_idx, row) in tbl.rows.iter().enumerate() {
+                if let Some(cell) = row.get(col) {
+                    for line in cell.lines() {
+                        let u = slate_core::table::visual_width_units(line);
+                        if u > max_units {
+                            max_units = u;
+                            header_is_widest = tbl.has_header && row_idx == 0;
+                        }
+                    }
+                }
+            }
+            let header_pad = if header_is_widest { sort_reserve } else { 0.0 };
+            (max_units * char_px + pad_x_total + extra_margin + header_pad)
+                .clamp(min_natural, max_natural)
+                .round()
+        })
+        .collect();
+
     let total: f32 = widths.iter().sum();
     if total <= max_w {
         return widths;
     }
-    let min_col = (56.0 * ui_scale).round();
+    let min_col = (64.0 * ui_scale).round();
     let ratio = max_w / total.max(1.0);
     for w in &mut widths {
         *w = (*w * ratio).max(min_col).floor();
@@ -195,22 +278,15 @@ fn estimate_note_box(
     expand_wide: bool,
 ) -> (f32, f32) {
     let min_h = (MIN_WINDOW_H * s).round();
+    let bottom_cap_h = (11.0 * s).round();
 
     if let Some(tbl) = show_table {
-        let col_widths = fit_table_column_widths(tbl, eff_fs, max_w - 2.0, s);
+        let col_widths = fit_table_column_widths(tbl, eff_fs, max_w - 2.0, s, compact);
         let grid_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
-        let line_h = (eff_fs * if compact { 1.35 } else { 1.45 }).round();
-        let pad_x = if compact {
-            (20.0 * s).round()
-        } else {
-            (28.0 * s).round()
-        };
-        let row_pad = if compact {
-            (10.0 * s).round()
-        } else {
-            (18.0 * s).round()
-        };
-        let char_px = eff_fs * 0.58;
+        let line_h = (eff_fs * if compact { 1.40 } else { 1.54 }).round();
+        let pad_x = 2.0 * (if compact { 12.0 } else { 16.0 } * s).round() + 1.0;
+        let row_pad = 2.0 * (if compact { 8.0 } else { 12.0 } * s).round();
+        let char_px = (eff_fs * 0.66).max(7.2);
         let rows_h: f32 = tbl
             .rows
             .iter()
@@ -229,7 +305,7 @@ fn estimate_note_box(
             .sum();
         return (
             grid_w.max(380.0 * s).min(max_w),
-            (rows_h + header_h + 4.0).max(min_h),
+            (rows_h + header_h + bottom_cap_h + 4.0).max(min_h),
         );
     }
 
@@ -260,17 +336,13 @@ fn estimate_note_box(
                     (max_val * char_px + 36.0 * s).clamp(210.0 * s, (w_cap - key_w).max(220.0 * s));
                 let w = (key_w + val_w + 4.0).clamp(400.0 * s, w_cap);
                 let val_units = ((w - key_w - 32.0 * s) / char_px).max(12.0);
-                let line_h = (eff_fs * if compact { 1.36 } else { 1.48 }).round();
-                let row_pad = if compact {
-                    (12.0 * s).round()
-                } else {
-                    (22.0 * s).round()
-                };
+                let line_h = (eff_fs * if compact { 1.42 } else { 1.56 }).round();
+                let row_pad = 2.0 * (if compact { 8.0 } else { 12.0 } * s).round();
                 let rows_h: f32 = entries
                     .iter()
                     .map(|e| wrapped_line_count(&e.copy_value, val_units) * line_h + row_pad + 1.0)
                     .sum();
-                return (w, (rows_h + header_h + 4.0).max(min_h));
+                return (w, (rows_h + header_h + bottom_cap_h + 4.0).max(min_h));
             }
             ParsedNote::Checklist { rows } => {
                 let char_px = eff_fs * 0.58;
@@ -291,12 +363,8 @@ fn estimate_note_box(
                 };
                 let w = (max_units * char_px + 84.0 * s).clamp(380.0 * s, w_cap);
                 let avail_units = ((w - 84.0 * s) / char_px).max(14.0);
-                let line_h = (eff_fs * if compact { 1.36 } else { 1.48 }).round();
-                let row_pad = if compact {
-                    (12.0 * s).round()
-                } else {
-                    (22.0 * s).round()
-                };
+                let line_h = (eff_fs * if compact { 1.42 } else { 1.56 }).round();
+                let row_pad = 2.0 * (if compact { 8.0 } else { 12.0 } * s).round();
                 let rows_h: f32 = rows
                     .iter()
                     .map(|r| match r {
@@ -314,7 +382,7 @@ fn estimate_note_box(
                     .sum();
                 return (
                     w,
-                    (rows_h + header_h + (40.0 * s).round() + 4.0).max(200.0 * s),
+                    (rows_h + header_h + (40.0 * s).round() + bottom_cap_h + 4.0).max(200.0 * s),
                 );
             }
             ParsedNote::Code(code) => {
@@ -362,7 +430,7 @@ fn estimate_plain_text_size(
     expand_wide: bool,
 ) -> (f32, f32) {
     if text.trim().is_empty() {
-        return ((380.0 * s).round(), (210.0 * s).round());
+        return ((540.0 * s).round(), (360.0 * s).round());
     }
     let char_px = eff_fs * 0.58;
     let unit_cap = if expand_wide { 130.0 } else { 56.0 };
@@ -423,8 +491,13 @@ fn compute_screen_fit_layout(
 
     let (max_w, max_h) = screen_size
         .filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 200.0 && h > 200.0)
-        .map(|(sw, sh)| ((sw * 0.92).floor(), (sh * 0.90).floor()))
-        .unwrap_or((1560.0, 960.0));
+        .map(|(sw, sh)| {
+            (
+                (sw * 0.72).floor().min(1120.0),
+                (sh * 0.74).floor().min(760.0),
+            )
+        })
+        .unwrap_or((1120.0, 760.0));
 
     let (mut best_w, mut best_h) = estimate_note_box(
         text,
@@ -674,6 +747,7 @@ pub(crate) struct StickyNoteView {
     renaming_tab: Option<usize>,
     pending_ipc: std::collections::VecDeque<StageIpcCommand>,
     _ipc_server: Option<ipc::StageIpcServer>,
+    #[allow(dead_code)]
     screen_size: Option<(f32, f32)>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     min_win_size: (f32, f32),
@@ -707,7 +781,14 @@ pub(crate) struct StickyNoteView {
     pub(crate) detected_table: Option<TableState>,
     forced_table: Option<TableState>,
     pub(crate) editing_item: Option<InlineEditTarget>,
-    pub(crate) pre_click_clipboard: Option<(InlineEditTarget, Instant, Option<String>)>,
+    pub(crate) pending_copy_gen: u64,
+    pub(crate) selected_cells: Option<TableSelection>,
+    pub(crate) table_drag_anchor: Option<(usize, usize)>,
+    pub(crate) table_drag_moved: bool,
+    pub(crate) table_drag_had_focus: bool,
+    pub(crate) hovered_table_row: Option<usize>,
+    pub(crate) hide_done_items: bool,
+    pub(crate) code_wrap: bool,
 
     pub(crate) copied_flash: Option<CopiedFlash>,
     flash_gen: u64,
@@ -740,8 +821,6 @@ impl StickyNoteView {
         let eff_font_px = (font_size * ui_scale * auto_fit_scale).round().max(11.5);
         let pin_opacity = crate::shell::clamp_card_opacity(ws.opacity);
         let monospace = ws.monospace;
-        let text_rgba = hex_rgb_to_rgba_u8(theme.text_primary);
-        let muted_rgba = hex_rgb_to_rgba_u8(theme.text_muted);
 
         let active = ws.tabs[ws.active_tab].clone();
         let parsed_note = detect_note_format(&active.content);
@@ -753,14 +832,29 @@ impl StickyNoteView {
         let init_content = active.content.clone();
         let source_editor = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = false;
             ed.soft_wrap = true;
             ed.monospace = monospace;
             ed.min_height = (108.0 * ui_scale).round();
+            ed.vertical_padding = if compact_layout {
+                (8.0 * ui_scale).round()
+            } else {
+                (12.0 * ui_scale).round()
+            };
             ed.font_size = eff_font_px;
-            ed.color = text_rgba;
-            ed.placeholder_color = muted_rgba;
+            let pal = ws.tint.palette(&theme);
+            let mut g_bg = hex_rgb_to_rgba_u8(pal.gutter_bg);
+            g_bg[3] = (pin_opacity.clamp(0.18, 1.0) * 255.0).round() as u8;
+            ed.gutter_bg_color = Some(g_bg);
+            ed.gutter_divider_color = if theme.is_dark {
+                [255, 255, 255, 24]
+            } else {
+                [0, 0, 0, 20]
+            };
+            ed.show_line_numbers = !is_empty;
+            ed.highlight_checked_lines = true;
             ed.enter_inserts_newline = true;
             ed.tab_inserts_tab = true;
             ed.reset(&init_content);
@@ -769,39 +863,37 @@ impl StickyNoteView {
 
         let search_input = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
             ed.single_line = true;
-            ed.min_height = (22.0 * ui_scale).round();
+            ed.min_height = (20.0 * ui_scale).round();
             ed.font_size = (13.0 * ui_scale).round();
-            ed.color = text_rgba;
-            ed.placeholder_color = muted_rgba;
             ed.placeholder = "筛选内容，Esc 返回".to_string();
             ed
         });
 
         let cell_editor = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
             ed.single_line = false;
             ed.monospace = monospace;
-            ed.min_height = (22.0 * ui_scale).round();
+            ed.min_height = (20.0 * ui_scale).round();
             ed.font_size = eff_font_px;
-            ed.color = text_rgba;
             ed
         });
 
         let title_cs = chrome_scale(&theme);
         let title_editor = cx.new(|cx| {
             let mut ed = TextEditor::new(cx);
+            ed.apply_theme(&theme);
             ed.auto_focus = false;
             ed.fill_container = true;
             ed.single_line = true;
             ed.min_height = (20.0 * title_cs).round();
-            ed.font_size = (12.5 * title_cs).round();
-            ed.color = text_rgba;
-            ed.placeholder_color = muted_rgba;
+            ed.font_size = (12.0 * title_cs).round();
             ed.placeholder = "输入名称（留空恢复默认）".to_string();
             ed
         });
@@ -820,6 +912,7 @@ impl StickyNoteView {
                     } else if this.parsed_note.is_structured() {
                         this.ws.tabs[this.ws.active_tab].raw_override = true;
                     }
+                    this.sync_source_editor_style(cx);
                     this.persist_workspace_smart(cx);
                     cx.notify();
                 }
@@ -930,7 +1023,7 @@ impl StickyNoteView {
             min_win_size: initial_layout.min_size,
             expected_auto_size: initial_layout.win_size,
             last_win_size: initial_layout.win_size,
-            resize_grace_frames: 4,
+            resize_grace_frames: 8,
             query_window_position,
             #[cfg(target_os = "windows")]
             win_resize: None,
@@ -955,7 +1048,14 @@ impl StickyNoteView {
             detected_table,
             forced_table,
             editing_item: None,
-            pre_click_clipboard: None,
+            pending_copy_gen: 0,
+            selected_cells: None,
+            table_drag_anchor: None,
+            table_drag_moved: false,
+            table_drag_had_focus: false,
+            hovered_table_row: None,
+            hide_done_items: false,
+            code_wrap: false,
             copied_flash: None,
             flash_gen: 0,
             toast: None,
@@ -1012,6 +1112,7 @@ impl StickyNoteView {
 
     pub(crate) fn apply_raw_content_update(&mut self, next: String, cx: &mut Context<Self>) {
         self.cached_content_empty = next.trim().is_empty();
+        self.sync_source_editor_style(cx);
         self.ws.tabs[self.ws.active_tab].content = next.clone();
         self.source_editor.update(cx, |ed, cx| {
             ed.reset(&next);
@@ -1123,6 +1224,7 @@ impl StickyNoteView {
         tab.content = next.clone();
         tab.updated_at = now_unix_secs();
         self.cached_content_empty = false;
+        self.sync_source_editor_style(cx);
         if keep_raw {
             if !self.is_table_mode() {
                 self.parsed_note = ParsedNote::Text;
@@ -1200,6 +1302,23 @@ impl StickyNoteView {
             self.show_toast("已在图片卡中打开标注", false, cx);
         } else {
             self.show_toast("打开图片卡失败", true, cx);
+        }
+    }
+
+    fn promote_to_working_note(&mut self, cx: &mut Context<Self>) {
+        let content = self.source_editor.read(cx).content.clone();
+        if content.trim().is_empty() {
+            self.show_toast("内容为空", true, cx);
+            return;
+        }
+        let is_table = self.is_table_mode();
+        let _ = slate_core::seed_sticky_workspace(Some(content), None, is_table, false);
+        let opened = ipc::send_stage_ipc(&StageIpcCommand::Reload)
+            || crate::shell::spawn_self_detached(["note", "--serve"]);
+        if opened {
+            self.show_toast("已收入工作便贴", false, cx);
+        } else {
+            self.show_toast("打开工作便贴失败", true, cx);
         }
     }
 
@@ -1287,43 +1406,13 @@ impl StickyNoteView {
         cx.notify();
     }
 
-    fn fit_window_to_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = &self.ws.tabs[self.ws.active_tab];
-        let tbl_ref = active
-            .view_as_table
-            .then(|| self.active_table_state_ref().map(|s| s.table().as_ref()))
-            .flatten();
-        let layout = resolve_tab_layout(
-            active,
-            &self.parsed_note,
-            tbl_ref,
-            self.font_size,
-            self.screen_size,
-            self.theme.ui_scale(),
-            self.is_ephemeral,
-        );
-        self.auto_fit_scale = layout.fit_scale;
-        self.compact_layout = layout.compact;
-        let eff_fs = self.effective_font_px();
-        self.source_editor.update(cx, |ed, cx| {
-            ed.font_size = eff_fs;
-            cx.notify();
-        });
-        self.cell_editor.update(cx, |ed, cx| {
-            ed.font_size = eff_fs;
-            cx.notify();
-        });
-        let (w, h) = layout.win_size;
-        self.expected_auto_size = (w, h);
-        self.last_win_size = (w, h);
-        self.resize_grace_frames = 4;
-        window.resize(size(px(w), px(h)));
-    }
-
-    fn load_active_tab_into_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn load_active_tab_into_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.editing_item = None;
         self.renaming_tab = None;
         self.hovered_line = None;
+        self.selected_cells = None;
+        self.table_drag_anchor = None;
+        self.table_drag_moved = false;
         self.switcher_open = false;
         self.search_open = false;
         self.search_input.update(cx, |ed, _| ed.reset(""));
@@ -1342,7 +1431,9 @@ impl StickyNoteView {
         } else {
             self.blur_editor_pending = true;
         }
-        self.fit_window_to_active_tab(window, cx);
+        // Preserve the current window size across tab creation, switching, and closing
+        // so creating a blank note never shrinks the card or jumps wildly when content loads.
+        self.sync_source_editor_style(cx);
         self.persist_workspace_now();
         cx.notify();
     }
@@ -1393,7 +1484,7 @@ impl StickyNoteView {
     pub(crate) fn set_raw_override(
         &mut self,
         want_raw: bool,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.editing_item.is_some() {
@@ -1402,9 +1493,11 @@ impl StickyNoteView {
         let content = self.source_editor.read(cx).content.clone();
         self.refresh_parsed_table(&content);
         self.hovered_line = None;
+        self.selected_cells = None;
+        self.table_drag_anchor = None;
+        self.table_drag_moved = false;
 
         let tab = &mut self.ws.tabs[self.ws.active_tab];
-        tab.custom_size = None;
         if want_raw {
             tab.raw_override = true;
             tab.view_as_table = false;
@@ -1416,9 +1509,299 @@ impl StickyNoteView {
             }
             self.blur_editor_pending = true;
         }
-        self.fit_window_to_active_tab(window, cx);
+        // Keep current window size when toggling between structured and raw views.
         self.persist_workspace_now();
         cx.notify();
+    }
+
+    fn sync_source_editor_style(&mut self, cx: &mut Context<Self>) {
+        let pal = self.ws.tint.palette(&self.theme);
+        let mut g_bg = hex_rgb_to_rgba_u8(pal.gutter_bg);
+        g_bg[3] = (self.pin_opacity.clamp(0.18, 1.0) * 255.0).round() as u8;
+        let show_nums = !self.cached_content_empty;
+        let divider = if self.theme.is_dark {
+            [255, 255, 255, 24]
+        } else {
+            [0, 0, 0, 20]
+        };
+        let muted = hex_rgb_to_rgba_u8(self.theme.text_muted);
+        let success = hex_rgb_to_rgba_u8(self.theme.success);
+        self.source_editor.update(cx, |ed, _| {
+            ed.show_line_numbers = show_nums;
+            ed.highlight_checked_lines = true;
+            ed.vertical_padding = if self.compact_layout {
+                (8.0 * self.theme.ui_scale()).round()
+            } else {
+                (12.0 * self.theme.ui_scale()).round()
+            };
+            ed.gutter_bg_color = Some(g_bg);
+            ed.gutter_divider_color = divider;
+            ed.gutter_color = muted;
+            ed.muted_text_color = muted;
+            ed.check_accent_color = success;
+        });
+    }
+
+    pub(crate) fn clear_table_selection_fields(&mut self) {
+        self.selected_cells = None;
+        self.table_drag_anchor = None;
+        self.table_drag_moved = false;
+        self.table_drag_had_focus = false;
+        self.hovered_table_row = None;
+    }
+
+    pub(crate) fn cancel_pending_copy(&mut self) {
+        self.pending_copy_gen = self.pending_copy_gen.wrapping_add(1);
+    }
+
+    /// Defers single-click copy briefly so double-click inline editing cancels cleanly
+    /// without ever polluting the clipboard or clipboard history.
+    pub(crate) fn schedule_deferred_copy(
+        &mut self,
+        text: String,
+        label: String,
+        flash: Option<CopiedFlash>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_copy_gen = self.pending_copy_gen.wrapping_add(1);
+        let token = self.pending_copy_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(DEFERRED_CLICK_COPY_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.pending_copy_gen == token && view.editing_item.is_none() {
+                    view.copy_with_feedback(&text, label, flash, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_table_selection(&mut self, cx: &mut Context<Self>) {
+        self.clear_table_selection_fields();
+        cx.notify();
+    }
+
+    pub(crate) fn select_table_rect(&mut self, anchor: (usize, usize), end: (usize, usize)) {
+        let Some(state) = self.active_table_state_ref() else {
+            return;
+        };
+        let visible = state.visible_rows();
+        let (Some(p0), Some(p1)) = (
+            visible.iter().position(|&r| r == anchor.0),
+            visible.iter().position(|&r| r == end.0),
+        ) else {
+            return;
+        };
+        let (r_lo, r_hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
+        let (c_lo, c_hi) = if anchor.1 <= end.1 {
+            (anchor.1, end.1)
+        } else {
+            (end.1, anchor.1)
+        };
+        let mut cells = BTreeSet::new();
+        for &row_idx in &visible[r_lo..=r_hi] {
+            for col_idx in c_lo..=c_hi {
+                cells.insert((row_idx, col_idx));
+            }
+        }
+        self.selected_cells = Some(TableSelection { anchor, cells });
+    }
+
+    pub(crate) fn toggle_table_cell(&mut self, row: usize, col: usize) {
+        let mut sel = self.selected_cells.take().unwrap_or_default();
+        if sel.cells.contains(&(row, col)) {
+            sel.cells.remove(&(row, col));
+        } else {
+            sel.cells.insert((row, col));
+        }
+        sel.anchor = (row, col);
+        self.selected_cells = if sel.cells.is_empty() {
+            None
+        } else {
+            Some(sel)
+        };
+    }
+
+    pub(crate) fn selected_table_tsv(&self) -> Option<(String, usize, usize, usize)> {
+        let sel = self.selected_cells.as_ref()?;
+        if sel.cells.is_empty() {
+            return None;
+        }
+        let state = self.active_table_state_ref()?;
+        let table = state.table();
+        let visible = state.visible_rows();
+        let mut cols_set = BTreeSet::new();
+        let mut rows_set = BTreeSet::new();
+        for &(r, c) in &sel.cells {
+            rows_set.insert(r);
+            cols_set.insert(c);
+        }
+        let cols: Vec<usize> = cols_set.into_iter().collect();
+        let mut lines = Vec::new();
+        for &r in visible {
+            if !rows_set.contains(&r) {
+                continue;
+            }
+            let row_vals: Vec<&str> = cols
+                .iter()
+                .map(|&c| {
+                    if sel.cells.contains(&(r, c)) {
+                        table.cell(r, c)
+                    } else {
+                        ""
+                    }
+                })
+                .collect();
+            lines.push(row_vals.join("\t"));
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let row_cnt = lines.len();
+        let col_cnt = cols.len();
+        Some((lines.join("\n"), sel.cells.len(), row_cnt, col_cnt))
+    }
+
+    pub(crate) fn copy_selected_table_cells(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((tsv, cell_cnt, row_cnt, col_cnt)) = self.selected_table_tsv() else {
+            return false;
+        };
+        let label = if cell_cnt == 1 {
+            let preview = truncate_inline(&tsv, 22);
+            if preview.is_empty() {
+                "单元格为空".to_string()
+            } else {
+                format!("已复制「{preview}」")
+            }
+        } else if cell_cnt == row_cnt * col_cnt {
+            format!("已复制 {row_cnt}×{col_cnt} 区域（{cell_cnt} 格）")
+        } else {
+            format!("已复制 {cell_cnt} 个单元格")
+        };
+        let flash = if cell_cnt == 1 {
+            self.selected_cells
+                .as_ref()
+                .and_then(|s| s.cells.iter().next().copied())
+                .map(|(r, c)| CopiedFlash::Cell(r, c))
+        } else {
+            Some(CopiedFlash::Selection)
+        };
+        self.copy_with_feedback(&tsv, label, flash, cx);
+        true
+    }
+
+    pub(crate) fn finish_table_drag(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.table_drag_anchor.take();
+        let moved = std::mem::take(&mut self.table_drag_moved);
+        let had_focus = std::mem::take(&mut self.table_drag_had_focus);
+        let Some((row, col)) = anchor else {
+            return;
+        };
+        if moved {
+            self.cancel_pending_copy();
+            self.copy_selected_table_cells(cx);
+        } else if should_defer_single_click_copy(had_focus, 1, false)
+            && let Some(cell_text) = self
+                .active_table_state_ref()
+                .map(|s| s.table().cell(row, col).to_string())
+        {
+            let preview = truncate_inline(&cell_text, 22);
+            let label = if preview.is_empty() {
+                "单元格为空".to_string()
+            } else {
+                format!("已复制「{preview}」")
+            };
+            self.schedule_deferred_copy(cell_text, label, Some(CopiedFlash::Cell(row, col)), cx);
+        }
+    }
+
+    fn search_match_counts(&self, query: &str, cx: &App) -> (usize, usize) {
+        let q = query.trim().to_lowercase();
+        match self.effective_format() {
+            DetectedFormatKind::Table => {
+                if let Some(state) = self.active_table_state_ref() {
+                    let tbl = state.table();
+                    let has_hdr = tbl.has_header;
+                    let total = tbl.row_count().saturating_sub(usize::from(has_hdr));
+                    let matched = state
+                        .visible_rows()
+                        .iter()
+                        .filter(|&&r| !(has_hdr && r == 0))
+                        .count();
+                    (matched, total)
+                } else {
+                    (0, 0)
+                }
+            }
+            DetectedFormatKind::KeyValue => {
+                if let ParsedNote::KeyValue { entries, .. } = &self.parsed_note {
+                    let total = entries.len();
+                    let matched = if q.is_empty() {
+                        total
+                    } else {
+                        entries
+                            .iter()
+                            .filter(|e| {
+                                e.key.to_lowercase().contains(&q)
+                                    || e.copy_value.to_lowercase().contains(&q)
+                            })
+                            .count()
+                    };
+                    (matched, total)
+                } else {
+                    (0, 0)
+                }
+            }
+            DetectedFormatKind::Checklist => {
+                if let ParsedNote::Checklist { rows } = &self.parsed_note {
+                    let total = rows.len();
+                    let matched = if q.is_empty() {
+                        total
+                    } else {
+                        rows.iter()
+                            .filter(|r| match r {
+                                ChecklistRow::Heading { text, .. }
+                                | ChecklistRow::Item { text, .. } => {
+                                    text.to_lowercase().contains(&q)
+                                }
+                            })
+                            .count()
+                    };
+                    (matched, total)
+                } else {
+                    (0, 0)
+                }
+            }
+            DetectedFormatKind::Code => {
+                if let ParsedNote::Code(code) = &self.parsed_note {
+                    let total = code.lines.len();
+                    let matched = if q.is_empty() {
+                        total
+                    } else {
+                        code.lines
+                            .iter()
+                            .filter(|line| line.to_lowercase().contains(&q))
+                            .count()
+                    };
+                    (matched, total)
+                } else {
+                    (0, 0)
+                }
+            }
+            DetectedFormatKind::Text => {
+                let content = &self.source_editor.read(cx).content;
+                let non_empty = content.lines().filter(|l| !l.trim().is_empty());
+                let total = non_empty.clone().count();
+                let matched = if q.is_empty() {
+                    total
+                } else {
+                    non_empty.filter(|l| l.to_lowercase().contains(&q)).count()
+                };
+                (matched, total)
+            }
+        }
     }
 
     fn cycle_tint(&mut self, cx: &mut Context<Self>) {
@@ -1427,6 +1810,7 @@ impl StickyNoteView {
             .position(|&t| t == self.ws.tint)
             .unwrap_or(0);
         self.ws.tint = NoteTint::ALL[(cur + 1) % NoteTint::ALL.len()];
+        self.sync_source_editor_style(cx);
         self.persist_workspace_now();
         cx.notify();
     }
@@ -1476,6 +1860,91 @@ impl StickyNoteView {
         let (updated, new_line_idx) = append_checklist_item(&cur, "");
         self.apply_raw_content_update(updated, cx);
         self.start_checklist_edit(new_line_idx, cx);
+    }
+
+    pub(crate) fn clear_done_checklist_items(&mut self, cx: &mut Context<Self>) {
+        let cur = self.source_editor.read(cx).content.clone();
+        let mut removed = 0usize;
+        let kept: Vec<&str> = cur
+            .lines()
+            .filter(|line| {
+                if is_line_checked(line) {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if removed == 0 {
+            return;
+        }
+        self.hide_done_items = false;
+        self.apply_raw_content_update(kept.join("\n"), cx);
+        self.show_toast(format!("已清除 {removed} 条已完成项"), false, cx);
+    }
+
+    pub(crate) fn toggle_table_sort(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.active_table_state_mut() else {
+            return;
+        };
+        let header_name = state
+            .table()
+            .has_header
+            .then(|| state.table().cell(0, col_idx).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("第 {} 列", col_idx + 1));
+        let (_, order) = state.toggle_sort(col_idx);
+        let msg = match order {
+            slate_core::table::SortOrder::Asc => format!("按「{header_name}」升序"),
+            slate_core::table::SortOrder::Desc => format!("按「{header_name}」降序"),
+            slate_core::table::SortOrder::None => "已恢复原始顺序".to_string(),
+        };
+        self.show_toast(msg, false, cx);
+    }
+
+    pub(crate) fn copy_table_column(&mut self, col_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.active_table_state_ref() else {
+            return;
+        };
+        let table = state.table();
+        let visible = state.visible_rows();
+        let has_header = table.has_header;
+        let header_name = has_header
+            .then(|| table.cell(0, col_idx).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("第 {} 列", col_idx + 1));
+        let values: Vec<String> = visible
+            .iter()
+            .filter(|&&r| !(has_header && r == 0))
+            .map(|&r| table.cell(r, col_idx).to_string())
+            .collect();
+        let count = values.len();
+        let text = values.join("\n");
+        self.copy_with_feedback(
+            &text,
+            format!("已复制「{header_name}」整列（{count} 行）"),
+            Some(CopiedFlash::Selection),
+            cx,
+        );
+    }
+
+    pub(crate) fn copy_table_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.active_table_state_ref() else {
+            return;
+        };
+        let table = state.table();
+        let cols = table.col_count();
+        let text = (0..cols)
+            .map(|c| table.cell(row_idx, c))
+            .collect::<Vec<_>>()
+            .join("\t");
+        let label = if table.has_header && row_idx == 0 {
+            "已复制表头整行".to_string()
+        } else {
+            format!("已复制第 {} 行", row_idx + 1)
+        };
+        self.copy_with_feedback(&text, label, Some(CopiedFlash::Selection), cx);
     }
 
     fn open_inline_editor(
@@ -1538,7 +2007,7 @@ impl StickyNoteView {
         }
     }
 
-    pub(crate) fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn paste_from_clipboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let auto_fmt = self.stage_preferences.auto_format_clipboard;
         let html_tbl = if auto_fmt {
             read_html_from_clipboard().and_then(|h| ParsedTable::from_html(&h))
@@ -1599,12 +2068,12 @@ impl StickyNoteView {
 
         self.editing_item = None;
         self.hovered_line = None;
+        self.clear_table_selection_fields();
         let tab = &mut self.ws.tabs[self.ws.active_tab];
         tab.content = text.clone();
         tab.view_as_table = is_table;
         tab.has_header = has_header;
         tab.raw_override = raw_override;
-        tab.custom_size = None;
         self.cached_content_empty = text.trim().is_empty();
         self.source_editor.update(cx, |ed, cx| {
             ed.reset(&text);
@@ -1614,14 +2083,16 @@ impl StickyNoteView {
         if self.effective_format() != DetectedFormatKind::Text {
             self.blur_editor_pending = true;
         }
-        self.fit_window_to_active_tab(window, cx);
+        // Preserve current window size when pasting so the window doesn't suddenly jump huge.
+        self.sync_source_editor_style(cx);
         self.persist_workspace_now();
         self.show_toast(toast_msg, false, cx);
     }
 
-    fn clear_current_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_current_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.editing_item = None;
         self.hovered_line = None;
+        self.clear_table_selection_fields();
         self.parsed_note = ParsedNote::Text;
         self.detected_table = None;
         self.forced_table = None;
@@ -1631,12 +2102,12 @@ impl StickyNoteView {
         tab.view_as_table = false;
         tab.has_header = false;
         tab.raw_override = false;
-        tab.custom_size = None;
         self.source_editor.update(cx, |ed, cx| {
             ed.reset("");
             cx.notify();
         });
-        self.fit_window_to_active_tab(window, cx);
+        // Preserve current window size when clearing so it doesn't suddenly shrink.
+        self.sync_source_editor_style(cx);
         self.focus_source_pending = true;
         self.persist_workspace_now();
         self.show_toast("已清空当前便贴", false, cx);
@@ -1901,7 +2372,7 @@ impl Render for StickyNoteView {
                     crate::shell::spawn_self_detached(["pin"]);
                 }
                 StageIpcCommand::FocusHub => {
-                    crate::shell::spawn_self_detached(["stage"]);
+                    crate::shell::open_or_focus_hub();
                 }
             }
         }
@@ -1919,9 +2390,8 @@ impl Render for StickyNoteView {
                 || (vp_h - self.last_win_size.1).abs() > 2.0)
         {
             self.last_win_size = (vp_w, vp_h);
-            if !self.cached_content_empty
-                && ((vp_w - self.expected_auto_size.0).abs() > 6.0
-                    || (vp_h - self.expected_auto_size.1).abs() > 6.0)
+            if (vp_w - self.expected_auto_size.0).abs() > 6.0
+                || (vp_h - self.expected_auto_size.1).abs() > 6.0
             {
                 self.ws.tabs[self.ws.active_tab].custom_size = Some((vp_w, vp_h));
                 self.persist_workspace_smart(cx);
@@ -1979,6 +2449,43 @@ impl Render for StickyNoteView {
         let icon_hover = t.ctl_hover();
         let toast = self.toast.clone();
 
+        // Keep the plain-text editor canvas at least as tall as the visible card body
+        // so the line-number gutter and trailing row numbers span the full popup height.
+        let hdr_h = (if is_ephemeral {
+            EPHEMERAL_HEADER_H
+        } else {
+            WORKING_HEADER_H
+        } * chrome_scale(&t))
+        .round();
+        let search_h = if self.search_open {
+            (40.0 * t.ui_scale()).round()
+        } else {
+            0.0
+        };
+        let eff_vp_h = if vp_h > 80.0 {
+            vp_h
+        } else {
+            self.last_win_size.1
+        };
+        let body_min_h = if self.cached_content_empty {
+            0.0
+        } else {
+            (eff_vp_h - hdr_h - search_h - 2.0).floor().max(80.0)
+        };
+        let pad_x_f32 = if self.compact_layout {
+            (14.0 * t.ui_scale()).round()
+        } else {
+            (20.0 * t.ui_scale()).round()
+        };
+        self.source_editor.update(cx, |ed, _| {
+            if (ed.min_height - body_min_h).abs() > 0.5 {
+                ed.min_height = body_min_h;
+            }
+            if (ed.right_padding - pad_x_f32).abs() > 0.5 {
+                ed.right_padding = pad_x_f32;
+            }
+        });
+
         let body = match effective_fmt {
             DetectedFormatKind::Table => self.render_table_body(pal, cx).into_any_element(),
             DetectedFormatKind::KeyValue => {
@@ -2006,6 +2513,59 @@ impl Render for StickyNoteView {
             DetectedFormatKind::Text => self.render_text_body(pal, cx).into_any_element(),
         };
 
+        let search_query_now = if self.search_open {
+            self.search_input.read(cx).content.clone()
+        } else {
+            String::new()
+        };
+        let search_counts = self
+            .search_open
+            .then(|| self.search_match_counts(&search_query_now, cx));
+
+        let ephemeral_badge: Option<String> = if is_ephemeral && has_content {
+            match effective_fmt {
+                DetectedFormatKind::Table => self.active_table_state_ref().map(|s| {
+                    let t_data = s.table();
+                    let r = t_data.rows.len();
+                    let c = t_data.rows.iter().map(|row| row.len()).max().unwrap_or(0);
+                    format!("表格 {r}×{c}")
+                }),
+                DetectedFormatKind::Checklist => match &self.parsed_note {
+                    ParsedNote::Checklist { rows } => {
+                        let total = rows
+                            .iter()
+                            .filter(|r| matches!(r, ChecklistRow::Item { .. }))
+                            .count();
+                        let done = rows
+                            .iter()
+                            .filter(|r| matches!(r, ChecklistRow::Item { checked: true, .. }))
+                            .count();
+                        Some(format!("清单 {done}/{total}"))
+                    }
+                    _ => None,
+                },
+                DetectedFormatKind::Code => match &self.parsed_note {
+                    ParsedNote::Code(c) => {
+                        let lang = c.language.as_deref().unwrap_or("代码");
+                        Some(format!("{lang} · {}行", c.lines.len()))
+                    }
+                    _ => None,
+                },
+                DetectedFormatKind::KeyValue => match &self.parsed_note {
+                    ParsedNote::KeyValue { entries, .. } => {
+                        Some(format!("键值 {}项", entries.len()))
+                    }
+                    _ => None,
+                },
+                DetectedFormatKind::Text => {
+                    let n = self.ws.tabs[active_idx].content.lines().count().max(1);
+                    Some(format!("{n} 行"))
+                }
+            }
+        } else {
+            None
+        };
+
         let (_, inner_r) = crate::shell::card_radii(t.ui_scale());
 
         // Omit outer drop shadow on tight transparent Wayland surfaces so blur pixels
@@ -2016,6 +2576,14 @@ impl Render for StickyNoteView {
             t.ui_scale(),
             surface_alpha(pal.card_bg, opacity),
             pal.border,
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if this.table_drag_anchor.is_some() {
+                    this.finish_table_drag(cx);
+                }
+            }),
         )
         .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
             if ev.modifiers.alt {
@@ -2062,6 +2630,18 @@ impl Render for StickyNoteView {
                 return;
             }
             if !this.is_ephemeral
+                && ctrl
+                && key.len() == 1
+                && let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
+                && (1..=9).contains(&digit)
+            {
+                let target = (digit as usize) - 1;
+                if target < this.ws.tabs.len() {
+                    this.switch_tab(target, window, cx);
+                }
+                return;
+            }
+            if !this.is_ephemeral
                 && ((ctrl && key == "tab") || (ev.keystroke.modifiers.alt && key == "]"))
             {
                 this.step_tab(if shift { -1 } else { 1 }, window, cx);
@@ -2078,6 +2658,10 @@ impl Render for StickyNoteView {
             }
             if !this.is_ephemeral && ctrl && shift && key == "v" {
                 this.append_from_clipboard(cx);
+                return;
+            }
+            if ctrl && shift && key == "c" {
+                this.copy_as_card_image(cx);
                 return;
             }
             if ctrl && key == "q" {
@@ -2109,15 +2693,27 @@ impl Render for StickyNoteView {
                 } else if this.switcher_open {
                     this.switcher_open = false;
                     cx.notify();
+                } else if this.selected_cells.is_some() {
+                    this.clear_table_selection(cx);
                 } else if this.search_open {
                     this.close_search(cx);
                 } else {
                     this.hide_window(window, cx);
                 }
-            } else if ctrl && shift && key == "c" {
-                this.copy_as_card_image(cx);
+            } else if ctrl && key == "a" && this.is_table_mode() {
+                if let Some(tbl_state) = this.active_table_state_ref() {
+                    let tbl = tbl_state.table();
+                    let r_count = tbl.rows.len();
+                    let c_count = tbl.rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                    if r_count > 0 && c_count > 0 {
+                        this.select_table_rect((0, 0), (r_count - 1, c_count - 1));
+                        this.show_toast(format!("已全选 {r_count}×{c_count} 表格"), false, cx);
+                    }
+                }
             } else if ctrl && key == "c" {
-                this.copy_all(cx);
+                if !this.is_table_mode() || !this.copy_selected_table_cells(cx) {
+                    this.copy_all(cx);
+                }
             } else if !this.is_ephemeral && ctrl && key == "v" {
                 this.paste_from_clipboard(window, cx);
             }
@@ -2153,65 +2749,115 @@ impl Render for StickyNoteView {
                         .h_full()
                         .flex()
                         .items_center()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .w(px(26.0))
                                 .h(px(3.0))
                                 .rounded_full()
                                 .bg(t.hairline_strong()),
-                        ),
+                        )
+                        .when_some(ephemeral_badge, |bar, badge| {
+                            bar.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(t.ctl_fill())
+                                    .font_family("monospace")
+                                    .text_size(header_px(&t, 10.0))
+                                    .text_color(ink_alpha(t.text_muted, opacity))
+                                    .child(badge),
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when_some(structured_kind, |bar, _| {
+                        .when_some(structured_kind, |bar, kind| {
                             let is_raw = effective_fmt == DetectedFormatKind::Text;
                             let next_raw = !is_raw;
                             bar.child(
                                 div()
                                     .id("ephemeral-toggle-edit")
                                     .h(header_px(&t, 20.0))
-                                    .px(header_px(&t, 7.0))
-                                    .rounded(px(5.0))
+                                    .px(header_px(&t, 8.0))
+                                    .rounded(px(ui_theme::R_BADGE))
                                     .when(is_raw, |d| {
-                                        d.bg(rgb(t.accent_bg))
+                                        d.bg(t.segmented_pill_bg())
                                             .border_1()
-                                            .border_color(rgb(t.accent_border))
+                                            .border_color(t.border_subtle())
                                     })
                                     .flex()
                                     .items_center()
                                     .text_size(header_px(&t, 11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(if is_raw { t.accent } else { t.text_muted }))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(icon_hover))
+                                    .tooltip(note_tooltip(
+                                        &t,
+                                        if is_raw {
+                                            "切换回结构化视图"
+                                        } else {
+                                            "切换为原文编辑"
+                                        },
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.set_raw_override(next_raw, window, cx);
                                     }))
-                                    .child(if is_raw { "视图" } else { "编辑" }),
+                                    .child(if is_raw { kind.label() } else { "原文" }),
                             )
                         })
                         .when(has_content, |bar| {
                             bar.child(compact_icon_btn(
+                                "ephemeral-promote",
+                                &t,
+                                "plus.svg",
+                                t.text_secondary,
+                                "收入工作便贴",
+                                cx.listener(|this, _, _, cx| this.promote_to_working_note(cx)),
+                            ))
+                            .child(compact_icon_btn(
                                 "ephemeral-copy",
                                 &t,
                                 "edit-copy.svg",
-                                t.text_muted,
+                                t.text_secondary,
+                                "复制全部 (Ctrl+C)",
                                 cx.listener(|this, _, _, cx| this.copy_all(cx)),
                             ))
                         })
-                        .child(compact_icon_btn(
-                            "ephemeral-close",
-                            &t,
-                            "close.svg",
-                            t.text_secondary,
-                            cx.listener(|this, _, window, cx| {
-                                this.hide_window(window, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .id("ephemeral-close")
+                                .size(header_px(&t, 20.0))
+                                .rounded(px(ui_theme::R_BADGE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(with_alpha(t.danger, if t.is_dark { 0.24 } else { 0.14 }))
+                                })
+                                .active(|s| {
+                                    s.bg(with_alpha(t.danger, if t.is_dark { 0.34 } else { 0.22 }))
+                                })
+                                .tooltip(note_tooltip(&t, "关闭浮卡 (Esc)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.hide_window(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("close.svg")
+                                        .size(header_px(&t, 12.0))
+                                        .text_color(rgb(t.text_secondary)),
+                                ),
+                        ),
                 )
                 .into_any_element()
         } else {
@@ -2274,6 +2920,7 @@ impl Render for StickyNoteView {
                             &t,
                             "dialog-ok.svg",
                             t.success,
+                            "保存名称 (Enter)",
                             cx.listener(|this, _, _, cx| this.commit_rename_tab(cx)),
                         ))
                         .child(compact_icon_btn(
@@ -2281,6 +2928,7 @@ impl Render for StickyNoteView {
                             &t,
                             "close.svg",
                             t.text_muted,
+                            "取消重命名 (Esc)",
                             cx.listener(|this, _, _, cx| this.cancel_rename_tab(cx)),
                         ))
                         .into_any_element()
@@ -2335,11 +2983,10 @@ impl Render for StickyNoteView {
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(header_px(&t, 11.0))
-                                        .text_color(ink_alpha(t.text_muted, opacity))
-                                        .child("▾"),
+                                    svg()
+                                        .path("chevron-down.svg")
+                                        .size(header_px(&t, 12.0))
+                                        .text_color(ink_alpha(t.text_muted, opacity)),
                                 ),
                         )
                         .child(
@@ -2349,8 +2996,9 @@ impl Render for StickyNoteView {
                                 .child(compact_icon_btn(
                                     "sticky-rename-btn",
                                     &t,
-                                    "capture-annotate.svg",
+                                    "pencil.svg",
                                     t.text_muted,
+                                    "重命名页签 (F2)",
                                     cx.listener(move |this, _, window, cx| {
                                         this.start_rename_tab(active_idx, window, cx);
                                     }),
@@ -2363,7 +3011,7 @@ impl Render for StickyNoteView {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when_some(structured_kind, |bar, kind| {
                             let is_raw = effective_fmt == DetectedFormatKind::Text;
@@ -2372,10 +3020,10 @@ impl Render for StickyNoteView {
                                     .mr(px(2.0))
                                     .p(px(2.0))
                                     .h(header_px(&t, 24.0))
-                                    .rounded(px(7.0))
+                                    .rounded(px(ui_theme::R_CONTROL))
                                     .bg(t.ctl_fill())
                                     .border_1()
-                                    .border_color(t.hairline())
+                                    .border_color(t.border_subtle())
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
@@ -2409,14 +3057,15 @@ impl Render for StickyNoteView {
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(icon_hover))
+                                .tooltip(note_tooltip(&t, "切换便贴底色"))
                                 .on_click(cx.listener(|this, _, _, cx| this.cycle_tint(cx)))
                                 .child(
                                     div()
-                                        .size(header_px(&t, 11.5))
+                                        .size(header_px(&t, 12.0))
                                         .rounded_full()
                                         .bg(rgb(current_tint.swatch_hex(t.is_dark)))
                                         .border_1()
-                                        .border_color(t.hairline_strong()),
+                                        .border_color(t.border_strong()),
                                 ),
                         )
                         .when(has_content, |bar| {
@@ -2426,50 +3075,83 @@ impl Render for StickyNoteView {
                                 "edit-copy.svg",
                                 false,
                                 t.text_secondary,
+                                "复制全部 (Ctrl+C)",
                                 cx.listener(|this, _, _, cx| this.copy_all(cx)),
                             ))
                         })
                         .child(header_icon_btn(
                             "sticky-actions-menu",
                             &t,
-                            "sparkles.svg",
+                            "more-horizontal.svg",
                             actions_menu_open,
                             if actions_menu_open {
                                 t.accent
                             } else {
                                 t.text_secondary
                             },
+                            "更多操作与快捷键",
                             cx.listener(|this, _, _, cx| {
                                 this.switcher_open = false;
                                 this.actions_menu_open = !this.actions_menu_open;
                                 cx.notify();
                             }),
                         ))
-                        .child(header_icon_btn(
-                            "sticky-hide",
-                            &t,
-                            "close.svg",
-                            false,
-                            t.text_primary,
-                            cx.listener(|this, _, window, cx| {
-                                this.hide_window(window, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .id("sticky-hide")
+                                .size(header_px(&t, 24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(with_alpha(t.danger, if t.is_dark { 0.24 } else { 0.14 }))
+                                })
+                                .active(|s| {
+                                    s.bg(with_alpha(t.danger, if t.is_dark { 0.34 } else { 0.22 }))
+                                })
+                                .tooltip(note_tooltip(&t, "隐藏便贴 (Esc)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.hide_window(window, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("close.svg")
+                                        .size(header_px(&t, 14.0))
+                                        .text_color(rgb(t.text_primary)),
+                                ),
+                        ),
                 )
                 .into_any_element()
         })
-        // Inline search bar (`Ctrl+F`)
+        // Inline search bar (`Ctrl+F`) with live tabular-mono match counter
         .when(self.search_open, |root| {
             let search_ed = self.search_input.clone();
+            let has_query = !search_query_now.trim().is_empty();
+            let (matched, total) = search_counts.unwrap_or((0, 0));
+            let count_text = if has_query {
+                format!("{matched}/{total}")
+            } else {
+                format!("{total} 项")
+            };
+            let count_color = if has_query && matched == 0 {
+                t.danger
+            } else if has_query {
+                t.text_secondary
+            } else {
+                t.text_muted
+            };
+            let show_text_filter_cue = has_query && effective_fmt == DetectedFormatKind::Text;
             root.child(
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px(t.sp(14.0))
+                    .px(t.sp(12.0))
                     .py(t.sp(8.0))
                     .bg(surface_alpha(pal.header_bg, opacity))
                     .border_b_1()
-                    .border_color(t.hairline())
+                    .border_color(t.border_subtle())
                     .flex()
                     .items_center()
                     .gap(t.sp(8.0))
@@ -2477,12 +3159,12 @@ impl Render for StickyNoteView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .px(t.sp(10.0))
-                            .py(t.sp(5.0))
-                            .rounded(px(8.0))
+                            .px(t.sp(8.0))
+                            .py(t.sp(4.0))
+                            .rounded(px(ui_theme::R_CONTROL))
                             .bg(surface_alpha(pal.card_bg, opacity))
                             .border_1()
-                            .border_color(rgb(t.accent_border))
+                            .border_color(t.border_strong())
                             .flex()
                             .items_center()
                             .gap(t.sp(8.0))
@@ -2492,7 +3174,30 @@ impl Render for StickyNoteView {
                                     .size(t.sp(14.0))
                                     .text_color(ink_alpha(t.text_muted, opacity)),
                             )
-                            .child(div().flex_1().min_w_0().child(search_ed)),
+                            .child(div().flex_1().min_w_0().child(search_ed))
+                            .when(show_text_filter_cue, |bar| {
+                                bar.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(t.sp(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(ui_theme::R_BADGE))
+                                        .bg(t.ctl_fill())
+                                        .text_size(t.fs(11.0))
+                                        .text_color(ink_alpha(t.text_muted, opacity))
+                                        .whitespace_nowrap()
+                                        .child("点击复制 · Esc 编辑"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(t.mono_font())
+                                    .text_size(t.fs(11.0))
+                                    .text_color(ink_alpha(count_color, opacity))
+                                    .whitespace_nowrap()
+                                    .child(count_text),
+                            ),
                     )
                     .child(header_icon_btn(
                         "sticky-search-close",
@@ -2500,6 +3205,7 @@ impl Render for StickyNoteView {
                         "close.svg",
                         false,
                         t.text_secondary,
+                        "关闭搜索 (Esc)",
                         cx.listener(|this, _, _, cx| this.close_search(cx)),
                     )),
             )
@@ -2528,13 +3234,13 @@ impl Render for StickyNoteView {
                     .id("sticky-switcher-popover")
                     .absolute()
                     .top(header_px(&t, WORKING_HEADER_H + 4.0))
-                    .left(header_px(&t, 10.0))
+                    .left(header_px(&t, 8.0))
                     .w(t.sp(256.0))
-                    .max_h(t.sp(310.0))
-                    .rounded(px(10.0))
+                    .max_h(t.sp(312.0))
+                    .rounded(px(ui_theme::R_TROUGH))
                     .bg(surface_alpha(pal.header_bg, 0.98))
                     .border_1()
-                    .border_color(t.hairline_strong())
+                    .border_color(t.border_strong())
                     .shadow(t.float_shadows())
                     .overflow_hidden()
                     .flex()
@@ -2556,15 +3262,17 @@ impl Render for StickyNoteView {
                                         .id(("sticky-sw-row", idx))
                                         .flex_shrink_0()
                                         .mx(px(4.0))
-                                        .h(t.sp(34.0))
-                                        .px(t.sp(10.0))
-                                        .rounded(px(7.0))
+                                        .h(t.sp(32.0))
+                                        .px(t.sp(8.0))
+                                        .rounded(ui_theme::inner_radius(ui_theme::R_TROUGH, 4.0))
                                         .bg(if active {
                                             surface_alpha(pal.card_bg, 0.96)
                                         } else {
                                             theme::transparent()
                                         })
-                                        .when(active, |d| d.border_1().border_color(t.hairline()))
+                                        .when(active, |d| {
+                                            d.border_1().border_color(t.border_subtle())
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap(t.sp(8.0))
@@ -2611,13 +3319,14 @@ impl Render for StickyNoteView {
                                         .child(
                                             div()
                                                 .id(("sticky-sw-rename", idx))
-                                                .size(t.sp(22.0))
+                                                .size(t.sp(24.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(5.0))
+                                                .rounded(px(ui_theme::R_BADGE))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .hover(move |s| s.bg(row_hover))
+                                                .tooltip(note_tooltip(&t, "重命名页签"))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
@@ -2629,8 +3338,8 @@ impl Render for StickyNoteView {
                                                 ))
                                                 .child(
                                                     svg()
-                                                        .path("capture-annotate.svg")
-                                                        .size(t.sp(11.5))
+                                                        .path("pencil.svg")
+                                                        .size(t.sp(12.0))
                                                         .text_color(ink_alpha(
                                                             t.text_muted,
                                                             opacity,
@@ -2640,13 +3349,14 @@ impl Render for StickyNoteView {
                                         .child(
                                             div()
                                                 .id(("sticky-sw-detach", idx))
-                                                .size(t.sp(22.0))
+                                                .size(t.sp(24.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(5.0))
+                                                .rounded(px(ui_theme::R_BADGE))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .hover(move |s| s.bg(row_hover))
+                                                .tooltip(note_tooltip(&t, "拆为独立浮卡"))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
@@ -2666,7 +3376,7 @@ impl Render for StickyNoteView {
                                                 .child(
                                                     svg()
                                                         .path("open-external.svg")
-                                                        .size(t.sp(11.5))
+                                                        .size(t.sp(12.0))
                                                         .text_color(ink_alpha(
                                                             t.text_muted,
                                                             opacity,
@@ -2677,13 +3387,14 @@ impl Render for StickyNoteView {
                                             row.child(
                                                 div()
                                                     .id(("sticky-sw-del", idx))
-                                                    .size(t.sp(22.0))
+                                                    .size(t.sp(24.0))
                                                     .flex_shrink_0()
-                                                    .rounded(px(5.0))
+                                                    .rounded(px(ui_theme::R_BADGE))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .hover(move |s| s.bg(row_hover))
+                                                    .tooltip(note_tooltip(&t, "关闭页签"))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
                                                     })
@@ -2696,7 +3407,7 @@ impl Render for StickyNoteView {
                                                     .child(
                                                         svg()
                                                             .path("close.svg")
-                                                            .size(t.sp(11.0))
+                                                            .size(t.sp(12.0))
                                                             .text_color(ink_alpha(
                                                                 t.text_muted,
                                                                 opacity,
@@ -2714,7 +3425,7 @@ impl Render for StickyNoteView {
                             .h(t.sp(36.0))
                             .px(t.sp(12.0))
                             .border_t_1()
-                            .border_color(t.hairline())
+                            .border_color(t.border_subtle())
                             .flex()
                             .items_center()
                             .gap(t.sp(8.0))
@@ -2727,11 +3438,17 @@ impl Render for StickyNoteView {
                                 this.switcher_open = false;
                                 this.new_blank_tab(window, cx);
                             }))
-                            .child("+ 新建空白便贴"),
+                            .child(
+                                svg()
+                                    .path("plus.svg")
+                                    .size(t.sp(14.0))
+                                    .text_color(rgb(t.accent)),
+                            )
+                            .child("新建空白便贴"),
                     ),
             )
         })
-        // Compact workflow actions popover (detach / append / card image / QR / translate)
+        // Compact workflow actions popover (always displays shortcut guide, even on blank notes)
         .when(actions_menu_open, |root| {
             let row_hover = t.ctl_hover();
             root.child(
@@ -2753,13 +3470,13 @@ impl Render for StickyNoteView {
                     .id("sticky-actions-popover")
                     .absolute()
                     .top(header_px(&t, WORKING_HEADER_H + 4.0))
-                    .right(header_px(&t, 10.0))
-                    .w(t.sp(212.0))
+                    .right(header_px(&t, 8.0))
+                    .w(t.sp(224.0))
                     .py(px(4.0))
-                    .rounded(px(10.0))
+                    .rounded(px(ui_theme::R_TROUGH))
                     .bg(surface_alpha(pal.header_bg, 0.98))
                     .border_1()
-                    .border_color(t.hairline_strong())
+                    .border_color(t.border_strong())
                     .shadow(t.float_shadows())
                     .flex()
                     .flex_col()
@@ -2768,7 +3485,7 @@ impl Render for StickyNoteView {
                     .child(menu_action_row(
                         "sticky-act-rename",
                         &t,
-                        "capture-annotate.svg",
+                        "pencil.svg",
                         "重命名便贴",
                         Some("F2"),
                         row_hover,
@@ -2799,6 +3516,21 @@ impl Render for StickyNoteView {
                         cx.listener(|this, _, _, cx| {
                             this.actions_menu_open = false;
                             this.append_from_clipboard(cx);
+                        }),
+                    ))
+                    .child(menu_action_row(
+                        "sticky-act-hub",
+                        &t,
+                        "studio-home.svg",
+                        "打开舞台",
+                        None,
+                        row_hover,
+                        cx.listener(|this, _, _, cx| {
+                            this.actions_menu_open = false;
+                            if !crate::shell::open_or_focus_hub() {
+                                this.show_toast("打开舞台失败", true, cx);
+                            }
+                            cx.notify();
                         }),
                     ))
                     .when(has_content, |m| {
@@ -2858,7 +3590,7 @@ impl Render for StickyNoteView {
                             "sticky-act-qr",
                             &t,
                             "qr-code.svg",
-                            "生成二维码贴图",
+                            "生成二维码浮卡",
                             Some(crate::shell::SHORTCUT_QR_CARD),
                             row_hover,
                             cx.listener(|this, _, _, cx| {
@@ -2890,31 +3622,85 @@ impl Render for StickyNoteView {
                                 this.clear_current_tab(window, cx);
                             }),
                         ))
-                    }),
+                    })
+                    .child(
+                        div()
+                            .mt(t.sp(4.0))
+                            .pt(t.sp(8.0))
+                            .px(t.sp(8.0))
+                            .pb(t.sp(4.0))
+                            .border_t_1()
+                            .border_color(t.border_subtle())
+                            .flex()
+                            .flex_col()
+                            .gap(t.sp(4.0))
+                            .child(
+                                div()
+                                    .text_size(t.fs(11.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(ink_alpha(t.text_muted, opacity))
+                                    .child("快捷键速查"),
+                            )
+                            .children(
+                                [
+                                    ("Ctrl+T / W", "新建 / 关闭页签"),
+                                    ("Ctrl+1~9", "直达页签"),
+                                    ("Ctrl+Tab / Alt+[]", "切换页签"),
+                                    ("F2", "重命名页签"),
+                                    ("Ctrl+F", "页内搜索 / 筛选"),
+                                    ("Ctrl+A", "表格全选"),
+                                    ("Ctrl+Shift+V", "追加粘贴"),
+                                    ("Ctrl+Shift+C", "复制卡片图片"),
+                                    ("Ctrl+滚轮 / Alt+滚轮", "字号 / 不透明度"),
+                                ]
+                                .into_iter()
+                                .map(|(k, v)| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(t.sp(8.0))
+                                        .text_size(t.fs(11.0))
+                                        .child(
+                                            div()
+                                                .text_color(ink_alpha(t.text_muted, opacity))
+                                                .child(v),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(t.mono_font())
+                                                .text_size(t.fs(10.0))
+                                                .text_color(ink_alpha(t.text_secondary, opacity))
+                                                .child(k),
+                                        )
+                                }),
+                            ),
+                    ),
             )
         })
         .when_some(toast, |root, fb| {
-            let (pill_bg, pill_fg, icon_color) = if fb.is_error {
-                (t.danger, 0xFFFFFFu32, 0xFFFFFFu32)
-            } else if t.is_dark {
-                (0xF3F4F6, 0x18191C, t.success)
+            let (pill_bg, pill_fg, icon_color, pill_border) = if fb.is_error {
+                let fg = ui_theme::contrast_fg(t.danger);
+                (t.danger, fg, fg, with_alpha(fg, 0.20))
             } else {
-                (0x1C1E24, 0xFAFAFA, 0x5CE1A6)
+                (t.bg_surface, t.text_primary, t.success, t.border_strong())
             };
             root.child(
                 div()
                     .absolute()
-                    .bottom(t.sp(14.0))
+                    .bottom(t.sp(12.0))
                     .left_0()
                     .right_0()
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .px(t.sp(14.0))
-                            .py(t.sp(7.0))
-                            .rounded(px(999.0))
+                            .px(t.sp(12.0))
+                            .py(t.sp(6.0))
+                            .rounded(px(ui_theme::R_CONTROL))
                             .bg(rgb(pill_bg))
+                            .border_1()
+                            .border_color(pill_border)
                             .shadow(t.float_shadows())
                             .flex()
                             .items_center()
@@ -2926,13 +3712,13 @@ impl Render for StickyNoteView {
                                     } else {
                                         "dialog-ok.svg"
                                     })
-                                    .size(t.sp(13.0))
+                                    .size(t.sp(14.0))
                                     .text_color(rgb(icon_color)),
                             )
                             .child(
                                 div()
                                     .whitespace_nowrap()
-                                    .text_size(t.fs(13.0))
+                                    .text_size(t.fs(12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(pill_fg))
                                     .child(fb.message),
@@ -3069,8 +3855,8 @@ fn menu_action_row(
         .id(id)
         .mx(px(4.0))
         .h(t.sp(32.0))
-        .px(t.sp(10.0))
-        .rounded(px(7.0))
+        .px(t.sp(8.0))
+        .rounded(ui_theme::inner_radius(ui_theme::R_TROUGH, 4.0))
         .flex()
         .items_center()
         .justify_between()
@@ -3086,13 +3872,13 @@ fn menu_action_row(
                 .child(
                     svg()
                         .path(icon)
-                        .size(t.sp(13.5))
+                        .size(t.sp(14.0))
                         .text_color(rgb(t.text_secondary)),
                 )
                 .child(
                     div()
                         .whitespace_nowrap()
-                        .text_size(t.fs(12.5))
+                        .text_size(t.fs(12.0))
                         .text_color(rgb(t.text_primary))
                         .child(label),
                 ),
@@ -3101,8 +3887,8 @@ fn menu_action_row(
             row.child(
                 div()
                     .whitespace_nowrap()
-                    .text_size(t.fs(10.5))
-                    .font_family("monospace")
+                    .text_size(t.fs(11.0))
+                    .font_family(t.mono_font())
                     .text_color(rgb(t.text_muted))
                     .child(sc),
             )
@@ -3121,8 +3907,8 @@ fn seg_mode_btn(
     div()
         .id(id)
         .h_full()
-        .px(header_px(t, 7.0))
-        .rounded(px(5.0))
+        .px(header_px(t, 8.0))
+        .rounded(ui_theme::inner_radius(ui_theme::R_CONTROL, 2.0))
         .bg(if active {
             t.segmented_pill_bg()
         } else {
@@ -3130,14 +3916,14 @@ fn seg_mode_btn(
         })
         .when(active, |d| {
             d.border_1()
-                .border_color(t.hairline())
+                .border_color(t.border_subtle())
                 .shadow(t.raised_pill_shadows())
         })
         .flex()
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .text_size(header_px(t, 11.5))
+        .text_size(header_px(t, 11.0))
         .font_weight(if active {
             gpui::FontWeight::MEDIUM
         } else {
@@ -3162,15 +3948,15 @@ pub(crate) fn ghost_action_btn(
     let active_bg = t.ctl_active();
     div()
         .id(id)
-        .h(t.sp(26.0))
+        .h(t.sp(24.0))
         .px(t.sp(8.0))
-        .rounded(px(6.0))
+        .rounded(px(ui_theme::R_CONTROL))
         .bg(if active {
-            rgb(t.accent_bg).into()
+            t.segmented_pill_bg()
         } else {
             theme::transparent()
         })
-        .when(active, |d| d.border_1().border_color(rgb(t.accent_border)))
+        .when(active, |d| d.border_1().border_color(t.border_strong()))
         .flex()
         .items_center()
         .justify_center()
@@ -3185,12 +3971,20 @@ pub(crate) fn ghost_action_btn(
         .child(label.into())
 }
 
+pub(crate) fn note_tooltip(
+    t: &StudioTheme,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    crate::shell::card_tooltip(t, text)
+}
+
 pub(crate) fn header_icon_btn(
     id: impl Into<gpui::ElementId>,
     t: &StudioTheme,
     icon: &'static str,
     active: bool,
     color_hex: u32,
+    tip: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
@@ -3200,9 +3994,9 @@ pub(crate) fn header_icon_btn(
         .size(header_px(t, 24.0))
         .rounded(px(6.0))
         .when(active, |d| {
-            d.bg(rgb(t.accent_bg))
+            d.bg(t.segmented_pill_bg())
                 .border_1()
-                .border_color(rgb(t.accent_border))
+                .border_color(t.border_strong())
         })
         .flex()
         .items_center()
@@ -3210,11 +4004,12 @@ pub(crate) fn header_icon_btn(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
+        .tooltip(note_tooltip(t, tip))
         .on_click(on_click)
         .child(
             svg()
                 .path(icon)
-                .size(header_px(t, 13.5))
+                .size(header_px(t, 14.0))
                 .text_color(rgb(color_hex)),
         )
 }
@@ -3224,20 +4019,22 @@ fn compact_icon_btn(
     t: &StudioTheme,
     icon: &'static str,
     color_hex: u32,
+    tip: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
     let active_bg = t.ctl_active();
     div()
         .id(id)
-        .size(header_px(t, 21.0))
-        .rounded(px(5.0))
+        .size(header_px(t, 20.0))
+        .rounded(px(ui_theme::R_BADGE))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
+        .tooltip(note_tooltip(t, tip))
         .on_click(on_click)
         .child(
             svg()
@@ -3283,8 +4080,49 @@ mod tests {
         assert!(layout.win_size.0 <= (2048.0f32 * 0.92).ceil());
         assert!(layout.win_size.1 <= (1280.0f32 * 0.90).ceil());
 
-        let fitted = fit_table_column_widths(&table, 15.0, layout.win_size.0 - 2.0, 1.24);
+        let fitted =
+            fit_table_column_widths(&table, 15.0, layout.win_size.0 - 2.0, 1.24, layout.compact);
         assert!(fitted.iter().sum::<f32>() <= layout.win_size.0);
+    }
+
+    #[test]
+    fn small_ephemeral_table_fits_all_rows_without_mid_word_wrap() {
+        let raw = "Service\tLatency\tScale\tStatus\nWayland\t1.2ms\t1.25x\tReady\nGPUI\t3.4ms\t1.25x\tActive\nOCR-MNN\t18ms\t1.0x\tIdle";
+        let table = ParsedTable::detect(raw).unwrap();
+        let parsed = ParsedNote::Table(table.clone());
+        let ui_scale = 1.24;
+        let layout = compute_screen_fit_layout(
+            raw,
+            &parsed,
+            Some(&table),
+            false,
+            14.5,
+            Some((2048.0, 1280.0)),
+            ui_scale,
+            true,
+        );
+        assert!(!layout.compact);
+        let eff_fs = (14.5 * ui_scale).round();
+        let widths =
+            fit_table_column_widths(&table, eff_fs, layout.win_size.0 - 2.0, ui_scale, false);
+        let pad_x = 2.0 * (16.0 * ui_scale).round() + 1.0;
+        // Col 0 must comfortably fit 7-char tokens ("Wayland", "OCR-MNN") with zero mid-word break.
+        assert!(
+            widths[0] - pad_x >= 7.0 * (eff_fs * 0.68),
+            "col 0 content width {} too tight for Wayland at {}px",
+            widths[0] - pad_x,
+            eff_fs
+        );
+        // Height must fit header + all 4 rows + rounded bottom cap without clipping row 4.
+        let hdr_h = (EPHEMERAL_HEADER_H * ui_scale.min(1.12)).round();
+        let row_h = (eff_fs * 1.54).round() + 2.0 * (12.0 * ui_scale).round() + 1.0;
+        let cap_h = (11.0 * ui_scale).round();
+        assert!(
+            layout.win_size.1 >= hdr_h + 4.0 * row_h + cap_h,
+            "window height {} clips row 4 (needed >= {})",
+            layout.win_size.1,
+            hdr_h + 4.0 * row_h + cap_h
+        );
     }
 
     #[test]
@@ -3367,5 +4205,13 @@ mod tests {
         assert!(raw_ws.tabs[0].raw_override);
         assert_eq!(raw_ws.tint, slate_core::NoteTint::Amber);
         assert_eq!(raw_ws.opacity, 0.85);
+    }
+
+    #[test]
+    fn deferred_single_click_copy_guards_focus_double_click_and_drag() {
+        assert!(should_defer_single_click_copy(true, 1, false));
+        assert!(!should_defer_single_click_copy(false, 1, false));
+        assert!(!should_defer_single_click_copy(true, 2, false));
+        assert!(!should_defer_single_click_copy(true, 1, true));
     }
 }

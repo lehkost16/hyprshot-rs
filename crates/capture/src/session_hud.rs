@@ -9,6 +9,10 @@
 
 use slate_ui::BorderColor;
 use slate_ui::renderer::{build_rounded_rect_path, measure_text_size, render_text_at};
+use slate_ui::ui::theme::{
+    self, BG_SURFACE, DARK_BG_CANVAS, DARK_BG_SURFACE, DARK_TEXT_PRIMARY, R_CARD, R_CONTROL,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
@@ -16,7 +20,7 @@ use tiny_skia::{
 pub const VIEWFINDER_OUTER_GAP: i32 = 3;
 pub const VIEWFINDER_OUTER_PAD: i32 = 16;
 
-pub const HUD_PILL_PAD: i32 = 5;
+pub const HUD_PILL_PAD: i32 = 4;
 pub const HUD_PILL_RECORD_W: f32 = 228.0;
 pub const HUD_PILL_LONGSHOT_W: f32 = 268.0;
 pub const HUD_PILL_H: f32 = 40.0;
@@ -199,74 +203,51 @@ pub fn render_viewfinder_border_argb8888(spec: &ViewfinderBorderSpec) -> Vec<u8>
         )
     };
 
-    // 1. Soft pure-color outward halo (fades cleanly to zero before 16px edge, no muddy dark band).
-    for (offset, stroke_w, glow_a, radius) in [
-        (7.2 * s, 3.8 * s, 22u8, 9.6 * s),
-        (4.6 * s, 2.8 * s, 48u8, 7.4 * s),
-    ] {
-        stroke_rounded_rect(
-            &mut pixmap,
-            ring_at(offset),
-            radius,
-            stroke_w,
-            Color::from_rgba8(r, g, b, glow_a),
-        );
-    }
-
-    // 2. Light airy perimeter ring: whisper-light neutral outer edge + bright accent + white inner rim.
+    // 1. Crisp architectural perimeter ring outside the 3px transparent moat (zero colored glow halo).
     stroke_rounded_rect(
         &mut pixmap,
-        ring_at(3.0 * s),
-        6.0 * s,
-        2.6 * s,
-        Color::from_rgba8(30, 41, 59, 42),
+        ring_at(3.4 * s),
+        5.0 * s,
+        1.2 * s,
+        Color::from_rgba8(22, 23, 25, 56),
     );
     stroke_rounded_rect(
         &mut pixmap,
-        ring_at(2.1 * s),
-        5.3 * s,
+        ring_at(2.2 * s),
+        4.0 * s,
         2.0 * s,
-        Color::from_rgba8(r, g, b, 238),
+        Color::from_rgba8(r, g, b, 240),
     );
     stroke_rounded_rect(
         &mut pixmap,
         ring_at(1.0 * s),
-        4.4 * s,
+        3.0 * s,
         0.9 * s,
-        Color::from_rgba8(255, 255, 255, 200),
+        Color::from_rgba8(255, 255, 255, 185),
     );
 
-    // 3. Sleek L-shaped viewfinder corner brackets without heavy dark outlines.
+    // 2. Crisp L-shaped architectural viewfinder corner brackets.
     if spec.rect_w >= 28 && spec.rect_h >= 28 {
-        let arm = (18.0 * s).min(mw * 0.28).min(mh * 0.28);
-        let (bx, by, bw, bh) = ring_at(2.3 * s);
+        let arm = (16.0 * s).min(mw * 0.25).min(mh * 0.25);
+        let (bx, by, bw, bh) = ring_at(2.4 * s);
         stroke_corner_brackets(
             &mut pixmap,
             (bx, by, bx + bw, by + bh),
             arm,
-            5.8 * s,
-            3.2 * s,
+            4.4 * s,
+            3.0 * s,
             Color::from_rgba8(r, g, b, 255),
-        );
-        let (hx, hy, hw, hh) = ring_at(1.1 * s);
-        stroke_corner_brackets(
-            &mut pixmap,
-            (hx, hy, hx + hw, hy + hh),
-            (arm - 2.0 * s).max(4.0 * s),
-            4.6 * s,
-            1.0 * s,
-            Color::from_rgba8(255, 255, 255, 200),
         );
     }
 
-    // 4. Clean midpoint reticle micro-ticks on wider spans (no dark backing).
-    let tick_len = if spec.is_longshot { 16.0 * s } else { 10.0 * s };
-    let tick_thick = 2.0 * s;
+    // 3. Clean midpoint reticle ticks on wider spans (strictly inside VIEWFINDER_OUTER_PAD).
+    let tick_len = if spec.is_longshot { 12.0 * s } else { 8.0 * s };
+    let tick_thick = 1.6 * s;
     let mid_x = (mx0 + mx1) as f32 * 0.5;
     let mid_y = (my0 + my1) as f32 * 0.5;
     let accent_tick = Color::from_rgba8(r, g, b, 225);
     if mw > 120.0 * s {
-        for ty in [my0 as f32 - 6.0 * s, my1 as f32 + 4.0 * s] {
+        for ty in [my0 as f32 - 5.5 * s, my1 as f32 + 4.0 * s] {
             fill_tick(
                 &mut pixmap,
                 mid_x - tick_len * 0.5,
@@ -278,7 +259,7 @@ pub fn render_viewfinder_border_argb8888(spec: &ViewfinderBorderSpec) -> Vec<u8>
         }
     }
     if mh > 120.0 * s {
-        for tx in [mx0 as f32 - 6.0 * s, mx1 as f32 + 4.0 * s] {
+        for tx in [mx0 as f32 - 5.5 * s, mx1 as f32 + 4.0 * s] {
             fill_tick(
                 &mut pixmap,
                 tx,
@@ -290,7 +271,7 @@ pub fn render_viewfinder_border_argb8888(spec: &ViewfinderBorderSpec) -> Vec<u8>
         }
     }
 
-    // 5. Strict moat clearing pass so zero stroke, AA, or glow pixels can bleed into capture frames.
+    // 4. Strict moat clearing pass so zero stroke or AA pixels can bleed into capture frames.
     let cx0 = mx0.clamp(0, spec.surface_w) as usize;
     let cy0 = my0.clamp(0, spec.surface_h) as usize;
     let cx1 = mx1.clamp(0, spec.surface_w) as usize;
@@ -349,12 +330,13 @@ impl HudPillLayout {
         let pill_x = pad;
         let pill_y = pad;
         let pill_h = HUD_PILL_H;
-        let inner_right = pill_x + pill_w - 6.0;
+        // 4px inset (`1px` border + `3px` pad) matches `control_pill.rs` (`32px` controls, `8px` nested radius).
+        let inner_right = pill_x + pill_w - 4.0;
         let cancel_x1 = inner_right;
-        let cancel_x0 = cancel_x1 - 28.0;
+        let cancel_x0 = cancel_x1 - 32.0;
         let stop_x1 = cancel_x0 - 4.0;
         let stop_x0 = stop_x1 - 64.0;
-        let drag_x1 = stop_x0 - 10.0;
+        let drag_x1 = stop_x0 - 9.0;
         Self {
             surf_w: (pill_w + pad * 2.0).round() as i32,
             surf_h: (pill_h + pad * 2.0).round() as i32,
@@ -371,8 +353,8 @@ impl HudPillLayout {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> PillHitZone {
-        let btn_y0 = self.pill_y + 5.0;
-        let btn_y1 = self.pill_y + self.pill_h - 5.0;
+        let btn_y0 = self.pill_y + 4.0;
+        let btn_y1 = self.pill_y + self.pill_h - 4.0;
         if y < btn_y0 || y > btn_y1 {
             return PillHitZone::None;
         }
@@ -380,7 +362,7 @@ impl HudPillLayout {
             PillHitZone::Cancel
         } else if x >= self.stop_x0 && x <= self.stop_x1 {
             PillHitZone::Stop
-        } else if x >= self.pill_x + 5.0 && x <= self.drag_x1 {
+        } else if x >= self.pill_x + 4.0 && x <= self.drag_x1 {
             PillHitZone::Drag
         } else {
             PillHitZone::None
@@ -446,6 +428,14 @@ fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: Color)
     );
 }
 
+fn hex_rgb(hex: u32) -> [u8; 3] {
+    [
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    ]
+}
+
 fn c_rgba(rgb: [u8; 3], a: u8) -> Color {
     Color::from_rgba8(rgb[0], rgb[1], rgb[2], a)
 }
@@ -477,7 +467,8 @@ pub fn render_hud_pill_argb8888(
     let py_ = layout.pill_y * s;
     let pw_ = layout.pill_w * s;
     let ph_ = layout.pill_h * s;
-    let pr = ph_ * 0.5;
+    let pr = R_CARD * s;
+    let inner_r = R_CONTROL * s;
     let mid_y = py_ + ph_ * 0.5;
 
     let slow_or_lost = state.is_warning();
@@ -486,60 +477,43 @@ pub fn render_hud_pill_argb8888(
     } else {
         state.accent_rgb
     };
-    let text_primary = if state.is_dark {
-        [244, 246, 251]
+    let surface_rgb = if state.is_dark {
+        hex_rgb(DARK_BG_SURFACE)
     } else {
-        [24, 28, 36]
+        hex_rgb(BG_SURFACE)
+    };
+    let text_primary = if state.is_dark {
+        hex_rgb(DARK_TEXT_PRIMARY)
+    } else {
+        hex_rgb(TEXT_PRIMARY)
     };
     let text_secondary = if state.is_dark {
-        [176, 184, 198]
+        hex_rgb(theme::mix_rgb(DARK_TEXT_PRIMARY, DARK_BG_CANVAS, 0.28))
     } else {
-        [86, 96, 112]
+        hex_rgb(TEXT_SECONDARY)
     };
-    let pill_bg = if state.is_dark {
-        Color::from_rgba8(22, 24, 30, 244)
-    } else {
-        Color::from_rgba8(250, 251, 253, 248)
-    };
+    let pill_bg = c_rgba(surface_rgb, if state.is_dark { 246 } else { 250 });
     let border_col = if slow_or_lost {
-        c_rgba(state.warning_rgb, 160)
-    } else if state.is_dark {
-        Color::from_rgba8(255, 255, 255, 42)
+        c_rgba(state.warning_rgb, 155)
     } else {
-        Color::from_rgba8(15, 23, 42, 34)
+        c_rgba(text_primary, if state.is_dark { 36 } else { 32 })
     };
 
-    // 1. Soft grounding shadow strictly inside the 5px transparent surface pad.
-    fill_rrect(
-        &mut pixmap,
-        px_ - 1.5 * s,
-        py_ + 1.2 * s,
-        pw_ + 3.0 * s,
-        ph_ + 2.4 * s,
-        pr + 1.6 * s,
-        Color::from_rgba8(0, 0, 0, if state.is_dark { 58 } else { 30 }),
-    );
-    fill_rrect(
-        &mut pixmap,
-        px_ - 0.5 * s,
-        py_ + 0.6 * s,
-        pw_ + 1.0 * s,
-        ph_ + 1.0 * s,
-        pr + 0.6 * s,
-        Color::from_rgba8(0, 0, 0, if state.is_dark { 72 } else { 38 }),
-    );
-
-    // 2. Capsule body + crisp border + subtle top inner specular sheen.
-    fill_rrect(&mut pixmap, px_, py_, pw_, ph_, pr, pill_bg);
-    if state.is_dark {
-        stroke_rounded_rect(
+    // 1. Soft neutral shadow in light mode only; dark mode derives depth from surface step + hairline.
+    if !state.is_dark {
+        fill_rrect(
             &mut pixmap,
-            (px_ + 1.0 * s, py_ + 1.0 * s, pw_ - 2.0 * s, ph_ - 2.0 * s),
-            pr - 1.0 * s,
-            0.9 * s,
-            Color::from_rgba8(255, 255, 255, 18),
+            px_ - 1.0 * s,
+            py_ + 1.0 * s,
+            pw_ + 2.0 * s,
+            ph_ + 2.0 * s,
+            pr + 1.0 * s,
+            Color::from_rgba8(0, 0, 0, 26),
         );
     }
+
+    // 2. Architectural rounded container (`R_CARD = 12px`) + crisp 1px hairline (zero white specular sheen).
+    fill_rrect(&mut pixmap, px_, py_, pw_, ph_, pr, pill_bg);
     stroke_rounded_rect(
         &mut pixmap,
         (px_ + 0.5 * s, py_ + 0.5 * s, pw_ - 1.0 * s, ph_ - 1.0 * s),
@@ -548,11 +522,11 @@ pub fn render_hud_pill_argb8888(
         border_col,
     );
 
-    // 3. Draggable status strip highlight on hover/drag.
-    let drag_x0 = (layout.pill_x + 5.0) * s;
-    let drag_w = (layout.drag_x1 - (layout.pill_x + 5.0)) * s;
-    let btn_y = py_ + 6.0 * s;
-    let btn_h = 28.0 * s;
+    // 3. Draggable status strip highlight on hover/drag (`32px` height, `8px` nested radius).
+    let drag_x0 = (layout.pill_x + 4.0) * s;
+    let drag_w = (layout.drag_x1 - (layout.pill_x + 4.0)) * s;
+    let btn_y = py_ + 4.0 * s;
+    let btn_h = 32.0 * s;
     if state.dragging || state.hover == PillHitZone::Drag {
         fill_rrect(
             &mut pixmap,
@@ -560,54 +534,42 @@ pub fn render_hud_pill_argb8888(
             btn_y,
             drag_w,
             btn_h,
-            btn_h * 0.5,
-            if state.is_dark {
-                Color::from_rgba8(255, 255, 255, if state.dragging { 24 } else { 15 })
-            } else {
-                Color::from_rgba8(15, 23, 42, if state.dragging { 22 } else { 12 })
-            },
+            inner_r,
+            c_rgba(
+                text_primary,
+                if state.dragging {
+                    if state.is_dark { 24 } else { 22 }
+                } else if state.is_dark {
+                    15
+                } else {
+                    12
+                },
+            ),
         );
     }
 
     // 2×3 grip dots.
-    let grip_col = Color::from_rgba8(text_secondary[0], text_secondary[1], text_secondary[2], 115);
+    let grip_col = c_rgba(text_secondary, 128);
     let grip_x = drag_x0 + 8.0 * s;
     for col_i in 0..2 {
         for row_i in 0..3 {
             let gx = grip_x + col_i as f32 * 4.0 * s;
             let gy = mid_y + (row_i as f32 - 1.0) * 4.0 * s;
-            fill_circle(&mut pixmap, gx, gy, 1.05 * s, grip_col);
+            fill_circle(&mut pixmap, gx, gy, 1.0 * s, grip_col);
         }
     }
 
-    // Pulsing status dot + soft halo.
-    let dot_x = grip_x + 12.5 * s;
-    if state.pulse_on {
-        fill_circle(
-            &mut pixmap,
-            dot_x,
-            mid_y,
-            5.8 * s,
-            c_rgba(indicator_rgb, 60),
-        );
-        fill_circle(
-            &mut pixmap,
-            dot_x,
-            mid_y,
-            3.2 * s,
-            c_rgba(indicator_rgb, 255),
-        );
-    } else {
-        fill_circle(
-            &mut pixmap,
-            dot_x,
-            mid_y,
-            3.0 * s,
-            c_rgba(indicator_rgb, 96),
-        );
-    }
+    // Clean solid status dot (zero glow halo).
+    let dot_x = grip_x + 12.0 * s;
+    fill_circle(
+        &mut pixmap,
+        dot_x,
+        mid_y,
+        3.0 * s,
+        c_rgba(indicator_rgb, if state.pulse_on { 255 } else { 110 }),
+    );
 
-    // Mode label + elapsed timer + optional longshot pixel progress.
+    // Mode label + elapsed timer + optional longshot pixel count.
     let mode_label = match state.kind {
         HudPillKind::Record => "录屏",
         HudPillKind::Longshot => {
@@ -622,7 +584,7 @@ pub fn render_hud_pill_argb8888(
             }
         }
     };
-    let mut cursor_x = dot_x + 8.5 * s;
+    let mut cursor_x = dot_x + 8.0 * s;
     let label_sz = 12.0 * s;
     render_text_at(
         &mut pixmap,
@@ -633,12 +595,12 @@ pub fn render_hud_pill_argb8888(
         text_rgba(text_secondary),
         false,
     );
-    cursor_x += measure_text_size(mode_label, label_sz).0 + 5.5 * s;
+    cursor_x += measure_text_size(mode_label, label_sz).0 + 6.0 * s;
 
     let mins = state.elapsed_secs / 60;
     let secs = state.elapsed_secs % 60;
     let timer = format!("{mins:02}:{secs:02}");
-    let timer_sz = 12.5 * s;
+    let timer_sz = 12.0 * s;
     render_text_at(
         &mut pixmap,
         &timer,
@@ -648,18 +610,13 @@ pub fn render_hud_pill_argb8888(
         text_rgba(text_primary),
         false,
     );
-    cursor_x += measure_text_size(&timer, timer_sz).0 + 5.5 * s;
+    cursor_x += measure_text_size(&timer, timer_sz).0 + 6.0 * s;
 
     if state.kind == HudPillKind::Longshot && state.stitched_px > 0 {
-        let arrow = match state.telemetry_axis.as_str() {
-            "horizontal" => "↔",
-            "vertical" => "↕",
-            _ => "·",
-        };
-        let badge = format!("{arrow}{}", state.stitched_px);
+        let badge = format!("{}px", state.stitched_px);
         let badge_sz = 11.0 * s;
         let max_right = layout.drag_x1 * s - 4.0 * s;
-        if cursor_x + measure_text_size(&badge, badge_sz).0 <= max_right + 12.0 * s {
+        if cursor_x + measure_text_size(&badge, badge_sz).0 <= max_right {
             render_text_at(
                 &mut pixmap,
                 &badge,
@@ -676,8 +633,8 @@ pub fn render_hud_pill_argb8888(
         }
     }
 
-    // 4. Hairline divider between status strip and action buttons.
-    let div_x = (layout.stop_x0 - 5.5) * s;
+    // 4. Crisp 1px hairline divider between status strip and action buttons.
+    let div_x = (layout.stop_x0 - 5.0) * s;
     fill_rrect(
         &mut pixmap,
         div_x,
@@ -685,24 +642,20 @@ pub fn render_hud_pill_argb8888(
         (1.0 * s).max(1.0),
         16.0 * s,
         0.5 * s,
-        if state.is_dark {
-            Color::from_rgba8(255, 255, 255, 32)
-        } else {
-            Color::from_rgba8(15, 23, 42, 26)
-        },
+        c_rgba(text_primary, if state.is_dark { 24 } else { 20 }),
     );
 
-    // 5. Stop ("完成") concentric button.
+    // 5. Stop ("完成") nested control (`64×32`, `8px` radius, outline stop icon).
     let stop_x = layout.stop_x0 * s;
     let stop_w = (layout.stop_x1 - layout.stop_x0) * s;
     let stop_alpha = if state.pressed == PillHitZone::Stop {
-        if state.is_dark { 102 } else { 66 }
+        if state.is_dark { 92 } else { 62 }
     } else if state.hover == PillHitZone::Stop {
-        if state.is_dark { 78 } else { 48 }
+        if state.is_dark { 72 } else { 42 }
     } else if state.is_dark {
-        52
+        46
     } else {
-        30
+        26
     };
     fill_rrect(
         &mut pixmap,
@@ -710,17 +663,15 @@ pub fn render_hud_pill_argb8888(
         btn_y,
         stop_w,
         btn_h,
-        btn_h * 0.5,
+        inner_r,
         c_rgba(state.accent_rgb, stop_alpha),
     );
-    fill_rrect(
+    stroke_rounded_rect(
         &mut pixmap,
-        stop_x + 12.0 * s,
-        mid_y - 4.25 * s,
-        8.5 * s,
-        8.5 * s,
+        (stop_x + 11.0 * s, mid_y - 4.5 * s, 9.0 * s, 9.0 * s),
         2.0 * s,
-        c_rgba(state.accent_rgb, 255),
+        (1.5 * s).max(1.2),
+        c_rgba(state.accent_rgb, 245),
     );
     render_text_at(
         &mut pixmap,
@@ -732,25 +683,29 @@ pub fn render_hud_pill_argb8888(
         true,
     );
 
-    // 6. Cancel ("×") circular button.
-    let cancel_cx = (layout.cancel_x0 + layout.cancel_x1) * 0.5 * s;
+    // 6. Cancel ("×") nested control (`32×32`, `8px` radius).
+    let cancel_x = layout.cancel_x0 * s;
+    let cancel_w = (layout.cancel_x1 - layout.cancel_x0) * s;
+    let cancel_cx = cancel_x + cancel_w * 0.5;
     if state.hover == PillHitZone::Cancel || state.pressed == PillHitZone::Cancel {
         let ca = if state.pressed == PillHitZone::Cancel {
-            if state.is_dark { 96 } else { 64 }
+            if state.is_dark { 72 } else { 42 }
         } else if state.is_dark {
-            58
+            46
         } else {
-            34
+            26
         };
-        fill_circle(
+        fill_rrect(
             &mut pixmap,
-            cancel_cx,
-            mid_y,
-            14.0 * s,
+            cancel_x,
+            btn_y,
+            cancel_w,
+            btn_h,
+            inner_r,
             c_rgba(state.danger_rgb, ca),
         );
     }
-    let x_half = 4.3 * s;
+    let x_half = 4.5 * s;
     let mut pb = PathBuilder::new();
     pb.move_to(cancel_cx - x_half, mid_y - x_half);
     pb.line_to(cancel_cx + x_half, mid_y + x_half);

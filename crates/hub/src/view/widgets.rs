@@ -1,7 +1,8 @@
 use super::*;
+use slate_core::NoteTint;
 
 // =============================================================================
-// Shared UI Primitives Aligned to System Theme Tokens
+// Hub-Specific Domain Helpers Built Strictly on `slate_ui::ui::{theme, primitives}`
 // =============================================================================
 
 pub(super) fn hex_rgb_to_array(hex: u32) -> [u8; 3] {
@@ -12,13 +13,159 @@ pub(super) fn hex_rgb_to_array(hex: u32) -> [u8; 3] {
     ]
 }
 
-pub(super) fn hex_rgb_to_rgba_u8(hex: u32) -> [u8; 4] {
-    [
-        ((hex >> 16) & 0xFF) as u8,
-        ((hex >> 8) & 0xFF) as u8,
-        (hex & 0xFF) as u8,
-        255,
-    ]
+pub(super) fn next_self_timer_secs(current: u32) -> u32 {
+    match current {
+        0 => 3,
+        3 => 5,
+        5 => 10,
+        _ => 0,
+    }
+}
+
+pub(super) fn self_timer_label(secs: u32) -> &'static str {
+    match secs {
+        3 => "3s",
+        5 => "5s",
+        10 => "10s",
+        _ => "即刻",
+    }
+}
+
+pub(super) fn note_format_label(short_tag: &str) -> &'static str {
+    match short_tag {
+        "表" => "表格",
+        "键" => "键值",
+        "清" => "清单",
+        "码" => "代码",
+        _ => "文本",
+    }
+}
+
+pub(super) fn sanitize_preview_tabs(text: &str) -> String {
+    text.replace('\t', "  ")
+}
+
+/// Real-tint paper wash tokens harmonized with the crisp slate-stone light & dark ramp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NotePaperStyle {
+    pub well_bg: u32,
+    pub swatch_hex: u32,
+    pub accent_strip: Option<u32>,
+}
+
+pub(super) fn note_paper_style(tint: NoteTint, t: &StudioTheme) -> NotePaperStyle {
+    match (tint, t.is_dark) {
+        (NoteTint::Paper, false) => NotePaperStyle {
+            well_bg: t.bg_canvas,
+            swatch_hex: 0xE5E8EE,
+            accent_strip: None,
+        },
+        (NoteTint::Paper, true) => NotePaperStyle {
+            well_bg: t.bg_canvas,
+            swatch_hex: 0x4C525E,
+            accent_strip: None,
+        },
+        (NoteTint::Amber, false) => NotePaperStyle {
+            well_bg: 0xFFFBF0,
+            swatch_hex: 0xF0C962,
+            accent_strip: Some(0xD4A234),
+        },
+        (NoteTint::Amber, true) => NotePaperStyle {
+            well_bg: 0x26221A,
+            swatch_hex: 0xC49A3A,
+            accent_strip: Some(0xCCA042),
+        },
+        (NoteTint::Sage, false) => NotePaperStyle {
+            well_bg: 0xF3FAF5,
+            swatch_hex: 0x7EC49A,
+            accent_strip: Some(0x3B9468),
+        },
+        (NoteTint::Sage, true) => NotePaperStyle {
+            well_bg: 0x1A2520,
+            swatch_hex: 0x4E916A,
+            accent_strip: Some(0x52A478),
+        },
+        (NoteTint::Sky, false) => NotePaperStyle {
+            well_bg: 0xF2F7FE,
+            swatch_hex: 0x82B4EE,
+            accent_strip: Some(0x3B76C4),
+        },
+        (NoteTint::Sky, true) => NotePaperStyle {
+            well_bg: 0x1A222E,
+            swatch_hex: 0x4E7EB8,
+            accent_strip: Some(0x5A90D6),
+        },
+        (NoteTint::Rose, false) => NotePaperStyle {
+            well_bg: 0xFEF5F6,
+            swatch_hex: 0xEC9DAA,
+            accent_strip: Some(0xC95C74),
+        },
+        (NoteTint::Rose, true) => NotePaperStyle {
+            well_bg: 0x281D22,
+            swatch_hex: 0xB56072,
+            accent_strip: Some(0xC46A7E),
+        },
+    }
+}
+
+struct HubTooltipView {
+    text: SharedString,
+    bg: u32,
+    fg: u32,
+    border: gpui::Hsla,
+    shadows: Vec<gpui::BoxShadow>,
+    font_size: gpui::Rems,
+    max_width: gpui::Pixels,
+    pad_x: gpui::Pixels,
+    pad_y: gpui::Pixels,
+}
+
+impl Render for HubTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(self.max_width)
+            .px(self.pad_x)
+            .py(self.pad_y)
+            .rounded(px(theme::R_CONTROL))
+            .bg(rgb(self.bg))
+            .border_1()
+            .border_color(self.border)
+            .shadow(self.shadows.clone())
+            .text_size(self.font_size)
+            .text_color(rgb(self.fg))
+            .child(self.text.clone())
+    }
+}
+
+pub(super) fn hub_tooltip(
+    t: &StudioTheme,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    let bg = t.bg_surface;
+    let fg = t.text_primary;
+    let border = t.border_strong();
+    let shadows = t.raised_pill_shadows();
+    let font_size = t.fs(12.0);
+    let max_width = t.sp(360.0);
+    let pad_x = t.sp(8.0);
+    let pad_y = t.sp(4.0);
+    move |_window, cx| {
+        let text = text.clone();
+        let shadows = shadows.clone();
+        cx.new(move |_| HubTooltipView {
+            text,
+            bg,
+            fg,
+            border,
+            shadows,
+            font_size,
+            max_width,
+            pad_x,
+            pad_y,
+        })
+        .into()
+    }
 }
 
 pub(super) fn thumb_cache_path(
@@ -100,138 +247,56 @@ pub(super) fn load_or_build_thumbnail(
     Some((Arc::new(rgba), render))
 }
 
-pub(super) fn surface_card_box(t: &StudioTheme) -> gpui::Div {
-    div()
-        .p(px(20.0))
-        .rounded(px(14.0))
-        .bg(rgb(t.bg_surface))
-        .border_1()
-        .border_color(t.hairline())
-        .shadow(t.card_shadows())
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-}
-
-pub(super) fn surface_card(t: &StudioTheme) -> gpui::Div {
-    surface_card_box(t).w_full()
-}
-
 pub(super) fn divider(t: &StudioTheme) -> impl IntoElement {
     hairline_divider(t)
 }
 
-pub(super) fn section_label(t: &StudioTheme, label: &'static str) -> impl IntoElement {
-    div()
-        .text_size(t.fs(14.0))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(rgb(t.text_primary))
-        .child(label)
-}
-
-pub(super) fn overview_card_icon_btn(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sidebar_nav_item(
     id: impl Into<ElementId>,
     t: &StudioTheme,
-    icon: &'static str,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    let active_bg = t.ctl_active();
-    div()
-        .id(id)
-        .size(t.sp(26.0))
-        .rounded(px(6.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg))
-        .on_click(handler)
-        .child(
-            svg()
-                .path(icon)
-                .size(t.sp(14.0))
-                .text_color(rgb(t.text_secondary)),
-        )
-}
-
-pub(super) fn quick_utility_chip(
-    id: &'static str,
-    t: &StudioTheme,
-    label: &'static str,
-    icon: &'static str,
-    shortcut: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    let press_bg = t.ctl_active();
-    div()
-        .id(id)
-        .h(t.sp(28.0))
-        .px(t.sp(9.0))
-        .rounded(px(7.0))
-        .bg(t.ctl_fill())
-        .border_1()
-        .border_color(t.hairline())
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(press_bg))
-        .on_click(on_click)
-        .child(
-            svg()
-                .path(icon)
-                .size(t.sp(13.5))
-                .text_color(rgb(t.text_secondary)),
-        )
-        .child(
-            div()
-                .whitespace_nowrap()
-                .text_size(t.fs(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(t.text_primary))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(t.fs(10.5))
-                .text_color(rgb(t.text_muted))
-                .child(shortcut),
-        )
-}
-
-pub(super) fn sidebar_nav_item(
-    t: &StudioTheme,
-    label: &'static str,
+    label: impl Into<String>,
     icon: &'static str,
     active: bool,
     badge: Option<String>,
     dot_hex: Option<u32>,
+    shortcut: Option<&'static str>,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let hover_bg = if active { t.ctl_fill() } else { t.ctl_hover() };
+    let label = label.into();
+    let hover_bg = if active {
+        t.segmented_pill_bg()
+    } else {
+        t.ctl_hover()
+    };
     let active_bg = t.ctl_active();
+    let focus_ring = t.focus_ring();
     div()
-        .id(SharedString::from(format!("nav-{label}")))
+        .id(id)
         .w_full()
-        .h(t.sp(34.0))
+        .h(t.sp(36.0))
         .px(t.sp(8.0))
-        .rounded(px(9.0))
+        .rounded(px(theme::R_CONTROL))
         .bg(if active {
-            t.ctl_fill()
+            t.segmented_pill_bg()
         } else {
             rgba(0x00000000).into()
         })
+        .border_1()
+        .border_color(if active {
+            t.border_subtle()
+        } else {
+            rgba(0x00000000).into()
+        })
+        .when(active, |d| d.shadow(t.raised_pill_shadows()))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(t.sp(8.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_ring))
         .on_click(handler)
         .child(
             div()
@@ -239,15 +304,19 @@ pub(super) fn sidebar_nav_item(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(t.sp(8.0))
                 .child(svg().path(icon).size(t.sp(16.0)).text_color(rgb(if active {
-                    t.text_primary
+                    t.accent
                 } else {
                     t.text_secondary
                 })))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(t.fs(13.0))
                         .font_weight(if active {
                             gpui::FontWeight::MEDIUM
@@ -262,213 +331,100 @@ pub(super) fn sidebar_nav_item(
                         .child(label),
                 ),
         )
-        .when_some(badge, |d, b| {
-            d.child(
-                div()
-                    .text_size(t.fs(12.0))
-                    .text_color(rgb(t.text_muted))
-                    .child(b),
-            )
-        })
-        .when_some(dot_hex, |d, hex| {
-            d.child(
-                div()
-                    .size(t.sp(8.0))
-                    .rounded_full()
-                    .bg(rgb(hex))
-                    .border_1()
-                    .border_color(t.hairline_strong()),
-            )
-        })
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(t.sp(4.0))
+                .when_some(dot_hex, |d, hex| {
+                    d.child(
+                        div()
+                            .size(t.sp(8.0))
+                            .rounded_full()
+                            .bg(rgb(hex))
+                            .border_1()
+                            .border_color(t.border_strong()),
+                    )
+                })
+                .when_some(badge, |d, b| {
+                    d.child(
+                        mono_text(t)
+                            .text_size(t.fs(12.0))
+                            .text_color(rgb(t.text_muted))
+                            .child(b),
+                    )
+                })
+                .when_some(shortcut, |d, key| d.child(keycap(t, key))),
+        )
 }
 
-pub(super) fn titlebar_icon_btn(
+pub(super) fn sidebar_group_label(t: &StudioTheme, label: &'static str) -> impl IntoElement {
+    div()
+        .px(t.sp(8.0))
+        .pt(t.sp(16.0))
+        .pb(t.sp(4.0))
+        .text_size(t.fs(12.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(t.text_muted))
+        .child(label)
+}
+
+/// Tabular-monospace color readout row with release `on_click` copy.
+pub(super) fn color_value_row(
+    id: impl Into<ElementId>,
     t: &StudioTheme,
-    icon: &'static str,
-    color_hex: u32,
+    label: &'static str,
+    value: &str,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
     let active_bg = t.ctl_active();
+    let focus_ring = t.focus_ring();
     div()
-        .id(SharedString::from(format!("titlebar-{icon}")))
-        .size(t.sp(28.0))
-        .rounded(px(8.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg))
-        .on_click(handler)
-        .child(svg().path(icon).size(t.sp(16.0)).text_color(rgb(color_hex)))
-}
-
-pub(super) fn tool_hero_trigger(
-    t: &StudioTheme,
-    title: &'static str,
-    desc: &'static str,
-    icon: &'static str,
-    primary: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = if primary {
-        t.primary_pill_hover_bg()
-    } else {
-        t.ctl_hover().into()
-    };
-    let active_bg = if primary {
-        rgb(theme::mix_rgb(t.accent, 0x000000, 0.18)).into()
-    } else {
-        t.ctl_active()
-    };
-    let hover_b = if primary {
-        rgb(t.accent).into()
-    } else {
-        t.hairline_strong()
-    };
-    let title_fg = if primary { t.accent_fg } else { t.text_primary };
-    let sub_fg = if primary {
-        theme::with_alpha(t.accent_fg, 0.80)
-    } else {
-        rgb(t.text_muted).into()
-    };
-
-    div()
-        .id(SharedString::from(format!("tool-trigger-{title}")))
-        .flex_1()
-        .min_w_0()
-        .px(t.sp(16.0))
-        .py(t.sp(12.0))
-        .rounded(px(12.0))
-        .bg(if primary {
-            t.primary_pill_bg()
-        } else {
-            rgb(t.bg_surface).into()
-        })
-        .border_1()
-        .border_color(if primary {
-            rgb(t.accent).into()
-        } else {
-            t.hairline()
-        })
-        .shadow(t.card_shadows())
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_b))
-        .active(move |s| s.bg(active_bg))
-        .on_click(handler)
-        .child(svg().path(icon).size(t.sp(18.0)).text_color(rgb(title_fg)))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(t.fs(13.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(rgb(title_fg))
-                        .child(title),
-                )
-                .child(div().text_size(t.fs(12.0)).text_color(sub_fg).child(desc)),
-        )
-}
-
-pub(super) fn color_picker_hero_card(
-    t: &StudioTheme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.primary_pill_hover_bg();
-    let active_bg = rgb(theme::mix_rgb(t.accent, 0x000000, 0.18));
-    div()
-        .id("tool-color-pick")
-        .w(t.sp(168.0))
-        .flex_shrink_0()
-        .p(px(20.0))
-        .rounded(px(12.0))
-        .bg(t.primary_pill_bg())
-        .shadow(t.accent_cta_shadows())
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(8.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg))
-        .on_click(handler)
-        .child(
-            svg()
-                .path("color-picker.svg")
-                .size(t.sp(20.0))
-                .text_color(rgb(t.accent_fg)),
-        )
-        .child(
-            div()
-                .whitespace_nowrap()
-                .text_size(t.fs(14.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(t.accent_fg))
-                .child("屏幕取色"),
-        )
-        .child(
-            div()
-                .whitespace_nowrap()
-                .text_size(t.fs(12.0))
-                .text_color(theme::with_alpha(t.accent_fg, 0.80))
-                .child("自动记入色板"),
-        )
-}
-
-pub(super) fn color_value_row(
-    t: &StudioTheme,
-    label: &'static str,
-    value: &str,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    div()
+        .id(id)
         .w_full()
         .min_w_0()
-        .px(t.sp(11.0))
-        .py(t.sp(6.5))
-        .rounded(px(8.0))
+        .h(t.sp(36.0))
+        .px(t.sp(12.0))
+        .rounded(px(theme::R_CONTROL))
         .bg(t.ctl_fill())
+        .border_1()
+        .border_color(t.border_subtle())
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(t.sp(12.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, handler)
+        .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_ring))
+        .on_click(handler)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(t.sp(12.0))
                 .overflow_hidden()
                 .child(
-                    div()
+                    mono_text(t)
                         .flex_shrink_0()
-                        .w(t.sp(38.0))
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .w(t.sp(36.0))
+                        .text_size(t.fs(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(t.text_muted))
                         .child(label),
                 )
                 .child(
-                    div()
+                    mono_text(t)
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .text_sm()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(t.fs(13.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(rgb(t.text_primary))
                         .child(value.to_string()),
@@ -478,194 +434,55 @@ pub(super) fn color_value_row(
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_size(t.fs(12.5))
+                .text_size(t.fs(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(t.accent))
                 .child("复制"),
         )
 }
 
-pub(super) fn gallery_quick_chip(
+/// Wayland file drag requires the active pointer-press serial (`on_mouse_down`).
+pub(super) fn gallery_drag_button(
     id: impl Into<ElementId>,
     t: &StudioTheme,
     label: &'static str,
-    icon: &'static str,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
-    let press_bg = t.ctl_active();
+    let hover_border = t.border_strong();
+    let active_bg = t.ctl_active();
     div()
         .id(id)
         .flex_1()
         .min_w_0()
-        .py(t.sp(7.0))
-        .px(px(4.0))
-        .rounded(px(8.5))
-        .bg(t.ctl_fill())
+        .h(t.sp(32.0))
+        .px(t.sp(8.0))
+        .rounded(px(theme::R_CONTROL))
+        .bg(rgb(t.bg_surface))
         .border_1()
-        .border_color(t.hairline())
+        .border_color(t.border_subtle())
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(press_bg))
-        .on_click(handler)
-        .child(
-            svg()
-                .path(icon)
-                .size(t.sp(15.0))
-                .text_color(rgb(t.text_primary)),
-        )
-        .child(
-            div()
-                .whitespace_nowrap()
-                .text_size(t.fs(11.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(t.text_secondary))
-                .child(label),
-        )
-}
-
-/// Wayland file drag requires active pointer-press serial (`on_mouse_down`).
-pub(super) fn gallery_drag_chip(
-    t: &StudioTheme,
-    label: &'static str,
-    icon: &'static str,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    div()
-        .flex_1()
-        .min_w_0()
-        .py(t.sp(7.0))
-        .px(px(4.0))
-        .rounded(px(8.5))
-        .bg(t.ctl_fill())
-        .border_1()
-        .border_color(t.hairline())
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
+        .gap(t.sp(8.0))
         .cursor_grab()
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(active_bg))
         .on_mouse_down(MouseButton::Left, handler)
         .child(
             svg()
-                .path(icon)
-                .size(t.sp(15.0))
-                .text_color(rgb(t.text_primary)),
+                .path("drag-file.svg")
+                .size(t.sp(16.0))
+                .text_color(rgb(t.text_secondary)),
         )
         .child(
             div()
                 .whitespace_nowrap()
-                .text_size(t.fs(11.0))
+                .text_size(t.fs(12.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(rgb(t.text_secondary))
+                .text_color(rgb(t.text_primary))
                 .child(label),
         )
-}
-
-pub(super) fn filter_pill(
-    id: impl Into<ElementId>,
-    t: &StudioTheme,
-    label: String,
-    active: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    segmented_pill(id, t, label, active, handler)
-}
-
-pub(super) fn small_pill_btn(
-    t: &StudioTheme,
-    label: &'static str,
-    primary: bool,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Div {
-    let base = div()
-        .h(t.sp(30.0))
-        .px(t.sp(12.0))
-        .rounded(px(8.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .whitespace_nowrap()
-        .text_size(t.fs(12.5))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .cursor_pointer();
-    let styled = if primary {
-        let hover_bg = t.primary_pill_hover_bg();
-        base.bg(t.primary_pill_bg())
-            .shadow(t.accent_cta_shadows())
-            .text_color(rgb(t.accent_fg))
-            .hover(move |s| s.bg(hover_bg))
-    } else {
-        let hover_bg = t.ctl_hover();
-        base.bg(t.ctl_fill())
-            .border_1()
-            .border_color(t.hairline())
-            .text_color(rgb(t.text_primary))
-            .hover(move |s| s.bg(hover_bg))
-    };
-    styled
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(label)
-}
-
-pub(super) fn icon_square_btn(
-    t: &StudioTheme,
-    icon: &'static str,
-    fg_hex: u32,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Div {
-    let hover_bg = t.ctl_hover();
-    div()
-        .size(t.sp(32.0))
-        .rounded(px(8.0))
-        .bg(t.ctl_fill())
-        .border_1()
-        .border_color(t.hairline())
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(svg().path(icon).size(t.sp(16.0)).text_color(rgb(fg_hex)))
-}
-
-pub(super) fn reorder_btn(
-    t: &StudioTheme,
-    label: &'static str,
-    enabled: bool,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let hover_bg = t.ctl_hover();
-    div()
-        .size(t.sp(28.0))
-        .rounded(px(7.0))
-        .bg(t.ctl_fill())
-        .border_1()
-        .border_color(t.hairline())
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_sm()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(if enabled {
-            t.text_primary
-        } else {
-            t.text_muted
-        }))
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, handler)
-        })
-        .child(label)
 }
 
 pub(super) fn input_frame_box(
@@ -681,15 +498,15 @@ pub(super) fn input_frame_box(
     let ed = editor;
     div()
         .relative()
-        .px(px(pad_x))
-        .py(px(pad_y))
-        .rounded(px(8.0))
+        .px(t.sp(pad_x))
+        .py(t.sp(pad_y))
+        .rounded(px(theme::R_CONTROL))
         .bg(t.ctl_fill())
         .border_1()
         .border_color(if focused {
-            rgb(t.accent).into()
+            t.focus_ring()
         } else {
-            t.hairline()
+            t.border_subtle()
         })
         .min_h(t.sp(min_h))
         .cursor_text()
@@ -705,10 +522,10 @@ pub(super) fn input_frame_box(
             d.child(
                 div()
                     .absolute()
-                    .top(px(pad_y))
-                    .left(px(pad_x))
-                    .right(px(pad_x))
-                    .text_sm()
+                    .top(t.sp(pad_y))
+                    .left(t.sp(pad_x))
+                    .right(t.sp(pad_x))
+                    .text_size(t.fs(13.0))
                     .text_color(rgb(t.text_muted))
                     .child(placeholder),
             )
@@ -726,7 +543,7 @@ pub(super) fn inline_input_box(
         t,
         editor.clone(),
         placeholder,
-        (11.0, 7.0, 36.0),
+        (12.0, 8.0, 36.0),
         window,
         cx,
     )
@@ -742,18 +559,19 @@ pub(super) fn multiline_input_box(
     placeholder: &'static str,
     window: &Window,
     cx: &App,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     input_frame_box(
         t,
         editor.clone(),
         placeholder,
-        (12.0, 10.0, 156.0),
+        (12.0, 12.0, 240.0),
         window,
         cx,
     )
     .id(scroll_id)
     .w_full()
-    .max_h(t.sp(280.0))
+    .flex_1()
+    .min_h_0()
     .overflow_y_scroll()
     .child(div().w_full().min_w_0().child(editor))
 }
@@ -766,17 +584,17 @@ pub(super) fn row_icon_label(
     div()
         .flex()
         .items_center()
-        .gap(px(9.0))
+        .gap(t.sp(8.0))
         .child(
             svg()
                 .path(icon)
-                .size(t.sp(18.5))
+                .size(t.sp(16.0))
                 .text_color(rgb(t.text_secondary)),
         )
         .child(
             div()
                 .whitespace_nowrap()
-                .text_sm()
+                .text_size(t.fs(13.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(t.text_primary))
                 .child(label),
@@ -784,42 +602,49 @@ pub(super) fn row_icon_label(
 }
 
 pub(super) fn path_row(
+    id: impl Into<ElementId>,
     t: &StudioTheme,
     icon: &'static str,
     label: &'static str,
     path_val: &str,
     action_label: &'static str,
-    on_action: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_action: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .w_full()
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(t.sp(12.0))
         .child(row_icon_label(t, icon, label))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(t.sp(8.0))
+                .min_w_0()
                 .child(
-                    div()
-                        .text_size(t.fs(12.5))
+                    mono_text(t)
+                        .max_w(t.sp(280.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(t.fs(12.0))
                         .text_color(rgb(t.text_muted))
-                        .child(truncate_str(path_val, 34)),
+                        .child(path_val.to_string()),
                 )
-                .child(small_pill_btn(t, action_label, false, on_action)),
+                .child(studio_button(
+                    id,
+                    t,
+                    action_label,
+                    None,
+                    None,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    on_action,
+                )),
         )
-}
-
-pub(super) fn switch_control(
-    id: impl Into<ElementId>,
-    t: &StudioTheme,
-    checked: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    studio_toggle(id, t, checked, handler)
 }
 
 pub(super) fn compact_toggle_row(
@@ -830,12 +655,14 @@ pub(super) fn compact_toggle_row(
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_h(t.sp(32.0))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(t.sp(12.0))
         .child(row_icon_label(t, icon, title))
-        .child(switch_control(
+        .child(toggle_switch(
             SharedString::from(format!("toggle-row-{title}")),
             t,
             checked,
@@ -857,7 +684,7 @@ where
     segmented_trough(t).children(options.iter().enumerate().map(|(idx, &(val, text))| {
         let active = selected.eq_ignore_ascii_case(val);
         let seg_id = SharedString::from(format!("{id_prefix}-{idx}"));
-        segmented_pill(
+        segmented_item(
             seg_id,
             t,
             text,
@@ -899,11 +726,13 @@ where
     F: Fn(&mut HubView, &'static str, &mut Context<HubView>) + Copy + 'static,
 {
     div()
+        .w_full()
+        .min_h(t.sp(32.0))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(t.sp(8.0))
         .child(row_icon_label(t, icon, label))
         .child(compact_segments(
             id_prefix, t, selected, options, cx, on_select,
@@ -925,12 +754,15 @@ where
     F: Fn(&mut HubView, &'static str, &mut Context<HubView>) + Copy + 'static,
 {
     let press_bg = t.ctl_active();
+    let focus_ring = t.focus_ring();
     div()
+        .w_full()
+        .min_h(t.sp(32.0))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(t.sp(8.0))
         .child(row_icon_label(t, icon, label))
         .child(
             segmented_trough(t).children(options.iter().enumerate().map(
@@ -943,24 +775,28 @@ where
                     } else {
                         rgba(0x00000000).into()
                     };
+                    let border_col = if active {
+                        t.border_subtle()
+                    } else {
+                        rgba(0x00000000).into()
+                    };
                     div()
                         .id(seg_id)
                         .h(t.sp(28.0))
-                        .px(if text.is_some() { t.sp(9.0) } else { t.sp(8.0) })
-                        .rounded(px(6.0))
+                        .px(t.sp(8.0))
+                        .rounded(theme::inner_radius(theme::R_TROUGH, 2.0))
                         .bg(pill_bg)
-                        .when(active, |d| {
-                            d.border_1()
-                                .border_color(t.hairline())
-                                .shadow(t.raised_pill_shadows())
-                        })
+                        .border_1()
+                        .border_color(border_col)
+                        .when(active, |d| d.shadow(t.raised_pill_shadows()))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(px(5.0))
+                        .gap(t.sp(4.0))
                         .cursor_pointer()
                         .hover(move |s| s.text_color(rgb(hover_fg)))
                         .active(move |s| s.bg(press_bg))
+                        .focus(move |s| s.border_color(focus_ring))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             on_select(this, val, cx);
                         }))
@@ -1002,17 +838,23 @@ pub(super) fn settings_group(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(t.sp(8.0))
         .child(
             div()
                 .px(px(2.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(t.sp(8.0))
                 .child(inspector_section_label(t, title))
                 .when_some(hint, |row, text| {
-                    row.child(div().text_xs().text_color(rgb(t.text_muted)).child(text))
+                    row.child(
+                        div()
+                            .text_size(t.fs(12.0))
+                            .text_color(rgb(t.text_muted))
+                            .child(text),
+                    )
                 }),
         )
         .child(content)
@@ -1063,16 +905,6 @@ pub(super) fn stable_path_hash(path: &Path) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{collected}…")
-    } else {
-        collected
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +929,28 @@ mod tests {
 
         assert_eq!(normalize_longshot_after_save_key("EDIT"), "edit");
         assert_eq!(normalize_longshot_after_save_key("unknown"), "save");
+    }
+
+    #[test]
+    fn self_timer_cycles_and_note_format_labels_stay_canonical() {
+        assert_eq!(next_self_timer_secs(0), 3);
+        assert_eq!(next_self_timer_secs(3), 5);
+        assert_eq!(next_self_timer_secs(5), 10);
+        assert_eq!(next_self_timer_secs(10), 0);
+        assert_eq!(next_self_timer_secs(99), 0);
+        assert_eq!(self_timer_label(0), "即刻");
+        assert_eq!(self_timer_label(3), "3s");
+        assert_eq!(self_timer_label(5), "5s");
+        assert_eq!(self_timer_label(10), "10s");
+
+        assert_eq!(note_format_label("表"), "表格");
+        assert_eq!(note_format_label("键"), "键值");
+        assert_eq!(note_format_label("清"), "清单");
+        assert_eq!(note_format_label("码"), "代码");
+        assert_eq!(note_format_label("文"), "文本");
+        assert_eq!(
+            sanitize_preview_tabs("2560x1600\t1.25x\t2048x1280"),
+            "2560x1600  1.25x  2048x1280"
+        );
     }
 }

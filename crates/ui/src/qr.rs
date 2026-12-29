@@ -54,11 +54,19 @@ pub fn decode_image(image: &RgbaImage) -> Result<Option<String>> {
     }
 }
 
+/// Practical UTF-8 byte ceiling so generated QR codes stay reliably encodable and phone-scannable.
+pub const MAX_QR_CONTENT_BYTES: usize = 1024;
+
 /// Generates a crisp square QR code image on exact integer module boundaries
 /// with a standard 4-module quiet zone and no caption text.
 pub fn encode_qr_card(text: &str) -> Result<RgbaImage> {
     let content = text.trim();
     anyhow::ensure!(!content.is_empty(), "二维码内容不能为空");
+    let byte_len = content.len();
+    anyhow::ensure!(
+        byte_len <= MAX_QR_CONTENT_BYTES,
+        "二维码内容过长（{byte_len} / {MAX_QR_CONTENT_BYTES} 字节），请精简或切换为文本浮卡"
+    );
     let hints = EncodeHints::default().with(EncodeHintValue::Margin("0".to_string()));
     let matrix = MultiFormatWriter
         .encode_with_hints(content, &BarcodeFormat::QR_CODE, 0, 0, &hints)
@@ -162,7 +170,19 @@ fn clean_decoded_text(raw: &str) -> String {
 
 pub fn is_http_url(text: &str) -> bool {
     let t = text.trim();
-    !t.contains('\n') && (t.starts_with("https://") || t.starts_with("http://"))
+    if t.is_empty() || t.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://") {
+        &t[8..]
+    } else if t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://") {
+        &t[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    !host.is_empty() && !host.starts_with(':')
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
@@ -188,7 +208,11 @@ mod tests {
             "https://example.com/a"
         );
         assert!(is_http_url("https://example.com/path?q=1"));
+        assert!(is_http_url("HTTPS://Example.COM/path"));
         assert!(is_http_url("http://localhost:8080"));
+        assert!(!is_http_url("https://"));
+        assert!(!is_http_url("https:///only-path"));
+        assert!(!is_http_url("https://a.com/has space"));
         assert!(!is_http_url("https://a.com\nhttps://b.com"));
         assert!(!is_http_url("WIFI:S:Home;T:WPA;P:pass;;"));
     }
@@ -248,5 +272,19 @@ mod tests {
             decode_image(&card).unwrap().as_deref(),
             Some("https://example.com/slate-card")
         );
+    }
+
+    #[test]
+    fn encode_qr_card_enforces_max_content_bytes_and_roundtrips_at_limit() {
+        let at_limit = "a".repeat(MAX_QR_CONTENT_BYTES);
+        let card = encode_qr_card(&at_limit).expect("payload at limit should encode");
+        assert_eq!(
+            decode_image(&card).unwrap().as_deref(),
+            Some(at_limit.as_str())
+        );
+
+        let over_limit = "a".repeat(MAX_QR_CONTENT_BYTES + 1);
+        let err = encode_qr_card(&over_limit).unwrap_err().to_string();
+        assert!(err.contains("过长"));
     }
 }

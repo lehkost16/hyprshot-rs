@@ -166,12 +166,21 @@ fn extract_outer_code_fence(raw: &str) -> Option<(Option<String>, usize, usize, 
     }
     let open = lines[first].trim();
     let close = lines[last].trim();
-    let after_fence = open.strip_prefix("```")?;
-    if close != "```" {
+    let fence_len = open.bytes().take_while(|&b| b == b'`').count();
+    if fence_len < 3 {
         return None;
     }
-    // Reject multiple separate fenced blocks inside one snippet.
-    if lines[first + 1..last].iter().any(|l| l.trim() == "```") {
+    let after_fence = &open[fence_len..];
+    let close_len = close.bytes().take_while(|&b| b == b'`').count();
+    if close_len < fence_len || !close[close_len..].trim().is_empty() {
+        return None;
+    }
+    // Reject multiple separate top-level fenced blocks with the same or longer fence length.
+    if lines[first + 1..last].iter().any(|l| {
+        let t = l.trim();
+        let n = t.bytes().take_while(|&b| b == b'`').count();
+        n >= fence_len && t[n..].trim().is_empty()
+    }) {
         return None;
     }
     let lang = after_fence
@@ -196,16 +205,6 @@ fn parse_flat_json_kv(raw: &str) -> Option<Vec<KvEntry>> {
     let mut entries = Vec::with_capacity(map.len());
     for (k, v) in map {
         let raw_value = serde_json::to_string(v).ok()?;
-        if !matches!(
-            v,
-            serde_json::Value::String(_)
-                | serde_json::Value::Number(_)
-                | serde_json::Value::Bool(_)
-                | serde_json::Value::Null
-        ) && raw_value.len() > 80
-        {
-            return None;
-        }
         if raw_value.len() > 80 && !v.is_string() {
             return None;
         }

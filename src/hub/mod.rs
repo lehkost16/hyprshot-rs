@@ -312,6 +312,9 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
         HubAction::StickyNote => {
             cmd.arg("note");
         }
+        HubAction::NewEmptyStickyNote => {
+            cmd.args(["note", "--empty"]);
+        }
         HubAction::StickyNoteTab(id) => {
             cmd.args(["note", "--tab"]).arg(id);
         }
@@ -371,19 +374,19 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
         let input_ok = crate::capture::record::input_overlay::is_evdev_readable();
         vec![
             HealthCheckItem {
-                name: format!("{capture_proto} 屏幕录制权限"),
+                name: format!("屏幕录制权限（{capture_proto}）"),
                 ok: capture_ok,
             },
             HealthCheckItem {
-                name: "输入监控权限 (键位浮层)".to_string(),
+                name: "输入监控权限（键位浮层）".to_string(),
                 ok: input_ok,
             },
             HealthCheckItem {
-                name: "Pasteboard 剪贴板".to_string(),
+                name: "系统剪贴板".to_string(),
                 ok: slate_ui::clipboard::is_available(),
             },
             HealthCheckItem {
-                name: "OCR (built-in)".to_string(),
+                name: "离线文字识别".to_string(),
                 ok: slate_ui::ocr::is_available_for(&config.ocr),
             },
         ]
@@ -394,19 +397,19 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
         let mf_ok = crate::platform::windows::mf_sink::is_available();
         vec![
             HealthCheckItem {
-                name: capture_proto.to_string(),
+                name: format!("屏幕捕获（{capture_proto}）"),
                 ok: capture_ok,
             },
             HealthCheckItem {
-                name: "Windows Clipboard".to_string(),
+                name: "系统剪贴板".to_string(),
                 ok: slate_ui::clipboard::is_available(),
             },
             HealthCheckItem {
-                name: "Media Foundation (MP4 录屏)".to_string(),
+                name: "视频编码器（MP4 录屏）".to_string(),
                 ok: mf_ok,
             },
             HealthCheckItem {
-                name: "OCR (built-in)".to_string(),
+                name: "离线文字识别".to_string(),
                 ok: slate_ui::ocr::is_available_for(&config.ocr),
             },
         ]
@@ -420,23 +423,23 @@ fn run_health_checks(config: &Config) -> Vec<HealthCheckItem> {
 
         vec![
             HealthCheckItem {
-                name: capture_proto.to_string(),
+                name: format!("屏幕捕获（{capture_proto}）"),
                 ok: capture_ok,
             },
             HealthCheckItem {
-                name: format!("Compositor ({backend_name})"),
+                name: format!("桌面合成器（{backend_name}）"),
                 ok: wayland_ok,
             },
             HealthCheckItem {
-                name: "Wayland Clipboard".to_string(),
+                name: "系统剪贴板".to_string(),
                 ok: wl_clip_ok,
             },
             HealthCheckItem {
-                name: "OCR (built-in)".to_string(),
+                name: "离线文字识别".to_string(),
                 ok: slate_ui::ocr::is_available_for(&config.ocr),
             },
             HealthCheckItem {
-                name: "Voice ASR (TinyASR)".to_string(),
+                name: "离线语音速记".to_string(),
                 ok: slate_ui::asr::is_available_for(&config.voice),
             },
         ]

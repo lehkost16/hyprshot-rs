@@ -1,9 +1,9 @@
 use crate::annotations::{ToolKind, tool_shows_size_picker};
 
-pub const FLOATING_MARGIN: f32 = 6.0;
+pub const FLOATING_MARGIN: f32 = 8.0;
 pub const FLOATING_GAP: f32 = 4.0;
 pub const INSPECTOR_GAP: f32 = 8.0;
-pub const TOOLBAR_HEIGHT: f32 = 46.0;
+pub const TOOLBAR_HEIGHT: f32 = 44.0;
 pub const SECONDARY_TOOLBAR_HEIGHT: f32 = 40.0;
 // Compact bar: 6 grouped tools (Shapes/Connectors/Pen/Mosaic/Text/Badge) + history/combine/beautify + Save/Copy CTAs
 pub const PRIMARY_TOOLBAR_WIDTH: f32 = 520.0;
@@ -12,6 +12,8 @@ pub const BEAUTIFY_INSPECTOR_MIN_HEIGHT: f32 = 444.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DockLayout {
+    pub image_width: f32,
+    pub image_height: f32,
     pub window_width: f32,
     pub window_height: f32,
     pub primary_width: f32,
@@ -25,6 +27,8 @@ pub struct DockLayout {
     pub primary_visible: bool,
     pub secondary_visible: bool,
     pub inspector_visible: bool,
+    /// True when expanding the toolbar widened the transparent window past a small image's width.
+    pub toolbar_overhang: bool,
     pub inspector_width: f32,
     pub inspector_height: f32,
     pub inspector_x: f32,
@@ -71,7 +75,7 @@ pub fn secondary_toolbar_width_for_tool(tool: Option<ToolKind>) -> f32 {
         total_w += 96.0; // 3 variant icon buttons inside segmented trough
         groups += 1;
     } else if show_pen_switch {
-        total_w += 66.0; // 2 pen/highlighter buttons inside segmented trough
+        total_w += 64.0; // 2 pen/highlighter buttons inside segmented trough
         groups += 1;
     }
     if show_size {
@@ -89,15 +93,12 @@ pub fn secondary_toolbar_width_for_tool(tool: Option<ToolKind>) -> f32 {
 }
 
 pub fn selection_toolbar_width(has_color: bool, is_arrow: bool) -> f32 {
-    let mut total_w = 20.0f32 + 68.0; // horizontal padding + delete pill
+    let mut total_w = 24.0f32 + 68.0; // horizontal padding + delete pill
     if has_color {
-        total_w += 164.0 + 18.0; // 6 concentric swatches + divider/gaps
+        total_w += 164.0 + 16.0; // 6 concentric swatches + divider/gaps
     }
     if is_arrow {
-        total_w += 108.0 + 18.0; // [直箭 | 弯箭] trough + divider/gaps
-    }
-    if !has_color && !is_arrow {
-        total_w += 174.0 + 18.0; // direct-manipulation hint + divider/gaps
+        total_w += 108.0 + 16.0; // [直箭 | 弯箭] trough + divider/gaps
     }
     total_w.ceil()
 }
@@ -115,14 +116,19 @@ pub fn dock_layout_with_inspector(
 ) -> DockLayout {
     let primary_width = PRIMARY_TOOLBAR_WIDTH;
     let max_toolbar_width = primary_width.max(secondary_width);
-    // Automatic size constraints hide the bottom bars without altering the user's expanded preference.
-    let fits = img_w >= max_toolbar_width + FLOATING_MARGIN * 2.0
-        && img_h >= TOOLBAR_HEIGHT + FLOATING_MARGIN * 2.0;
-    let primary_visible = expanded && fits;
+    let min_stage_w = max_toolbar_width + FLOATING_MARGIN * 2.0;
+    let has_valid_canvas = img_w > 0.0 && img_h > 0.0;
+    // Never silently lock out the annotation toolbar on small screenshots when expanded.
+    let primary_visible = expanded && has_valid_canvas;
     let secondary_visible = primary_visible && secondary_width > 0.0;
     let inspector_visible = primary_visible && inspector_width > 0.0;
+    let toolbar_overhang = primary_visible && img_w < min_stage_w;
 
-    let stage_width = img_w;
+    let stage_width = if primary_visible {
+        img_w.max(min_stage_w)
+    } else {
+        img_w
+    };
     let primary_y = img_h + FLOATING_MARGIN;
     let secondary_y = primary_y + TOOLBAR_HEIGHT + FLOATING_GAP;
 
@@ -150,9 +156,18 @@ pub fn dock_layout_with_inspector(
         stage_height
     };
 
-    // When visible, `fits` guarantees `img_w` accommodates both toolbars, so always align bottom-right.
-    let primary_x = (stage_width - (FLOATING_MARGIN + primary_width)).max(0.0);
-    let secondary_x = (stage_width - (FLOATING_MARGIN + secondary_width)).max(0.0);
+    // Anchor left under small overhanging images so controls stay directly beneath the canvas;
+    // keep wide images aligned bottom-right as before.
+    let primary_x = if toolbar_overhang {
+        FLOATING_MARGIN
+    } else {
+        (stage_width - (FLOATING_MARGIN + primary_width)).max(0.0)
+    };
+    let secondary_x = if toolbar_overhang {
+        FLOATING_MARGIN
+    } else {
+        (stage_width - (FLOATING_MARGIN + secondary_width)).max(0.0)
+    };
 
     let inspector_x = stage_width + INSPECTOR_GAP;
     let inspector_y = FLOATING_MARGIN;
@@ -163,6 +178,8 @@ pub fn dock_layout_with_inspector(
     };
 
     DockLayout {
+        image_width: img_w,
+        image_height: img_h,
         window_width,
         window_height,
         primary_width,
@@ -176,6 +193,7 @@ pub fn dock_layout_with_inspector(
         primary_visible,
         secondary_visible,
         inspector_visible,
+        toolbar_overhang,
         inspector_width: if inspector_visible {
             inspector_width
         } else {
@@ -228,6 +246,7 @@ mod tests {
     fn dock_aligns_to_bottom_right_on_wide_images() {
         let dock = dock_layout(900.0, 500.0, 420.0, true);
         assert_eq!(dock.window_width, 900.0);
+        assert!(!dock.toolbar_overhang);
         assert_eq!(
             dock.primary_x + dock.primary_width,
             dock.window_width - FLOATING_MARGIN
@@ -237,39 +256,33 @@ mod tests {
             dock.window_width - FLOATING_MARGIN
         );
         assert_eq!(dock.primary_y, 500.0 + FLOATING_MARGIN);
+        assert_eq!(dock.primary_height, 44.0);
+        assert_eq!(dock.secondary_y, 500.0 + 8.0 + 44.0 + 4.0);
     }
 
     #[test]
-    fn small_windows_hide_every_bottom_control_and_restore_by_preference() {
+    fn small_images_keep_toolbar_accessible_when_expanded_and_collapse_tight() {
         let min_w = PRIMARY_TOOLBAR_WIDTH + FLOATING_MARGIN * 2.0;
-        let min_h = TOOLBAR_HEIGHT + FLOATING_MARGIN * 2.0;
-        for (w, h) in [
-            (1.0, 1.0),
-            (200.0, 120.0),
-            (min_w - 1.0, 500.0),
-            (900.0, min_h - 1.0),
-        ] {
+        for (w, h) in [(200.0, 120.0), (min_w - 40.0, 400.0), (400.0, 40.0)] {
             let dock = dock_layout_with_inspector(w, h, 300.0, BEAUTIFY_INSPECTOR_WIDTH, true);
-            assert!(!dock.primary_visible, "{w}x{h} should hide primary toolbar");
-            assert!(
-                !dock.secondary_visible,
-                "{w}x{h} should hide secondary toolbar"
-            );
-            assert!(!dock.inspector_visible, "{w}x{h} should hide inspector");
-            assert_eq!((dock.window_width, dock.window_height), (w, h));
+            assert!(dock.primary_visible, "{w}x{h} should still show toolbar");
+            assert!(dock.secondary_visible);
+            assert!(dock.inspector_visible);
+            assert!(dock.toolbar_overhang);
+            assert_eq!(dock.image_width, w);
+            assert_eq!(dock.image_height, h);
+            assert_eq!(dock.primary_x, FLOATING_MARGIN);
+            assert!(dock.window_width >= min_w + INSPECTOR_GAP + BEAUTIFY_INSPECTOR_WIDTH);
+
+            let collapsed =
+                dock_layout_with_inspector(w, h, 300.0, BEAUTIFY_INSPECTOR_WIDTH, false);
+            assert!(!collapsed.primary_visible);
+            assert!(!collapsed.toolbar_overhang);
+            assert_eq!((collapsed.window_width, collapsed.window_height), (w, h));
         }
 
-        let fit = dock_layout(min_w, min_h, 300.0, true);
-        assert!(fit.primary_visible);
-        assert!(fit.secondary_visible);
-
-        let collapsed = dock_layout(min_w, min_h, 300.0, false);
-        assert!(!collapsed.primary_visible);
-        assert!(!collapsed.secondary_visible);
-        assert_eq!(
-            (collapsed.window_width, collapsed.window_height),
-            (min_w, min_h)
-        );
+        let degenerate = dock_layout(0.0, 0.0, 300.0, true);
+        assert!(!degenerate.primary_visible);
     }
 
     #[test]
@@ -298,10 +311,10 @@ mod tests {
 
     #[test]
     fn selection_toolbar_width_scales_with_annotation_controls() {
-        let hint_w = selection_toolbar_width(false, false);
+        let compact_w = selection_toolbar_width(false, false);
         let color_w = selection_toolbar_width(true, false);
         let arrow_w = selection_toolbar_width(true, true);
-        assert!(hint_w >= 260.0 && color_w >= 260.0);
+        assert!(compact_w >= 88.0 && color_w >= 260.0 && color_w > compact_w);
         assert!(arrow_w > color_w);
         let rect_w = secondary_toolbar_width_for_tool(Some(ToolKind::Rectangle));
         assert!(rect_w > 360.0 && rect_w <= PRIMARY_TOOLBAR_WIDTH);
@@ -312,5 +325,6 @@ mod tests {
             true,
         );
         assert!(dock.primary_visible && dock.secondary_visible);
+        assert!(!dock.toolbar_overhang);
     }
 }

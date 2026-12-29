@@ -4,14 +4,19 @@ use image::{
 };
 
 /// Returns true when every pixel in `rgba` has alpha == 255.
+/// Expects a tightly packed RGBA buffer whose length is a multiple of 4.
 pub fn is_opaque(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+    let (chunks, rem) = rgba.as_chunks::<4>();
+    debug_assert!(rem.is_empty(), "RGBA buffer length must be a multiple of 4");
+    rem.is_empty() && chunks.iter().all(|px| px[3] == 255)
 }
 
 /// Drops alpha from an already-opaque RGBA buffer into tightly packed RGB bytes.
 pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
+    let (chunks, rem) = rgba.as_chunks::<4>();
+    debug_assert!(rem.is_empty(), "RGBA buffer length must be a multiple of 4");
+    let mut rgb = Vec::with_capacity(chunks.len() * 3);
+    for px in chunks {
         rgb.extend_from_slice(&px[..3]);
     }
     rgb
@@ -20,8 +25,10 @@ pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
 /// Composites straight-alpha RGBA pixels over solid white so JPEG/PPM outputs never
 /// show dark fringes around semi-transparent edges.
 pub fn flatten_rgba_to_rgb_over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
+    let (chunks, rem) = rgba.as_chunks::<4>();
+    debug_assert!(rem.is_empty(), "RGBA buffer length must be a multiple of 4");
+    let mut rgb = Vec::with_capacity(chunks.len() * 3);
+    for px in chunks {
         let a = u16::from(px[3]);
         if a == 255 {
             rgb.extend_from_slice(&px[..3]);
@@ -58,8 +65,10 @@ pub fn encode_png_auto(
 
 /// Converts RGBA pixels into premultiplied little-endian BGRA (Wayland `ARGB8888`).
 pub fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
+    let (chunks, rem) = rgba.as_chunks::<4>();
+    debug_assert!(rem.is_empty(), "RGBA buffer length must be a multiple of 4");
+    let mut out = Vec::with_capacity(chunks.len() * 4);
+    for px in chunks {
         let a = u16::from(px[3]);
         if a == 255 {
             out.extend_from_slice(&[px[2], px[1], px[0], 255]);

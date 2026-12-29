@@ -80,10 +80,37 @@ pub fn load_favorites() -> VaultFavorites {
 }
 
 pub fn load_favorites_at(path: &Path) -> VaultFavorites {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return VaultFavorites::default();
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return VaultFavorites::default();
+        }
+        Err(err) => {
+            eprintln!("slate favorites: failed to read {}: {err}", path.display());
+            return VaultFavorites::default();
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(&raw) {
+        Ok(favs) => favs,
+        Err(err) => {
+            if !raw.trim().is_empty() {
+                let backup = path.with_extension(format!("json.bak.{}", now_unix_secs()));
+                if let Err(b_err) = fs::copy(path, &backup) {
+                    eprintln!(
+                        "slate favorites: corrupt {} ({err}); backup failed: {b_err}",
+                        path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "slate favorites: corrupt {} ({err}); backed up to {}",
+                        path.display(),
+                        backup.display()
+                    );
+                }
+            }
+            VaultFavorites::default()
+        }
+    }
 }
 
 pub fn save_favorites(favs: &VaultFavorites) -> std::io::Result<()> {
@@ -94,15 +121,28 @@ pub fn save_favorites(favs: &VaultFavorites) -> std::io::Result<()> {
 }
 
 pub fn save_favorites_at(path: &Path, favs: &VaultFavorites) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let json =
         serde_json::to_string_pretty(favs).map_err(|e| std::io::Error::other(e.to_string()))?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

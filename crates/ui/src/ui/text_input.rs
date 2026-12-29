@@ -1,8 +1,8 @@
 use gpui::{
     Bounds, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ShapedLine, SharedString, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgba, size,
+    ParentElement, Pixels, Point, Render, ShapedLine, SharedString, StrikethroughStyle, Styled,
+    TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, rgba, size,
 };
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -17,8 +17,23 @@ pub struct HoveredLogicalLine {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineVisualKind {
+    Normal,
+    Checked,
+    Unchecked,
+    Heading,
+    Bullet,
+    Divider,
+}
+
 #[derive(Clone)]
 struct ShapedLineEntry {
+    logical_line_idx: usize,
+    is_first_visual_row: bool,
+    is_last_visual_row: bool,
+    is_empty_line: bool,
+    line_kind: LineVisualKind,
     byte_start: usize,
     byte_end: usize,
     shaped: ShapedLine,
@@ -27,6 +42,7 @@ struct ShapedLineEntry {
 #[derive(Default)]
 struct TextEditorLayout {
     bounds: Bounds<Pixels>,
+    outer_origin_x: Pixels,
     line_height: Pixels,
     scroll_x: Pixels,
     last_width: f32,
@@ -108,6 +124,8 @@ pub struct TextEditor {
     pub auto_focus: bool,
     pub fill_container: bool,
     pub min_height: f32,
+    pub vertical_padding: f32,
+    pub right_padding: f32,
     pub placeholder: String,
     pub placeholder_color: [u8; 4],
     pub single_line: bool,
@@ -115,6 +133,15 @@ pub struct TextEditor {
     pub tab_inserts_tab: bool,
     pub soft_wrap: bool,
     pub monospace: bool,
+    pub show_line_numbers: bool,
+    pub gutter_color: [u8; 4],
+    pub gutter_divider_color: [u8; 4],
+    pub gutter_bg_color: Option<[u8; 4]>,
+    pub highlight_checked_lines: bool,
+    pub check_accent_color: [u8; 4],
+    pub muted_text_color: [u8; 4],
+    pub caret_color: [u8; 4],
+    pub selection_color: [u8; 4],
     anchor: usize,
     cursor: usize,
     is_selecting: bool,
@@ -136,6 +163,8 @@ impl TextEditor {
             auto_focus: true,
             fill_container: false,
             min_height: 0.0,
+            vertical_padding: 0.0,
+            right_padding: 0.0,
             placeholder: String::new(),
             placeholder_color: [142, 142, 152, 200],
             single_line: false,
@@ -143,6 +172,15 @@ impl TextEditor {
             tab_inserts_tab: false,
             soft_wrap: false,
             monospace: false,
+            show_line_numbers: false,
+            gutter_color: [118, 120, 126, 255],
+            gutter_divider_color: [0, 0, 0, 22],
+            gutter_bg_color: None,
+            highlight_checked_lines: false,
+            check_accent_color: [36, 122, 87, 255],
+            muted_text_color: [94, 96, 104, 255],
+            caret_color: [0x25, 0x58, 0xB8, 0xFF],
+            selection_color: [0x25, 0x58, 0xB8, 0x3D],
             anchor: 0,
             cursor: 0,
             is_selecting: false,
@@ -169,6 +207,17 @@ impl TextEditor {
         }
     }
 
+    /// Syncs ink, placeholder, muted, gutter, caret, and selection colors from `StudioTheme`.
+    pub fn apply_theme(&mut self, t: &crate::ui::theme::StudioTheme) {
+        self.color = crate::ui::theme::rgb_u32_to_rgba_u8(t.text_primary);
+        self.placeholder_color = crate::ui::theme::rgb_u32_to_rgba_u8(t.text_muted);
+        self.muted_text_color = crate::ui::theme::rgb_u32_to_rgba_u8(t.text_muted);
+        self.gutter_color = crate::ui::theme::rgb_u32_to_rgba_u8(t.text_muted);
+        self.check_accent_color = crate::ui::theme::rgb_u32_to_rgba_u8(t.success);
+        self.caret_color = t.caret_rgba();
+        self.selection_color = t.selection_rgba();
+    }
+
     pub fn hovered_logical_line(&self, window_pos: Point<Pixels>) -> Option<HoveredLogicalLine> {
         let layout = self
             .layout_cache
@@ -179,10 +228,21 @@ impl TextEditor {
             .iter()
             .map(|l| (l.byte_start, l.byte_end))
             .collect();
+        let gutter_extra = (layout.bounds.origin.x - layout.outer_origin_x).max(px(0.0));
+        let hover_bounds = Bounds::new(
+            point(
+                layout.bounds.origin.x - gutter_extra,
+                layout.bounds.origin.y,
+            ),
+            size(
+                layout.bounds.size.width + gutter_extra,
+                layout.bounds.size.height,
+            ),
+        );
         resolve_hovered_logical_line(
             &self.content,
             &line_ranges,
-            layout.bounds,
+            hover_bounds,
             f32::from(layout.line_height),
             window_pos,
         )
@@ -818,11 +878,21 @@ impl Render for TextEditor {
         let placeholder_hsla = rgba_to_hsla(self.placeholder_color);
         let font_size_px = px(self.font_size);
         let line_h = if self.fill_container || self.soft_wrap {
-            (self.font_size * 1.45).round()
+            (self.font_size * 1.62).round()
         } else {
             self.font_size
         };
         let line_h_px = px(line_h);
+        let vertical_padding = if self.single_line {
+            0.0
+        } else {
+            self.vertical_padding.max(0.0)
+        };
+        let right_padding = if self.single_line {
+            0.0
+        } else {
+            self.right_padding.max(0.0)
+        };
 
         let (prev_scroll_x, last_width) = {
             let guard = self
@@ -832,28 +902,113 @@ impl Render for TextEditor {
             (f32::from(guard.scroll_x), guard.last_width)
         };
         let wrap_limit = if self.soft_wrap && !self.single_line && last_width >= 80.0 {
-            Some(last_width - 4.0)
+            Some((last_width - 4.0).max(40.0))
         } else {
             None
         };
 
         let line_ranges = split_line_ranges(&self.content);
+        let logical_line_count = line_ranges.len().max(1);
+        let show_line_numbers = self.show_line_numbers && !self.single_line;
+        let highlight_checked_lines = self.highlight_checked_lines && !self.single_line;
+        let gutter_font_px = (self.font_size * 0.80).max(11.0).round();
+        let est_min_rows = if show_line_numbers && self.min_height > 0.0 {
+            ((self.min_height - vertical_padding * 2.0) / line_h)
+                .ceil()
+                .max(1.0) as usize
+        } else {
+            1
+        };
+        let gutter_w = if show_line_numbers {
+            let digits = logical_line_count
+                .max(est_min_rows)
+                .to_string()
+                .len()
+                .max(2) as f32;
+            (digits * gutter_font_px * 0.62 + 22.0).max(40.0).round()
+        } else {
+            0.0
+        };
+        let gutter_gap = if show_line_numbers { 14.0 } else { 0.0 };
+        let gutter_total_w = gutter_w + gutter_gap;
+        let is_dark_surface = text_hsla.l > 0.5;
+        let gutter_hsla = Hsla {
+            a: if is_dark_surface { 0.68 } else { 0.72 },
+            ..rgba_to_hsla(self.gutter_color)
+        };
+        let gutter_ghost_hsla = Hsla {
+            a: if is_dark_surface { 0.28 } else { 0.25 },
+            ..rgba_to_hsla(self.gutter_color)
+        };
+        let gutter_active_hsla = text_hsla;
+        let gutter_divider_hsla = rgba_to_hsla(self.gutter_divider_color);
+        let gutter_bg_hsla = self.gutter_bg_color.map(rgba_to_hsla);
+        let check_accent_hsla = rgba_to_hsla(self.check_accent_color);
+        let muted_hsla = rgba_to_hsla(self.muted_text_color);
+        let mut mono_font = font.clone();
+        mono_font.family = "monospace".into();
+
+        let gutter_num_shaped: Vec<ShapedLine> = if show_line_numbers {
+            (1..=logical_line_count)
+                .map(|n| {
+                    let s = n.to_string();
+                    let run = TextRun {
+                        len: s.len(),
+                        font: mono_font.clone(),
+                        color: gutter_hsla,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    window.text_system().shape_line(
+                        SharedString::from(s),
+                        px(gutter_font_px),
+                        &[run],
+                        None,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut shaped_lines = Vec::with_capacity(line_ranges.len());
         let mut max_line_w = 0.0f32;
-        for range in line_ranges {
+        for (logical_line_idx, range) in line_ranges.into_iter().enumerate() {
             let line_str = &self.content[range.clone()];
+            let is_empty_line = line_str.trim().is_empty();
+            let visual_meta = highlight_checked_lines
+                .then(|| logical_line_visual_meta(line_str))
+                .flatten();
+            let (line_kind, check_style) = match visual_meta {
+                Some((kind, marker_start, marker_end, body_start)) => (
+                    kind,
+                    Some(LineCheckStyle {
+                        kind,
+                        marker_start: range.start + marker_start,
+                        marker_end: range.start + marker_end,
+                        body_start: range.start + body_start,
+                        accent: check_accent_hsla,
+                        muted: muted_hsla,
+                    }),
+                ),
+                None => (LineVisualKind::Normal, None),
+            };
             if let Some(max_w) = wrap_limit
                 && !line_str.is_empty()
             {
                 let mut offset = 0usize;
+                let mut seg_idx = 0usize;
                 while offset < line_str.len() {
                     let sub = &line_str[offset..];
+                    let seg_start = range.start + offset;
                     let runs = build_line_runs(
                         sub.len(),
-                        range.start + offset,
+                        seg_start,
                         self.marked_range.as_ref(),
                         font.clone(),
                         text_hsla,
+                        check_style,
                     );
                     let shaped = window.text_system().shape_line(
                         SharedString::from(sub.to_string()),
@@ -864,7 +1019,12 @@ impl Render for TextEditor {
                     if f32::from(shaped.width) <= max_w {
                         max_line_w = max_line_w.max(f32::from(shaped.width));
                         shaped_lines.push(ShapedLineEntry {
-                            byte_start: range.start + offset,
+                            logical_line_idx,
+                            is_first_visual_row: seg_idx == 0,
+                            is_last_visual_row: true,
+                            is_empty_line,
+                            line_kind,
+                            byte_start: seg_start,
                             byte_end: range.end,
                             shaped,
                         });
@@ -882,10 +1042,11 @@ impl Render for TextEditor {
                     let piece = &sub[..split_rel];
                     let piece_runs = build_line_runs(
                         piece.len(),
-                        range.start + offset,
+                        seg_start,
                         self.marked_range.as_ref(),
                         font.clone(),
                         text_hsla,
+                        check_style,
                     );
                     let piece_shaped = window.text_system().shape_line(
                         SharedString::from(piece.to_string()),
@@ -894,12 +1055,19 @@ impl Render for TextEditor {
                         None,
                     );
                     max_line_w = max_line_w.max(f32::from(piece_shaped.width));
+                    let next_offset = offset + split_rel;
                     shaped_lines.push(ShapedLineEntry {
-                        byte_start: range.start + offset,
-                        byte_end: range.start + offset + split_rel,
+                        logical_line_idx,
+                        is_first_visual_row: seg_idx == 0,
+                        is_last_visual_row: next_offset >= line_str.len(),
+                        is_empty_line,
+                        line_kind,
+                        byte_start: seg_start,
+                        byte_end: seg_start + split_rel,
                         shaped: piece_shaped,
                     });
-                    offset += split_rel;
+                    offset = next_offset;
+                    seg_idx += 1;
                 }
             } else {
                 let runs = build_line_runs(
@@ -908,6 +1076,7 @@ impl Render for TextEditor {
                     self.marked_range.as_ref(),
                     font.clone(),
                     text_hsla,
+                    check_style,
                 );
                 let shaped = window.text_system().shape_line(
                     SharedString::from(line_str.to_string()),
@@ -917,6 +1086,11 @@ impl Render for TextEditor {
                 );
                 max_line_w = max_line_w.max(f32::from(shaped.width));
                 shaped_lines.push(ShapedLineEntry {
+                    logical_line_idx,
+                    is_first_visual_row: true,
+                    is_last_visual_row: true,
+                    is_empty_line,
+                    line_kind,
                     byte_start: range.start,
                     byte_end: range.end,
                     shaped,
@@ -945,7 +1119,8 @@ impl Render for TextEditor {
             None
         };
 
-        let total_h = (shaped_lines.len().max(1) as f32 * line_h).max(self.min_height);
+        let total_h = (shaped_lines.len().max(1) as f32 * line_h + vertical_padding * 2.0)
+            .max(self.min_height);
         let font_size = self.font_size;
         let selected_range = self.selected_range.clone();
         let cursor = self.cursor;
@@ -953,11 +1128,11 @@ impl Render for TextEditor {
         let fill_container = self.fill_container;
         let soft_wrap = self.soft_wrap;
         let caret_color: Hsla = if fill_container {
-            rgba(0x0A7C_FFFF).into()
+            rgba_to_hsla(self.caret_color)
         } else {
             text_hsla
         };
-        let selection_color: Hsla = rgba(0x0A7C_FF3D).into();
+        let selection_color: Hsla = rgba_to_hsla(self.selection_color);
 
         let container = div()
             .id(("text-editor", cx.entity_id()))
@@ -982,7 +1157,29 @@ impl Render for TextEditor {
         styled.p(px(0.0)).m(px(0.0)).border_0().relative().child(
             canvas(
                 move |_bounds, _window, _cx| (),
-                move |bounds, (), window, cx| {
+                move |outer_bounds, (), window, cx| {
+                    let vpad_px = px(vertical_padding);
+                    let rpad_px = px(right_padding);
+                    let content_h = (outer_bounds.size.height - vpad_px * 2.0).max(px(1.0));
+                    let bounds = if show_line_numbers {
+                        Bounds::new(
+                            point(
+                                outer_bounds.origin.x + px(gutter_total_w),
+                                outer_bounds.origin.y + vpad_px,
+                            ),
+                            size(
+                                (outer_bounds.size.width - px(gutter_total_w) - rpad_px)
+                                    .max(px(1.0)),
+                                content_h,
+                            ),
+                        )
+                    } else {
+                        Bounds::new(
+                            point(outer_bounds.origin.x, outer_bounds.origin.y + vpad_px),
+                            size((outer_bounds.size.width - rpad_px).max(px(1.0)), content_h),
+                        )
+                    };
+
                     window.handle_input(
                         &focus_handle,
                         ElementInputHandler::new(bounds, entity.clone()),
@@ -998,6 +1195,7 @@ impl Render for TextEditor {
                     let (caret_line_idx, caret_x_px) = {
                         let tmp = TextEditorLayout {
                             bounds,
+                            outer_origin_x: outer_bounds.origin.x,
                             line_height: line_h_px,
                             scroll_x: px(0.0),
                             last_width: 0.0,
@@ -1025,6 +1223,7 @@ impl Render for TextEditor {
                         let prev_w = guard.last_width;
                         let new_w = f32::from(bounds.size.width);
                         guard.bounds = bounds;
+                        guard.outer_origin_x = outer_bounds.origin.x;
                         guard.line_height = line_h_px;
                         guard.scroll_x = px(scroll_x);
                         guard.last_width = new_w;
@@ -1039,6 +1238,264 @@ impl Render for TextEditor {
                     }
 
                     let scroll_px = px(scroll_x);
+
+                    // 0. Paint optional line-number gutter + semantic row guides & task highlights
+                    let active_logical_line = if is_focused && selected_range.is_empty() {
+                        shaped_lines.get(caret_line_idx).map(|l| l.logical_line_idx)
+                    } else {
+                        None
+                    };
+                    let checked_row_bg = Hsla {
+                        a: if is_dark_surface { 0.125 } else { 0.075 },
+                        ..check_accent_hsla
+                    };
+                    let checked_gutter_bg = Hsla {
+                        a: if is_dark_surface { 0.11 } else { 0.065 },
+                        ..check_accent_hsla
+                    };
+                    let heading_row_bg = Hsla {
+                        a: if is_dark_surface { 0.045 } else { 0.03 },
+                        ..text_hsla
+                    };
+                    let active_row_bg = Hsla {
+                        a: if is_dark_surface { 0.04 } else { 0.028 },
+                        ..text_hsla
+                    };
+                    let row_rule_color = Hsla {
+                        a: if is_dark_surface { 0.055 } else { 0.045 },
+                        ..text_hsla
+                    };
+                    let heading_rule_color = Hsla {
+                        a: if is_dark_surface { 0.14 } else { 0.11 },
+                        ..text_hsla
+                    };
+                    let unchecked_rail_color = Hsla {
+                        a: if is_dark_surface { 0.34 } else { 0.26 },
+                        ..muted_hsla
+                    };
+                    let divider_rule_color = Hsla {
+                        a: if is_dark_surface { 0.20 } else { 0.16 },
+                        ..muted_hsla
+                    };
+
+                    if show_line_numbers {
+                        if let Some(bg) = gutter_bg_hsla {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    outer_bounds.origin,
+                                    size(px(gutter_w), outer_bounds.size.height),
+                                ),
+                                bg,
+                            ));
+                        }
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(
+                                    outer_bounds.origin.x + px(gutter_w - 1.0),
+                                    outer_bounds.origin.y,
+                                ),
+                                size(px(1.0), outer_bounds.size.height),
+                            ),
+                            gutter_divider_hsla,
+                        ));
+                    }
+
+                    let row_x = if show_line_numbers {
+                        outer_bounds.origin.x + px(gutter_w)
+                    } else {
+                        bounds.origin.x
+                    };
+                    let row_w = if show_line_numbers {
+                        (outer_bounds.size.width - px(gutter_w)).max(px(0.0))
+                    } else {
+                        bounds.size.width
+                    };
+
+                    for (idx, line) in shaped_lines.iter().enumerate() {
+                        let row_y = bounds.origin.y + line_h_px * idx as f32;
+                        let is_active_line = active_logical_line == Some(line.logical_line_idx);
+                        match line.line_kind {
+                            LineVisualKind::Checked => {
+                                if show_line_numbers {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(outer_bounds.origin.x, row_y),
+                                            size(px(gutter_w - 1.0), line_h_px),
+                                        ),
+                                        checked_gutter_bg,
+                                    ));
+                                }
+                                window.paint_quad(fill(
+                                    Bounds::new(point(row_x, row_y), size(row_w, line_h_px)),
+                                    checked_row_bg,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(row_x, row_y + px(2.0)),
+                                        size(px(3.0), (line_h_px - px(4.0)).max(px(4.0))),
+                                    ),
+                                    check_accent_hsla,
+                                ));
+                            }
+                            LineVisualKind::Unchecked => {
+                                if is_active_line {
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(row_x, row_y), size(row_w, line_h_px)),
+                                        active_row_bg,
+                                    ));
+                                }
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(row_x, row_y + px(4.0)),
+                                        size(px(2.5), (line_h_px - px(8.0)).max(px(4.0))),
+                                    ),
+                                    unchecked_rail_color,
+                                ));
+                            }
+                            LineVisualKind::Heading => {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(row_x, row_y), size(row_w, line_h_px)),
+                                    heading_row_bg,
+                                ));
+                            }
+                            LineVisualKind::Divider => {
+                                let mid_y = row_y + line_h_px * 0.5;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x, mid_y),
+                                        size((bounds.size.width - px(10.0)).max(px(0.0)), px(1.0)),
+                                    ),
+                                    divider_rule_color,
+                                ));
+                            }
+                            LineVisualKind::Normal | LineVisualKind::Bullet => {
+                                if is_active_line && !single_line {
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(row_x, row_y), size(row_w, line_h_px)),
+                                        active_row_bg,
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Subtle horizontal rule between distinct logical lines (keeps wrapped lines bonded).
+                        if highlight_checked_lines
+                            && !single_line
+                            && line.is_last_visual_row
+                            && !line.is_empty_line
+                            && line.line_kind != LineVisualKind::Divider
+                        {
+                            let next_non_empty =
+                                shaped_lines.get(idx + 1).is_some_and(|n| !n.is_empty_line);
+                            if line.line_kind == LineVisualKind::Heading {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(row_x, row_y + line_h_px - px(1.0)),
+                                        size(row_w, px(1.0)),
+                                    ),
+                                    heading_rule_color,
+                                ));
+                            } else if next_non_empty {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(row_x, row_y + line_h_px - px(1.0)),
+                                        size(row_w, px(1.0)),
+                                    ),
+                                    row_rule_color,
+                                ));
+                            }
+                        }
+
+                        if show_line_numbers && line.is_first_visual_row {
+                            if is_active_line && line.line_kind != LineVisualKind::Checked {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(outer_bounds.origin.x, row_y),
+                                        size(px(gutter_w - 1.0), line_h_px),
+                                    ),
+                                    active_row_bg,
+                                ));
+                            }
+                            if let Some(num) = gutter_num_shaped.get(line.logical_line_idx) {
+                                let x = (outer_bounds.origin.x + px(gutter_w - 9.0) - num.width)
+                                    .max(outer_bounds.origin.x + px(4.0));
+                                if is_active_line {
+                                    let s = (line.logical_line_idx + 1).to_string();
+                                    let active_run = TextRun {
+                                        len: s.len(),
+                                        font: mono_font.clone(),
+                                        color: gutter_active_hsla,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let active_num = window.text_system().shape_line(
+                                        SharedString::from(s),
+                                        px(gutter_font_px),
+                                        &[active_run],
+                                        None,
+                                    );
+                                    let _ =
+                                        active_num.paint(point(x, row_y), line_h_px, window, cx);
+                                } else {
+                                    let _ = num.paint(point(x, row_y), line_h_px, window, cx);
+                                }
+                            }
+                        } else if show_line_numbers {
+                            let dot_run = TextRun {
+                                len: "·".len(),
+                                font: mono_font.clone(),
+                                color: gutter_ghost_hsla,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let dot = window.text_system().shape_line(
+                                SharedString::from("·"),
+                                px(gutter_font_px),
+                                &[dot_run],
+                                None,
+                            );
+                            let x = (outer_bounds.origin.x + px(gutter_w - 9.0) - dot.width)
+                                .max(outer_bounds.origin.x + px(4.0));
+                            let _ = dot.paint(point(x, row_y), line_h_px, window, cx);
+                        }
+                    }
+
+                    // Extend subtle trailing line numbers down to match the full container height
+                    // so the sidebar stays visually unified with the popup height.
+                    if show_line_numbers && !single_line {
+                        let bottom_limit =
+                            outer_bounds.origin.y + outer_bounds.size.height - vpad_px * 0.5;
+                        let mut vis_row = shaped_lines.len();
+                        let mut next_no = logical_line_count + 1;
+                        loop {
+                            let row_y = bounds.origin.y + line_h_px * vis_row as f32;
+                            if row_y + line_h_px * 0.55 > bottom_limit {
+                                break;
+                            }
+                            let label = next_no.to_string();
+                            let ghost_run = TextRun {
+                                len: label.len(),
+                                font: mono_font.clone(),
+                                color: gutter_ghost_hsla,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let ghost_num = window.text_system().shape_line(
+                                SharedString::from(label),
+                                px(gutter_font_px),
+                                &[ghost_run],
+                                None,
+                            );
+                            let x = (outer_bounds.origin.x + px(gutter_w - 9.0) - ghost_num.width)
+                                .max(outer_bounds.origin.x + px(4.0));
+                            let _ = ghost_num.paint(point(x, row_y), line_h_px, window, cx);
+                            vis_row += 1;
+                            next_no += 1;
+                        }
+                    }
 
                     // 1. Paint selection highlights
                     if is_focused && !selected_range.is_empty() {
@@ -1105,70 +1562,228 @@ impl Render for TextEditor {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LineCheckStyle {
+    kind: LineVisualKind,
+    marker_start: usize,
+    marker_end: usize,
+    body_start: usize,
+    accent: Hsla,
+    muted: Hsla,
+}
+
+fn logical_line_visual_meta(line: &str) -> Option<(LineVisualKind, usize, usize, usize)> {
+    const CHECK_MARKERS: &[(&str, LineVisualKind)] = &[
+        ("- [ ] ", LineVisualKind::Unchecked),
+        ("- [x] ", LineVisualKind::Checked),
+        ("- [X] ", LineVisualKind::Checked),
+        ("* [ ] ", LineVisualKind::Unchecked),
+        ("* [x] ", LineVisualKind::Checked),
+        ("* [X] ", LineVisualKind::Checked),
+        ("[ ] ", LineVisualKind::Unchecked),
+        ("[x] ", LineVisualKind::Checked),
+        ("[X] ", LineVisualKind::Checked),
+    ];
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("✓ ") {
+        return Some((
+            LineVisualKind::Checked,
+            indent,
+            indent + "✓".len(),
+            indent + "✓ ".len(),
+        ));
+    }
+    for &(marker, kind) in CHECK_MARKERS {
+        if trimmed.starts_with(marker) {
+            let trimmed_marker_len = marker.trim_end().len();
+            return Some((
+                kind,
+                indent,
+                indent + trimmed_marker_len,
+                indent + marker.len(),
+            ));
+        }
+    }
+    if trimmed.len() >= 3
+        && (trimmed.chars().all(|c| c == '-' || c == ' ')
+            || trimmed.chars().all(|c| c == '=' || c == ' ')
+            || trimmed.chars().all(|c| c == '*' || c == ' '))
+        && trimmed.chars().filter(|c| !c.is_whitespace()).count() >= 3
+    {
+        return Some((LineVisualKind::Divider, 0, line.len(), line.len()));
+    }
+    for prefix in ["### ", "## ", "# "] {
+        if trimmed.starts_with(prefix) {
+            let hash_len = prefix.trim_end().len();
+            return Some((
+                LineVisualKind::Heading,
+                indent,
+                indent + hash_len,
+                indent + prefix.len(),
+            ));
+        }
+    }
+    for prefix in ["- ", "* ", "• ", "· "] {
+        if trimmed.starts_with(prefix) {
+            let mlen = prefix.trim_end().len();
+            return Some((
+                LineVisualKind::Bullet,
+                indent,
+                indent + mlen,
+                indent + prefix.len(),
+            ));
+        }
+    }
+    // Numbered list prefix like "1. " / "12. "
+    let digit_end = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digit_end) && trimmed[digit_end..].starts_with(". ") {
+        return Some((
+            LineVisualKind::Bullet,
+            indent,
+            indent + digit_end + 1,
+            indent + digit_end + 2,
+        ));
+    }
+    None
+}
+
 fn build_line_runs(
     line_len: usize,
     line_byte_start: usize,
     marked_range: Option<&Range<usize>>,
     font: gpui::Font,
     color: Hsla,
+    check_style: Option<LineCheckStyle>,
 ) -> Vec<TextRun> {
     if line_len == 0 {
         return Vec::new();
     }
     let line_end = line_byte_start + line_len;
-    let Some(marked) = marked_range else {
-        return vec![TextRun {
-            len: line_len,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    };
-    let m_start = marked.start.max(line_byte_start).min(line_end);
-    let m_end = marked.end.max(line_byte_start).min(line_end);
-    if m_start >= m_end {
-        return vec![TextRun {
-            len: line_len,
-            font,
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-    }
-    let mut runs = Vec::with_capacity(3);
-    if m_start > line_byte_start {
-        runs.push(TextRun {
-            len: m_start - line_byte_start,
-            font: font.clone(),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        });
-    }
-    runs.push(TextRun {
-        len: m_end - m_start,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: Some(UnderlineStyle {
-            thickness: px(1.0),
-            color: Some(color),
-            wavy: false,
-        }),
-        strikethrough: None,
+    let marked_bounds = marked_range.and_then(|marked| {
+        let s = marked.start.max(line_byte_start).min(line_end);
+        let e = marked.end.max(line_byte_start).min(line_end);
+        (s < e).then_some((s, e))
     });
-    if m_end < line_end {
-        runs.push(TextRun {
-            len: line_end - m_end,
+
+    if marked_bounds.is_none() && check_style.is_none() {
+        return vec![TextRun {
+            len: line_len,
             font,
             color,
             background_color: None,
             underline: None,
             strikethrough: None,
+        }];
+    }
+
+    let mut stops = vec![line_byte_start, line_end];
+    if let Some((ms, me)) = marked_bounds {
+        stops.push(ms);
+        stops.push(me);
+    }
+    if let Some(cs) = check_style {
+        stops.push(cs.marker_start.clamp(line_byte_start, line_end));
+        stops.push(cs.marker_end.clamp(line_byte_start, line_end));
+        stops.push(cs.body_start.clamp(line_byte_start, line_end));
+    }
+    stops.sort_unstable();
+    stops.dedup();
+
+    let mut runs = Vec::with_capacity(stops.len().saturating_sub(1));
+    for pair in stops.windows(2) {
+        let (s, e) = (pair[0], pair[1]);
+        if s >= e {
+            continue;
+        }
+        let is_marked = marked_bounds.is_some_and(|(ms, me)| s >= ms && e <= me);
+        let mut run_font = font.clone();
+        let mut run_color = color;
+        let mut bg = None;
+        let mut strikethrough = None;
+
+        if let Some(cs) = check_style {
+            match cs.kind {
+                LineVisualKind::Checked => {
+                    if s >= cs.marker_start && e <= cs.marker_end {
+                        run_font.weight = gpui::FontWeight::BOLD;
+                        run_color = cs.accent;
+                        bg = Some(Hsla {
+                            a: 0.24,
+                            ..cs.accent
+                        });
+                    } else if s >= cs.body_start {
+                        run_color = Hsla {
+                            a: 0.78,
+                            ..cs.muted
+                        };
+                        strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.0),
+                            color: Some(Hsla {
+                                a: 0.65,
+                                ..cs.muted
+                            }),
+                        });
+                    }
+                }
+                LineVisualKind::Unchecked => {
+                    if s >= cs.marker_start && e <= cs.marker_end {
+                        run_font.weight = gpui::FontWeight::SEMIBOLD;
+                        run_color = Hsla {
+                            a: 0.88,
+                            ..cs.muted
+                        };
+                        bg = Some(Hsla {
+                            a: 0.12,
+                            ..cs.muted
+                        });
+                    }
+                }
+                LineVisualKind::Heading => {
+                    if s >= cs.marker_start && e <= cs.marker_end {
+                        run_color = Hsla {
+                            a: 0.58,
+                            ..cs.muted
+                        };
+                    } else if s >= cs.body_start {
+                        run_font.weight = gpui::FontWeight::SEMIBOLD;
+                    }
+                }
+                LineVisualKind::Bullet => {
+                    if s >= cs.marker_start && e <= cs.marker_end {
+                        run_font.weight = gpui::FontWeight::SEMIBOLD;
+                        run_color = Hsla {
+                            a: 0.72,
+                            ..cs.muted
+                        };
+                    }
+                }
+                LineVisualKind::Divider => {
+                    run_color = Hsla {
+                        a: 0.22,
+                        ..cs.muted
+                    };
+                }
+                LineVisualKind::Normal => {}
+            }
+        }
+
+        let underline = is_marked.then_some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(run_color),
+            wavy: false,
+        });
+
+        runs.push(TextRun {
+            len: e - s,
+            font: run_font,
+            color: run_color,
+            background_color: bg,
+            underline,
+            strikethrough,
         });
     }
     runs
@@ -1668,5 +2283,49 @@ mod tests {
             resolve_hovered_logical_line(content, &visual, bounds, 20.0, point(px(5.0), px(35.0)))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn logical_line_visual_meta_splits_marker_from_body() {
+        let m1 = logical_line_visual_meta("✓ 买牛奶").unwrap();
+        assert_eq!(m1, (LineVisualKind::Checked, 0, "✓".len(), "✓ ".len()));
+
+        let m2 = logical_line_visual_meta("  - [x] 提交日报").unwrap();
+        assert_eq!(m2, (LineVisualKind::Checked, 2, 7, 8));
+
+        let m3 = logical_line_visual_meta("- [ ] 写单测").unwrap();
+        assert_eq!(m3, (LineVisualKind::Unchecked, 0, 5, 6));
+
+        let m4 = logical_line_visual_meta("## 今日事项").unwrap();
+        assert_eq!(m4, (LineVisualKind::Heading, 0, 2, 3));
+
+        let m5 = logical_line_visual_meta("1. 第一条").unwrap();
+        assert_eq!(m5, (LineVisualKind::Bullet, 0, 2, 3));
+
+        let m6 = logical_line_visual_meta("---").unwrap();
+        assert_eq!(m6.0, LineVisualKind::Divider);
+
+        assert!(logical_line_visual_meta("普通文本").is_none());
+
+        let runs = build_line_runs(
+            "✓ 买牛奶".len(),
+            0,
+            None,
+            gpui::font("sans-serif"),
+            rgba(0x18191cff).into(),
+            Some(LineCheckStyle {
+                kind: m1.0,
+                marker_start: m1.1,
+                marker_end: m1.2,
+                body_start: m1.3,
+                accent: rgba(0x2a8c64ff).into(),
+                muted: rgba(0x76787eff).into(),
+            }),
+        );
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), "✓ 买牛奶".len());
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].background_color.is_some());
+        assert!(runs[1].strikethrough.is_none());
+        assert!(runs[2].strikethrough.is_some());
     }
 }

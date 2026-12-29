@@ -5,8 +5,12 @@
 //! pixels cannot clip into dark square corners, and child radii match concentrically.
 
 use anyhow::{Context, Result};
-use gpui::{Div, FocusHandle, Hsla, Pixels, Window, div, prelude::*, px};
+use gpui::{
+    AnyView, App, Context as GpuiContext, Div, FocusHandle, Hsla, IntoElement, Pixels, Render,
+    SharedString, Window, div, prelude::*, px, rgb,
+};
 use image::RgbaImage;
+use slate_ui::ui::theme::{self, StudioTheme};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -97,6 +101,117 @@ where
     }
 }
 
+/// Focuses a running Hub window via IPC, falling back to launching `slate stage`.
+pub fn open_or_focus_hub() -> bool {
+    if slate_core::stage::send_hub_ipc(&slate_core::stage::StageIpcCommand::FocusHub) {
+        return true;
+    }
+    spawn_self_detached(["stage"])
+}
+
+struct CardTooltipView {
+    text: SharedString,
+    shortcut: Option<SharedString>,
+    bg: u32,
+    fg: u32,
+    key_bg: Hsla,
+    key_border: Hsla,
+    key_fg: u32,
+    border: Hsla,
+    shadows: Vec<gpui::BoxShadow>,
+    mono_font: &'static str,
+    font_size: gpui::Rems,
+    key_font_size: gpui::Rems,
+}
+
+impl Render for CardTooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut GpuiContext<Self>) -> impl IntoElement {
+        div()
+            .px(px(theme::SPACE_2))
+            .py(px(theme::SPACE_1))
+            .rounded(px(theme::R_CONTROL))
+            .bg(rgb(self.bg))
+            .border_1()
+            .border_color(self.border)
+            .shadow(self.shadows.clone())
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_2))
+            .child(
+                div()
+                    .text_size(self.font_size)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(self.fg))
+                    .whitespace_nowrap()
+                    .child(self.text.clone()),
+            )
+            .when_some(self.shortcut.clone(), |row, sc| {
+                row.child(
+                    div()
+                        .px(px(theme::SPACE_1))
+                        .py(px(1.0))
+                        .rounded(px(theme::R_BADGE))
+                        .bg(self.key_bg)
+                        .border_1()
+                        .border_color(self.key_border)
+                        .font_family(self.mono_font)
+                        .text_size(self.key_font_size)
+                        .text_color(rgb(self.key_fg))
+                        .whitespace_nowrap()
+                        .child(sc),
+                )
+            })
+    }
+}
+
+/// Builds a quiet neutral tooltip derived from `StudioTheme` (zero hardcoded hexes).
+pub fn card_tooltip(
+    t: &StudioTheme,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    card_tooltip_with_shortcut(t, text, None::<&'static str>)
+}
+
+/// Builds a quiet neutral tooltip with an optional right-aligned monospace shortcut keycap.
+pub fn card_tooltip_with_shortcut(
+    t: &StudioTheme,
+    text: impl Into<SharedString>,
+    shortcut: Option<impl Into<SharedString>>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    let shortcut = shortcut.map(Into::into);
+    let bg = t.bg_surface;
+    let fg = t.text_primary;
+    let key_bg = t.ctl_fill();
+    let key_border = t.border_subtle();
+    let key_fg = t.text_muted;
+    let border = t.border_strong();
+    let shadows = t.float_shadows();
+    let mono_font = t.mono_font();
+    let font_size = t.fs(12.0);
+    let key_font_size = t.fs(11.0);
+    move |_window, cx| {
+        let text = text.clone();
+        let shortcut = shortcut.clone();
+        let shadows = shadows.clone();
+        cx.new(move |_| CardTooltipView {
+            text,
+            shortcut,
+            bg,
+            fg,
+            key_bg,
+            key_border,
+            key_fg,
+            border,
+            shadows,
+            mono_font,
+            font_size,
+            key_font_size,
+        })
+        .into()
+    }
+}
+
 /// Writes an in-memory card RGBA buffer to `$XDG_RUNTIME_DIR/slate/handoff/` for cross-card opening.
 pub fn stage_handoff_png(image: &RgbaImage, prefix: &str) -> Result<PathBuf> {
     let dir = slate_core::paths::runtime_dir().join("handoff");
@@ -107,11 +222,19 @@ pub(crate) fn stage_handoff_png_in(dir: &Path, image: &RgbaImage, prefix: &str) 
     std::fs::create_dir_all(dir)
         .with_context(|| format!("failed to create handoff dir {}", dir.display()))?;
     prune_old_files(dir, HANDOFF_KEEP_FILES.saturating_sub(1));
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let path = dir.join(format!("{prefix}-{stamp}.png"));
+    let path = dir.join(format!("{prefix}-{stamp}-{seq}.png"));
+    let tmp = dir.join(format!(
+        ".{prefix}-{stamp}-{seq}.tmp.{}",
+        std::process::id()
+    ));
     let png = slate_kernels::codec::encode_png_auto(
         image.as_raw(),
         image.width(),
@@ -120,8 +243,17 @@ pub(crate) fn stage_handoff_png_in(dir: &Path, image: &RgbaImage, prefix: &str) 
         image::codecs::png::FilterType::Sub,
     )
     .context("failed to encode handoff PNG")?;
-    std::fs::write(&path, png)
-        .with_context(|| format!("failed to write handoff PNG {}", path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&png)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to write handoff PNG {}", path.display()));
+    }
     Ok(path)
 }
 

@@ -306,6 +306,16 @@ pub(crate) fn window_position_by_pid(pid: u32) -> Option<(String, i32, i32)> {
     active_backend().window_position_by_pid(pid, &monitors)
 }
 
+/// Returns the logical `(width, height)` of the monitor hosting `pid`'s window with a single monitor query.
+pub(crate) fn current_window_monitor_size(pid: u32) -> Option<(f32, f32)> {
+    let monitors = query_all_monitors().ok()?;
+    let mon = active_backend()
+        .window_position_by_pid(pid, &monitors)
+        .and_then(|(name, _, _)| monitors.iter().find(|m| m.name == name).cloned())
+        .or_else(|| focused_monitor_in(&monitors))?;
+    Some((mon.width as f32, mon.height as f32))
+}
+
 /// Raises/focuses an existing window owned by `pid` when the active compositor supports it.
 pub(crate) fn focus_window_by_pid(pid: u32) -> bool {
     #[cfg(target_os = "linux")]

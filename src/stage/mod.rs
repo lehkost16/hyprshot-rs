@@ -142,6 +142,9 @@ fn edit(
             start_pinned,
             display_scale: monitor.as_ref().map(|m| m.scale as f32),
             screen_size: monitor.as_ref().map(|m| (m.width as f32, m.height as f32)),
+            query_screen_size: Some(std::sync::Arc::new(|| {
+                crate::platform::compositor::current_window_monitor_size(std::process::id())
+            })),
             initial_physical_pos,
             initial_monitor_logical_origin,
             animated_gif_bytes,

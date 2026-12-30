@@ -1,3 +1,4 @@
+use crate::shell::{logical_image_size, logical_scale_for_display, sanitize_display_scale};
 use gpui::{
     App, Bounds, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
@@ -11,14 +12,13 @@ use slate_ui::annotations::{
     resolve_tool_defaults, tool_display_label, tool_shows_size_picker, tool_size_spec,
 };
 use slate_ui::clipboard::{
-    copy_file_uri_to_clipboard, copy_png_bytes_to_clipboard, copy_to_clipboard,
-    read_image_from_clipboard,
+    copy_png_bytes_to_clipboard, copy_to_clipboard, read_image_from_clipboard,
 };
 use slate_ui::config::{EditorPreferences, EditorToolState, ToolSettings};
 use slate_ui::drag;
 use slate_ui::image_save::{SavePreferences, save_image_with_prefs};
 use slate_ui::notify;
-use slate_ui::ocr::{self, OcrPreferences};
+use slate_ui::ocr::{self, OcrLine, OcrPreferences, OcrRect};
 use slate_ui::qr;
 use slate_ui::renderer::{
     BeautifyAspect, BeautifyBackdrop, BeautifyConfig, BeautifyPreset, CombineSide,
@@ -89,21 +89,27 @@ pub struct EditorView {
 
     // Window Zoom (1.0 = 100% = 1:1 physical pixels on the active display) & Pin ergonomics
     zoom: f32,
-    initial_zoom: f32,
     pin_opacity: f32,
+    opacity_before_ghost: Option<f32>,
     click_through_locked: bool,
     hover_resize_edge: Option<PinResizeEdge>,
     hover_annotation_index: Option<usize>,
     hover_handle: Option<AnnotationHandle>,
     resize_drag: Option<PinResizeState>,
-    display_scale: f32,
-    has_initial_compositor_scale: bool,
-    last_window_scale: Option<f32>,
+    /// Immutable source-monitor scale used to keep annotation pixel widths consistent across monitors.
+    source_scale: f32,
+    scale_sync: ScaleSync,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    query_screen_size: Option<super::MonitorSizeQuery>,
     toolbar_visible: bool,
     context_menu_pos: Option<Point<f32>>,
     qr_available: bool,
     ocr_available: bool,
     last_ocr_text: Option<String>,
+    ocr_lines: Vec<OcrLine>,
+    ocr_selection: Option<OcrTextSelection>,
+    ocr_select_active: bool,
+    ocr_dragging: bool,
     source_path: Option<PathBuf>,
     sibling_files: Vec<PathBuf>,
     sibling_index: Option<usize>,
@@ -217,25 +223,25 @@ impl EditorView {
             text_origin: Point::new(0.0, 0.0),
 
             zoom: initial_zoom,
-            initial_zoom,
             pin_opacity: 1.0,
+            opacity_before_ghost: None,
             click_through_locked: false,
             hover_resize_edge: None,
             hover_annotation_index: None,
             hover_handle: None,
             resize_drag: None,
-            display_scale: if display_scale.is_finite() && display_scale > 0.25 {
-                display_scale
-            } else {
-                1.0
-            },
-            has_initial_compositor_scale,
-            last_window_scale: None,
+            source_scale: sanitize_display_scale(Some(display_scale)),
+            scale_sync: ScaleSync::new(display_scale, has_initial_compositor_scale),
+            query_screen_size: None,
             toolbar_visible: true,
             context_menu_pos: None,
             qr_available: qr::is_available(),
             ocr_available: ocr::is_available_for(&ocr_preferences),
             last_ocr_text: None,
+            ocr_lines: Vec::new(),
+            ocr_selection: None,
+            ocr_select_active: false,
+            ocr_dragging: false,
             source_path,
             sibling_files,
             sibling_index,
@@ -308,6 +314,31 @@ impl EditorView {
         if screen_size.0.is_finite() && screen_size.1.is_finite() {
             self.screen_size = screen_size;
         }
+    }
+
+    pub fn set_screen_size_query(&mut self, query: super::MonitorSizeQuery) {
+        self.query_screen_size = Some(query);
+    }
+
+    /// Observes compositor scale changes ahead of `frame()` so `pending_resize` commits atomically.
+    pub fn observe_window_scale(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_bounds(window, |this, window, _cx| {
+            if this.resize_drag.is_some() {
+                return;
+            }
+            let (changed, is_initial) = this
+                .scale_sync
+                .observe(window.scale_factor(), Instant::now());
+            if changed {
+                if is_initial {
+                    this.source_scale = this.scale_sync.scale;
+                }
+                // Avoid calling `set_input_region` here: it commits early before `frame()` drains `pending_resize`.
+                let dock = this.current_dock();
+                window.resize(size(px(dock.window_width), px(dock.window_height)));
+            }
+        })
+        .detach();
     }
 
     pub fn save_active_tool_settings(&mut self) {
@@ -387,9 +418,8 @@ impl EditorView {
         self.stroke_width = next;
         self.save_active_tool_settings();
         if self.is_text_typing {
-            let zm = self.zoom;
-            self.text_editor
-                .update(cx, |ed, _| ed.font_size = next * zm);
+            let font_px = self.live_text_font_size(next);
+            self.text_editor.update(cx, |ed, _| ed.font_size = font_px);
         }
         true
     }
@@ -399,6 +429,9 @@ impl EditorView {
         self.active_tool = new_tool;
         self.context_menu_pos = None;
         if new_tool.is_some() {
+            self.ocr_select_active = false;
+            self.ocr_selection = None;
+            self.ocr_dragging = false;
             self.hover_resize_edge = None;
             self.hover_annotation_index = None;
             self.hover_handle = None;
@@ -448,7 +481,11 @@ impl EditorView {
     }
 
     fn effective_scale(&self) -> f32 {
-        logical_scale_for_display(self.zoom, self.display_scale)
+        logical_scale_for_display(self.zoom, self.scale_sync.scale)
+    }
+
+    fn live_text_font_size(&self, logical_font_size: f32) -> f32 {
+        logical_font_size * self.source_scale * self.effective_scale()
     }
 
     /// Returns `(display_w, display_h, card_offset_x, card_offset_y)` in physical image pixels.
@@ -465,7 +502,7 @@ impl EditorView {
 
     pub fn current_dock(&self) -> DockLayout {
         let (disp_w, disp_h, _, _) = self.display_pixel_metrics();
-        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.display_scale);
+        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.scale_sync.scale);
         let sec_w = self.secondary_toolbar_width();
         let inspector_w = if self.beautify_enabled {
             BEAUTIFY_INSPECTOR_WIDTH
@@ -481,17 +518,27 @@ impl EditorView {
         )
     }
 
-    fn apply_click_through_region(&self, window: &mut Window) {
-        #[cfg(not(target_os = "windows"))]
-        slate_ui::window_ext::set_click_through(window, self.click_through_locked);
+    fn update_click_through_input_region(&self, window: &mut Window) {
         if self.click_through_locked {
             let dock = self.current_dock();
             // Keep only the top-right 28x28 unlock badge interactive; anchored to image width.
             let rx = (dock.image_width - 36.0).max(0.0);
             let unlock_rect = Bounds::new(point(px(rx), px(8.0)), size(px(28.0), px(28.0)));
             slate_ui::window_ext::set_input_region(window, Some(&[unlock_rect]));
+        }
+    }
+
+    fn apply_click_through_region(&self, window: &mut Window) {
+        if self.click_through_locked {
+            slate_ui::window_ext::configure_floating_window(window);
+            #[cfg(not(target_os = "windows"))]
+            slate_ui::window_ext::set_click_through(window, true);
+            self.update_click_through_input_region(window);
         } else {
+            #[cfg(not(target_os = "windows"))]
+            slate_ui::window_ext::set_click_through(window, false);
             slate_ui::window_ext::set_input_region(window, None);
+            slate_ui::window_ext::configure_floating_window(window);
         }
     }
 
@@ -499,19 +546,82 @@ impl EditorView {
         self.click_through_locked = !self.click_through_locked;
         self.context_menu_pos = None;
         if self.click_through_locked {
+            self.opacity_before_ghost = Some(self.pin_opacity);
+            self.pin_opacity = ghost_opacity_on_enter(self.pin_opacity);
             self.active_tool = None;
+            self.ocr_select_active = false;
+            self.ocr_selection = None;
+            self.ocr_dragging = false;
             self.hover_resize_edge = None;
             self.hover_annotation_index = None;
             self.hover_handle = None;
             self.resize_drag = None;
+        } else if let Some(prev) = self.opacity_before_ghost.take() {
+            self.pin_opacity = prev;
         }
+        self.apply_click_through_region(window);
         self.sync_window_size(window);
     }
 
     pub fn sync_window_size(&self, window: &mut Window) {
         let dock = self.current_dock();
         window.resize(size(px(dock.window_width), px(dock.window_height)));
-        self.apply_click_through_region(window);
+        self.update_click_through_input_region(window);
+    }
+
+    fn recompute_fit_zoom(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.refresh_screen_size_from_query();
+        let (lw, lh) = logical_image_size(
+            self.base_image.width(),
+            self.base_image.height(),
+            1.0,
+            self.scale_sync.scale,
+        );
+        let (_, _, fit_scale) = slate_ui::ui::layout::fit_image_to_screen(
+            lw,
+            lh,
+            self.screen_size.0,
+            self.screen_size.1,
+        );
+        self.zoom = fit_scale;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_screen_size_from_query(&mut self) {
+        if let Some(query) = &self.query_screen_size
+            && let Some((w, h)) = query()
+            && w.is_finite()
+            && h.is_finite()
+            && w > 100.0
+            && h > 100.0
+        {
+            self.screen_size = (w, h);
+        }
+    }
+
+    /// Re-aligns `display_scale` to the active monitor and resets view to `fit_scale` on explicit user action.
+    fn reset_view_to_fit(&mut self, window: &mut Window) {
+        let live_scale = window.scale_factor();
+        if live_scale.is_finite() && live_scale > 0.25 {
+            self.scale_sync.reset(live_scale);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(d) = window.display() {
+            let s = d.bounds().size;
+            let (w, h) = (f32::from(s.width), f32::from(s.height));
+            if w.is_finite() && h.is_finite() && w > 100.0 && h > 100.0 {
+                self.screen_size = (w, h);
+            }
+        }
+        self.recompute_fit_zoom();
+        self.pin_opacity = 1.0;
+        self.sync_window_size(window);
+    }
+
+    fn begin_window_move(&mut self, window: &mut Window) {
+        self.scale_sync.unlock();
+        window.start_window_move();
     }
 
     fn begin_drag_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,18 +793,13 @@ impl EditorView {
                     render_annotation(&mut pixmap, &self.base_image, cur);
                 }
                 if let Some(ann) = active_hover {
-                    render_annotation_hover(
-                        &mut pixmap,
-                        ann,
-                        self.display_scale,
-                        self.theme.accent,
-                    );
+                    render_annotation_hover(&mut pixmap, ann, self.source_scale, self.theme.accent);
                 }
                 if let Some(ann) = active_sel {
                     render_annotation_selection_with_style(
                         &mut pixmap,
                         ann,
-                        self.display_scale,
+                        self.source_scale,
                         self.theme.accent,
                         self.dragging_handle.or(self.hover_handle),
                     );
@@ -834,6 +939,7 @@ impl EditorView {
         self.animated_source = None;
         self.image_generation = self.image_generation.wrapping_add(1);
         self.annotations.clear();
+        self.clear_ocr_data();
         self.selected_annotation = None;
         self.hover_annotation_index = None;
         self.hover_handle = None;
@@ -854,6 +960,7 @@ impl EditorView {
         self.animated_source = None;
         self.image_generation = self.image_generation.wrapping_add(1);
         self.annotations.clear();
+        self.clear_ocr_data();
         self.selected_annotation = None;
         self.hover_annotation_index = None;
         self.hover_handle = None;
@@ -888,6 +995,53 @@ impl EditorView {
         .detach();
     }
 
+    fn clear_ocr_data(&mut self) {
+        self.ocr_lines.clear();
+        self.ocr_selection = None;
+        self.ocr_select_active = false;
+        self.ocr_dragging = false;
+    }
+
+    fn open_ocr_result_window(text: &str) {
+        match ocr::write_temp_text_file(text) {
+            Ok(tmp_path) => {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Ok(mut child) = std::process::Command::new(exe)
+                        .args(["ocr-result", "--delete-after", "--file"])
+                        .arg(&tmp_path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to stage OCR temp file: {err}");
+            }
+        }
+    }
+
+    fn copy_ocr_text(&mut self, text: &str, label: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        match slate_ui::clipboard::copy_text_to_clipboard(text) {
+            Ok(()) => self.show_status(label, false, cx),
+            Err(err) => self.show_status_for(
+                format!("OCR 复制失败：{err}"),
+                true,
+                Duration::from_secs(6),
+                cx,
+            ),
+        }
+    }
+
     fn recognize_text_ocr(&mut self, cx: &mut Context<Self>) {
         if self.is_text_typing {
             self.commit_text(cx);
@@ -903,41 +1057,24 @@ impl EditorView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let lines = ocr::recognize_image_with_prefs(&composed, &ocr_prefs)?;
+                    let lines = ocr::recognize_lines_with_prefs(&composed, &ocr_prefs)?;
                     if lines.is_empty() {
-                        return Ok::<(usize, String, Option<String>), anyhow::Error>((
-                            0,
+                        return Ok::<(Vec<OcrLine>, String, Option<String>), anyhow::Error>((
+                            Vec::new(),
                             String::new(),
                             None,
                         ));
                     }
-                    let joined = lines.join("\n");
+                    let joined = lines
+                        .iter()
+                        .map(|line| line.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     let copy_err = slate_ui::clipboard::copy_text_to_clipboard(&joined)
                         .err()
                         .map(|err| err.to_string());
                     if ocr_prefs.open_result_window {
-                        match ocr::write_temp_text_file(&joined) {
-                            Ok(tmp_path) => {
-                                if let Ok(exe) = std::env::current_exe()
-                                    && let Ok(mut child) = std::process::Command::new(exe)
-                                        .args(["ocr-result", "--delete-after", "--file"])
-                                        .arg(&tmp_path)
-                                        .stdin(std::process::Stdio::null())
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .spawn()
-                                {
-                                    std::thread::spawn(move || {
-                                        let _ = child.wait();
-                                    });
-                                } else {
-                                    let _ = std::fs::remove_file(&tmp_path);
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("Warning: failed to stage OCR temp file: {err}");
-                            }
-                        }
+                        Self::open_ocr_result_window(&joined);
                     } else if notifications {
                         let preview = ocr::truncate_preview(&joined, 120);
                         let (summary, body) = match &copy_err {
@@ -958,15 +1095,21 @@ impl EditorView {
                             }
                         }
                     }
-                    Ok((lines.len(), joined, copy_err))
+                    Ok((lines, joined, copy_err))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match res {
-                Ok((0, _, _)) => {
+                Ok((lines, _, _)) if lines.is_empty() => {
                     view.last_ocr_text = None;
+                    view.clear_ocr_data();
                     view.show_status("未检测到文字", true, cx);
                 }
-                Ok((_, text, Some(err))) => {
+                Ok((lines, text, Some(err))) => {
+                    view.ocr_lines = lines;
+                    view.ocr_selection = None;
+                    view.ocr_dragging = false;
+                    view.ocr_select_active = true;
+                    view.active_tool = None;
                     view.last_ocr_text = (!text.trim().is_empty()).then_some(text);
                     view.show_status_for(
                         format!("OCR 复制失败：{err}"),
@@ -975,21 +1118,33 @@ impl EditorView {
                         cx,
                     );
                 }
-                Ok((count, text, None)) if open_result_window => {
+                Ok((lines, text, None)) if open_result_window => {
+                    let count = lines.len();
+                    view.ocr_lines = lines;
+                    view.ocr_selection = None;
+                    view.ocr_dragging = false;
+                    view.ocr_select_active = true;
+                    view.active_tool = None;
                     view.last_ocr_text = (!text.trim().is_empty()).then_some(text);
                     view.show_status_for(
-                        format!("OCR 已识别 {count} 行文字（已复制）"),
+                        format!("已识别 {count} 行 · 已复制全文"),
                         false,
-                        Duration::from_secs(8),
+                        Duration::from_secs(5),
                         cx,
                     );
                 }
-                Ok((count, text, None)) => {
+                Ok((lines, text, None)) => {
+                    let count = lines.len();
+                    view.ocr_lines = lines;
+                    view.ocr_selection = None;
+                    view.ocr_dragging = false;
+                    view.ocr_select_active = true;
+                    view.active_tool = None;
                     view.last_ocr_text = (!text.trim().is_empty()).then_some(text);
                     view.show_status_for(
-                        format!("已复制 {count} 行文字"),
+                        format!("已复制 {count} 行 · 可直接拖选"),
                         false,
-                        Duration::from_secs(8),
+                        Duration::from_secs(5),
                         cx,
                     );
                 }
@@ -1007,6 +1162,7 @@ impl EditorView {
         }
         self.context_menu_pos = None;
         self.last_ocr_text = None;
+        self.clear_ocr_data();
         let launched = if let Some(tab_id) =
             slate_core::seed_sticky_workspace(Some(text.clone()), None, false, false)
         {
@@ -1047,6 +1203,7 @@ impl EditorView {
         self.source_path = Some(target);
         self.sibling_index = Some(next_idx);
         self.annotations.clear();
+        self.clear_ocr_data();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.current_drawing = None;
@@ -1058,17 +1215,7 @@ impl EditorView {
         self.beautify_enabled = false;
         self.combine_bar_open = false;
         self.context_menu_pos = None;
-        let scale = self.display_scale.max(0.25);
-        let lw = (self.base_image.width() as f32 / scale).max(1.0);
-        let lh = (self.base_image.height() as f32 / scale).max(1.0);
-        let (_, _, fit_scale) = slate_ui::ui::layout::fit_image_to_screen(
-            lw,
-            lh,
-            self.screen_size.0,
-            self.screen_size.1,
-        );
-        self.initial_zoom = fit_scale;
-        self.zoom = fit_scale;
+        self.recompute_fit_zoom();
         self.update_committed();
         self.rebuild_cache(window);
         self.sync_window_size(window);
@@ -1105,7 +1252,7 @@ impl EditorView {
                         pos: self.text_origin,
                         text,
                         color,
-                        font_size: font_sz * self.display_scale,
+                        font_size: font_sz * self.source_scale,
                     };
                     self.selected_annotation = Some(edit_idx);
                 }
@@ -1117,7 +1264,7 @@ impl EditorView {
                 pos: self.text_origin,
                 text,
                 color,
-                font_size: font_sz * self.display_scale,
+                font_size: font_sz * self.source_scale,
             });
             self.update_committed();
         }
@@ -1163,6 +1310,7 @@ impl EditorView {
             self.dragging_annotation = None;
             self.last_nudge_at = None;
             self.editing_text_index = None;
+            self.clear_ocr_data();
             self.update_committed();
             if (self.base_image.width(), self.base_image.height()) != old_dims {
                 self.sync_window_size(window);
@@ -1188,6 +1336,7 @@ impl EditorView {
             self.dragging_annotation = None;
             self.last_nudge_at = None;
             self.editing_text_index = None;
+            self.clear_ocr_data();
             self.update_committed();
             if (self.base_image.width(), self.base_image.height()) != old_dims {
                 self.sync_window_size(window);
@@ -1264,29 +1413,6 @@ impl EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(self.theme.rem_size_px()));
-        let live_scale = window.scale_factor();
-        if live_scale.is_finite() && live_scale > 0.25 {
-            match self.last_window_scale {
-                None => {
-                    // Wait for Wayland fractional-scale delivery before overriding compositor scale.
-                    self.last_window_scale = Some(live_scale);
-                    if !self.has_initial_compositor_scale
-                        && (live_scale - self.display_scale).abs() > 0.01
-                    {
-                        self.display_scale = live_scale;
-                        self.sync_window_size(window);
-                    }
-                }
-                Some(prev) if (live_scale - prev).abs() > 0.01 => {
-                    self.last_window_scale = Some(live_scale);
-                    if (live_scale - self.display_scale).abs() > 0.01 {
-                        self.display_scale = live_scale;
-                        self.sync_window_size(window);
-                    }
-                }
-                _ => {}
-            }
-        }
 
         if self.needs_resize {
             self.needs_resize = false;
@@ -1301,7 +1427,7 @@ impl Render for EditorView {
         let accent = t.accent;
         let eff = self.effective_scale();
         let (disp_w, disp_h, card_x, card_y) = self.display_pixel_metrics();
-        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.display_scale);
+        let (img_w, img_h) = logical_image_size(disp_w, disp_h, self.zoom, self.scale_sync.scale);
         let dock = self.current_dock();
 
         let active_tool = self.active_tool;
@@ -1343,6 +1469,8 @@ impl Render for EditorView {
             && self.hover_annotation_index.is_some()
         {
             CursorStyle::PointingHand
+        } else if self.ocr_select_active && self.ocr_dragging {
+            CursorStyle::IBeam
         } else if self.active_tool.is_none() && !self.click_through_locked {
             self.resize_drag
                 .as_ref()
@@ -1387,7 +1515,7 @@ impl Render for EditorView {
                 MouseButton::Middle,
                 cx.listener(move |this, _ev: &MouseDownEvent, window, _cx| {
                     this.context_menu_pos = None;
-                    window.start_window_move();
+                    this.begin_window_move(window);
                 }),
             )
             .on_mouse_down(
@@ -1431,6 +1559,45 @@ impl Render for EditorView {
                         this.context_menu_pos = None;
                         cx.notify();
                         return;
+                    }
+                    if !ev.modifiers.alt
+                        && !this.click_through_locked
+                        && this.active_tool.is_none()
+                        && this.ocr_select_active
+                    {
+                        let p = this.to_image_coords(ev.position);
+                        let hit_margin = (4.0 / eff).max(3.0);
+                        if let Some(hit) = hit_test_ocr_char(&this.ocr_lines, p.x, p.y, hit_margin)
+                        {
+                            if ev.click_count >= 2 {
+                                let last = this.ocr_lines[hit.line_idx]
+                                    .char_spans
+                                    .len()
+                                    .saturating_sub(1);
+                                this.ocr_selection = Some(OcrTextSelection {
+                                    anchor: OcrCharRef {
+                                        line_idx: hit.line_idx,
+                                        char_idx: 0,
+                                    },
+                                    focus: OcrCharRef {
+                                        line_idx: hit.line_idx,
+                                        char_idx: last,
+                                    },
+                                });
+                                this.ocr_dragging = false;
+                            } else {
+                                this.ocr_selection = Some(OcrTextSelection {
+                                    anchor: hit,
+                                    focus: hit,
+                                });
+                                this.ocr_dragging = true;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if this.ocr_selection.take().is_some() {
+                            cx.notify();
+                        }
                     }
                     if !ev.modifiers.alt
                         && !this.click_through_locked
@@ -1486,8 +1653,8 @@ impl Render for EditorView {
                                 }) = this.annotations.get(idx).cloned()
                             {
                                 let logical_sz =
-                                    (font_size / this.display_scale.max(0.25)).max(12.0);
-                                let zm = this.zoom;
+                                    (font_size / this.source_scale.max(0.25)).max(12.0);
+                                let font_px = this.live_text_font_size(logical_sz);
                                 this.selected_annotation = Some(idx);
                                 this.dragging_handle = None;
                                 this.dragging_annotation = None;
@@ -1500,7 +1667,7 @@ impl Render for EditorView {
                                 this.text_editor.update(cx, |ed, _| {
                                     ed.reset(&text);
                                     ed.color = color;
-                                    ed.font_size = logical_sz * zm;
+                                    ed.font_size = font_px;
                                     ed.placeholder = "输入文字…".to_string();
                                 });
                                 this.text_editor.read(cx).focus_handle.focus(window);
@@ -1562,7 +1729,7 @@ impl Render for EditorView {
                             cx.notify();
                             return;
                         }
-                        window.start_window_move();
+                        this.begin_window_move(window);
                         return;
                     }
 
@@ -1580,7 +1747,7 @@ impl Render for EditorView {
                                 pos: p,
                                 number,
                                 color: this.current_color,
-                                radius: this.stroke_width.clamp(10.0, 36.0) * this.display_scale,
+                                radius: this.stroke_width.clamp(10.0, 36.0) * this.source_scale,
                             };
                             this.annotations.push(badge);
                             this.update_committed();
@@ -1598,11 +1765,11 @@ impl Render for EditorView {
                                 28.0
                             };
                             let col = this.current_color;
-                            let zm = this.zoom;
+                            let font_px = this.live_text_font_size(font_sz);
                             this.text_editor.update(cx, |ed, _| {
                                 ed.reset("");
                                 ed.color = col;
-                                ed.font_size = font_sz * zm;
+                                ed.font_size = font_px;
                                 ed.placeholder = "输入文字…".to_string();
                             });
                             this.text_editor.read(cx).focus_handle.focus(window);
@@ -1618,7 +1785,7 @@ impl Render for EditorView {
                                 this.stroke_width,
                                 this.marker_straight_mode,
                                 this.tool_groups.arrow_style,
-                                this.display_scale,
+                                this.source_scale,
                             );
                         }
                         None => {}
@@ -1646,6 +1813,16 @@ impl Render for EditorView {
                     if (next_zoom - this.zoom).abs() > 1e-4 {
                         this.zoom = next_zoom;
                         this.sync_window_size(window);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if this.ocr_dragging && this.ocr_selection.is_some() {
+                    let p = this.to_image_coords(ev.position);
+                    if let Some(focus) = nearest_ocr_char_for_drag(&this.ocr_lines, p.x, p.y)
+                        && let Some(sel) = &mut this.ocr_selection
+                    {
+                        sel.focus = focus;
                         cx.notify();
                     }
                     return;
@@ -1750,7 +1927,18 @@ impl Render for EditorView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _ev: &MouseUpEvent, window, cx| {
+                    if this.ocr_dragging {
+                        this.ocr_dragging = false;
+                        cx.notify();
+                        return;
+                    }
                     if this.resize_drag.take().is_some() {
+                        let (changed, _) = this
+                            .scale_sync
+                            .observe(window.scale_factor(), Instant::now());
+                        if changed {
+                            this.sync_window_size(window);
+                        }
                         cx.notify();
                         return;
                     }
@@ -1865,7 +2053,40 @@ impl Render for EditorView {
                             cx.notify();
                             return;
                         }
+                        "a" | "A" if this.ocr_select_active && !this.ocr_lines.is_empty() => {
+                            let last_line = this.ocr_lines.len() - 1;
+                            let last_char = this.ocr_lines[last_line]
+                                .char_spans
+                                .len()
+                                .saturating_sub(1);
+                            this.ocr_selection = Some(OcrTextSelection {
+                                anchor: OcrCharRef {
+                                    line_idx: 0,
+                                    char_idx: 0,
+                                },
+                                focus: OcrCharRef {
+                                    line_idx: last_line,
+                                    char_idx: last_char,
+                                },
+                            });
+                            cx.notify();
+                            return;
+                        }
                         "c" | "C" => {
+                            if this.ocr_select_active
+                                && let Some(sel) = &this.ocr_selection
+                            {
+                                let selected = selected_ocr_text(&this.ocr_lines, sel);
+                                if !selected.is_empty() {
+                                    let count = selected.chars().count();
+                                    this.copy_ocr_text(
+                                        &selected,
+                                        &format!("已复制选中 {count} 字"),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                            }
                             if ev.keystroke.modifiers.shift {
                                 this.copy_with_beautify(true, window, cx);
                             } else {
@@ -1883,9 +2104,7 @@ impl Render for EditorView {
                             return;
                         }
                         "0" => {
-                            this.zoom = this.initial_zoom;
-                            this.pin_opacity = 1.0;
-                            this.sync_window_size(window);
+                            this.reset_view_to_fit(window);
                             cx.notify();
                             return;
                         }
@@ -1910,6 +2129,11 @@ impl Render for EditorView {
                 if key == "escape" || key == "Escape" {
                     if this.context_menu_pos.is_some() {
                         this.context_menu_pos = None;
+                        cx.notify();
+                    } else if this.ocr_select_active {
+                        this.ocr_select_active = false;
+                        this.ocr_selection = None;
+                        this.ocr_dragging = false;
                         cx.notify();
                     } else if this.selected_annotation.is_some() {
                         this.selected_annotation = None;
@@ -1960,7 +2184,7 @@ impl Render for EditorView {
                         "up" | "ArrowUp" => (0.0, -step),
                         _ => (0.0, step),
                     };
-                    let s = this.display_scale;
+                    let s = this.source_scale;
                     let now = Instant::now();
                     let should_snapshot = this.last_nudge_at.is_none_or(|(last_idx, at)| {
                         last_idx != idx || now.duration_since(at) > Duration::from_millis(600)
@@ -2075,8 +2299,193 @@ impl Render for EditorView {
                             .border_color(t.float_border()),
                     ),
             )
+            // Interactive OCR line boxes & character-level selection highlights
+            .when(
+                self.ocr_select_active && self.active_tool.is_none() && !self.click_through_locked,
+                |parent| {
+                    let line_border = theme::with_alpha(t.accent, 0.36);
+                    let line_bg = theme::with_alpha(t.accent, 0.06);
+                    let sel_bg = theme::with_alpha(t.accent, 0.30);
+                    let sel_border = theme::with_alpha(t.accent, 0.72);
+                    let sel_rects = self
+                        .ocr_selection
+                        .as_ref()
+                        .map(|sel| selected_line_rects(&self.ocr_lines, sel))
+                        .unwrap_or_default();
+                    parent
+                        .children(self.ocr_lines.iter().map(|line| {
+                            let x = (line.rect.left + card_x as f32) * eff;
+                            let y = (line.rect.top + card_y as f32) * eff;
+                            let w = (line.rect.width() * eff).max(2.0);
+                            let h = (line.rect.height() * eff).max(2.0);
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(2.0))
+                                .bg(line_bg)
+                                .border_1()
+                                .border_color(line_border)
+                                .cursor_text()
+                        }))
+                        .children(sel_rects.into_iter().map(|rect| {
+                            let x = (rect.left + card_x as f32) * eff;
+                            let y = (rect.top + card_y as f32) * eff;
+                            let w = (rect.width() * eff).max(2.0);
+                            let h = (rect.height() * eff).max(2.0);
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(2.0))
+                                .bg(sel_bg)
+                                .border_1()
+                                .border_color(sel_border)
+                                .cursor_text()
+                        }))
+                },
+            )
+            // Minimal OCR selection action bar (copy selected / full / done)
+            .when(self.ocr_select_active, |parent| {
+                let selected_text = self
+                    .ocr_selection
+                    .as_ref()
+                    .map(|sel| selected_ocr_text(&self.ocr_lines, sel))
+                    .filter(|s| !s.is_empty());
+                let full_text = self.last_ocr_text.clone().unwrap_or_default();
+                let has_selection = selected_text.is_some();
+                let label = if let Some(sel) = &selected_text {
+                    format!("已选 {} 字", sel.chars().count())
+                } else if let Some((msg, _)) = &self.status_banner {
+                    msg.clone()
+                } else {
+                    "拖选文字 · Ctrl+C 复制".to_string()
+                };
+                let is_error = !has_selection
+                    && self
+                        .status_banner
+                        .as_ref()
+                        .is_some_and(|(_, is_err)| *is_err);
+                let (bg, border, fg) = if is_error {
+                    (
+                        theme::with_alpha(t.danger, 0.94),
+                        rgb(t.danger).into(),
+                        theme::contrast_fg(t.danger),
+                    )
+                } else {
+                    (t.float_surface(), t.float_border(), t.text_primary)
+                };
+                let cta_fg = t.accent_fg_safe();
+                let copy_sel_text = selected_text;
+                let copy_all_text = full_text;
+
+                parent.child(
+                    div()
+                        .block_mouse_except_scroll()
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(8.0))
+                        .max_w(px((dock.image_width - 16.0).max(160.0)))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(theme::R_CONTROL))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow(t.float_shadows())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(fg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(div().whitespace_nowrap().child(label))
+                        .when_some(copy_sel_text, |row, sel| {
+                            let count = sel.chars().count();
+                            row.child(
+                                div()
+                                    .id("ocr-bar-copy-sel")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(theme::R_BADGE))
+                                    .bg(t.primary_pill_bg())
+                                    .text_color(rgb(cta_fg))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_ocr_text(
+                                            &sel,
+                                            &format!("已复制选中 {count} 字"),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("复制"),
+                            )
+                        })
+                        .when(!copy_all_text.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("ocr-bar-copy-all")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(theme::R_BADGE))
+                                    .bg(t.ctl_fill())
+                                    .border_1()
+                                    .border_color(t.border_subtle())
+                                    .text_color(rgb(t.text_primary))
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_ocr_text(&copy_all_text, "已复制全文", cx);
+                                    }))
+                                    .child("全文"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("ocr-bar-done")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(theme::R_BADGE))
+                                .bg(if has_selection {
+                                    gpui::Background::from(t.ctl_fill())
+                                } else {
+                                    t.primary_pill_bg()
+                                })
+                                .text_color(rgb(if has_selection {
+                                    t.text_secondary
+                                } else {
+                                    cta_fg
+                                }))
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ocr_select_active = false;
+                                    this.ocr_selection = None;
+                                    this.ocr_dragging = false;
+                                    cx.notify();
+                                }))
+                                .child("完成"),
+                        ),
+                )
+            })
             // Transient in-window status/error banner (save/copy/OCR/QR feedback)
-            .when_some(self.status_banner.as_ref(), |parent, (msg, is_error)| {
+            .when_some(
+                self.status_banner
+                    .as_ref()
+                    .filter(|_| !self.ocr_select_active),
+                |parent, (msg, is_error)| {
                 let (bg, border, fg) = if *is_error {
                     (
                         theme::with_alpha(t.danger, 0.94),
@@ -2363,9 +2772,10 @@ impl Render for EditorView {
                                                     this.stroke_width = w_val;
                                                     this.save_active_tool_settings();
                                                     if this.is_text_typing {
-                                                        let zm = this.zoom;
+                                                        let font_px =
+                                                            this.live_text_font_size(w_val);
                                                         this.text_editor.update(cx, |ed, _| {
-                                                            ed.font_size = w_val * zm
+                                                            ed.font_size = font_px
                                                         });
                                                     }
                                                     cx.notify();
@@ -3460,51 +3870,53 @@ impl Render for EditorView {
             })
             // Top-right Floating HUD Capsule (anchored to image width even when toolbar overhangs or inspector is open)
             .when(show_top_hud, |parent| {
-                parent.child(if self.click_through_locked {
+                if self.click_through_locked {
                     let rx = (dock.image_width - 36.0).max(0.0);
                     let lock_fg = t.accent_fg_safe();
-                    div()
-                        .id("img-hud-unlock")
-                        .block_mouse_except_scroll()
-                        .absolute()
-                        .top(px(8.0))
-                        .left(px(rx))
-                        .size(px(28.0))
-                        .rounded(px(theme::R_CONTROL))
-                        .opacity(if pointer_in_window { 1.0 } else { 0.70 })
-                        .bg(t.primary_pill_bg())
-                        .shadow(t.accent_cta_shadows())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tooltip(crate::shell::card_tooltip_with_shortcut(
-                            t,
-                            "解除点击穿透",
-                            Some("Ctrl+L"),
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_click_through(window);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            svg()
-                                .path("lock.svg")
-                                .size(px(16.0))
-                                .text_color(rgb(lock_fg)),
-                        )
-                        .into_any_element()
+                    return parent.child(
+                        div()
+                            .id("img-hud-unlock")
+                            .block_mouse_except_scroll()
+                            .absolute()
+                            .top(px(8.0))
+                            .left(px(rx))
+                            .size(px(28.0))
+                            .rounded(px(theme::R_CONTROL))
+                            .opacity(if pointer_in_window { 1.0 } else { 0.72 })
+                            .bg(t.primary_pill_bg())
+                            .shadow(t.accent_cta_shadows())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(crate::shell::card_tooltip_with_shortcut(
+                                t,
+                                "解除半透明穿透",
+                                Some("Ctrl+L"),
+                            ))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_click_through(window);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path("lock.svg")
+                                    .size(px(16.0))
+                                    .text_color(rgb(lock_fg)),
+                            ),
+                    );
+                }
+                let hud_span_w = hud_anchor_width(&dock);
+                let toggle_tip = if self.toolbar_visible {
+                    "收起标注栏"
                 } else {
-                    let hud_span_w = hud_anchor_width(&dock);
-                    let toggle_tip = if self.toolbar_visible {
-                        "收起标注栏"
-                    } else {
-                        "展开标注栏"
-                    };
+                    "展开标注栏"
+                };
+                parent.child(
                     div()
                         .absolute()
                         .top(px(8.0))
@@ -3542,16 +3954,14 @@ impl Render for EditorView {
                                         .hover(move |s| s.bg(hover_fill).text_color(rgb(accent)))
                                         .tooltip(crate::shell::card_tooltip_with_shortcut(
                                             t,
-                                            "还原 100% 与不透明",
+                                            "滚轮缩放 · Ctrl+滚轮调不透明度 · 点击还原",
                                             Some("Ctrl+0"),
                                         ))
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                this.zoom = this.initial_zoom;
-                                                this.pin_opacity = 1.0;
-                                                this.sync_window_size(window);
+                                                this.reset_view_to_fit(window);
                                                 cx.notify();
                                             }),
                                         )
@@ -3626,7 +4036,7 @@ impl Render for EditorView {
                                         .hover(move |s| s.bg(hover_fill))
                                         .tooltip(crate::shell::card_tooltip_with_shortcut(
                                             t,
-                                            "点击穿透锁定",
+                                            "半透明穿透（置顶对照）",
                                             Some("Ctrl+L"),
                                         ))
                                         .on_mouse_down(
@@ -3684,9 +4094,8 @@ impl Render for EditorView {
                                             },
                                         )),
                                 ),
-                        )
-                        .into_any_element()
-                })
+                        ),
+                )
             })
             // Bottom-left Image Viewer Info Pill when opened as file viewer (auto-hides until hovered)
             .when(show_info_pill, |parent| {
@@ -3724,20 +4133,21 @@ impl Render for EditorView {
                     )
                 },
             )
-            // Right-click Floating Context Menu for Pin / Editor
+            // Right-click Floating Context Menu for Pin / Editor (clamped & scrollable on small cards)
             .when_some(self.context_menu_pos, |parent, pos| {
-                let menu_w = 200.0f32;
-                let extra_items = usize::from(self.qr_available)
-                    + usize::from(self.ocr_available)
-                    + usize::from(self.last_ocr_text.is_some());
-                let menu_h = 312.0 + extra_items as f32 * 34.0;
+                let menu_w = 196.0f32.min((dock.window_width - 16.0).max(140.0));
+                let item_count =
+                    8usize + usize::from(self.qr_available) + usize::from(self.ocr_available);
+                let natural_h = 22.0 + item_count as f32 * 32.0;
+                let max_h = (dock.window_height - 16.0).max(72.0);
+                let clamped_h = natural_h.min(max_h);
                 let left = pos
                     .x
                     .min((dock.window_width - menu_w - 8.0).max(8.0))
                     .max(8.0);
                 let top = pos
                     .y
-                    .min((dock.window_height - menu_h - 8.0).max(8.0))
+                    .min((dock.window_height - clamped_h - 8.0).max(8.0))
                     .max(8.0);
                 let toolbar_label = if self.toolbar_visible {
                     "收起标注栏"
@@ -3752,203 +4162,179 @@ impl Render for EditorView {
                         .left(px(left))
                         .top(px(top))
                         .w(px(menu_w))
-                        .p(px(4.0))
+                        .max_h(px(max_h))
                         .rounded(px(theme::R_CARD))
                         .bg(t.float_surface())
                         .border_1()
                         .border_color(t.float_border())
                         .shadow(t.float_shadows())
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .child(ctx_menu_item(
-                            t,
-                            "edit-copy.svg",
-                            "复制图像",
-                            "Ctrl+C",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.copy_and_quit(window, cx);
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "frame.svg",
-                            "美化浮卡复制",
-                            crate::shell::SHORTCUT_COPY_CARD_IMAGE,
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.copy_with_beautify(true, window, cx);
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "document-save.svg",
-                            "保存到舞台",
-                            "Ctrl+S",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.save_and_quit(window, cx);
-                            }),
-                        ))
-                        .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
-                        .child(ctx_menu_item(
-                            t,
-                            "rotate-cw.svg",
-                            "旋转 90°",
-                            "Ctrl+R",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.rotate_90_cw(window, cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "flip-h.svg",
-                            "水平翻转",
-                            "Ctrl+H",
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.flip_horizontal(cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .when(self.qr_available, |m| {
-                            m.child(ctx_menu_item(
-                                t,
-                                "qr-code.svg",
-                                "扫描二维码",
-                                "",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.scan_qr_code(cx);
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .when(self.ocr_available, |m| {
-                            m.child(ctx_menu_item(
-                                t,
-                                "ocr.svg",
-                                "识字提取 (OCR)",
-                                "",
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.recognize_text_ocr(cx);
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .when_some(self.last_ocr_text.clone(), |m, ocr_text| {
-                            m.child(ctx_menu_item(
-                                t,
-                                "sticky.svg",
-                                "转为工作便贴",
-                                "",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.convert_text_to_note_card(ocr_text.clone(), cx);
-                                }),
-                            ))
-                        })
-                        .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
-                        .child(ctx_menu_item(
-                            t,
-                            "capture-annotate.svg",
-                            toolbar_label,
-                            "E",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.context_menu_pos = None;
-                                this.toolbar_visible = !this.toolbar_visible;
-                                this.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "lock.svg",
-                            "点击穿透锁定",
-                            "Ctrl+L",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.toggle_click_through(window);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "studio-home.svg",
-                            "打开舞台",
-                            "",
-                            false,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.context_menu_pos = None;
-                                if !crate::shell::open_or_focus_hub() {
-                                    this.show_status("打开舞台失败", true, cx);
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .when_some(self.source_path.clone(), |m, path| {
-                            m.child(ctx_menu_item(
-                                t,
-                                "link.svg",
-                                "复制为文件",
-                                "",
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.context_menu_pos = None;
-                                    let _ = copy_file_uri_to_clipboard(&path);
-                                    this.show_status("已复制文件引用", false, cx);
-                                }),
-                            ))
-                        })
-                        .child(ctx_menu_item(
-                            t,
-                            "zoom-original.svg",
-                            "还原 100% / 不透明",
-                            "Ctrl+0",
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.context_menu_pos = None;
-                                this.zoom = this.initial_zoom;
-                                this.pin_opacity = 1.0;
-                                this.sync_window_size(window);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(ctx_menu_item(
-                            t,
-                            "close.svg",
-                            "关闭浮卡",
-                            "Esc",
-                            true,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.context_menu_pos = None;
-                                window.remove_window();
-                                cx.quit();
-                            }),
-                        )),
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .id("img-context-menu-scroll")
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "edit-copy.svg",
+                                    "复制图像",
+                                    "Ctrl+C",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_and_quit(window, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "frame.svg",
+                                    "美化复制",
+                                    crate::shell::SHORTCUT_COPY_CARD_IMAGE,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_with_beautify(true, window, cx);
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "document-save.svg",
+                                    "保存到舞台",
+                                    "Ctrl+S",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.save_and_quit(window, cx);
+                                    }),
+                                ))
+                                .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "rotate-cw.svg",
+                                    "旋转 90°",
+                                    "Ctrl+R",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.rotate_90_cw(window, cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "flip-h.svg",
+                                    "水平翻转",
+                                    "Ctrl+H",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.flip_horizontal(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .when(self.ocr_available, |m| {
+                                    let label = if self.ocr_select_active {
+                                        "退出选字"
+                                    } else {
+                                        "识别文字"
+                                    };
+                                    m.child(ctx_menu_item(
+                                        t,
+                                        "ocr.svg",
+                                        label,
+                                        "",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.context_menu_pos = None;
+                                            if this.ocr_select_active {
+                                                this.ocr_select_active = false;
+                                                this.ocr_selection = None;
+                                                this.ocr_dragging = false;
+                                            } else {
+                                                this.recognize_text_ocr(cx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .when(self.qr_available, |m| {
+                                    m.child(ctx_menu_item(
+                                        t,
+                                        "qr-code.svg",
+                                        "扫描二维码",
+                                        "",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.scan_qr_code(cx);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(div().h(px(1.0)).mx(px(8.0)).my(px(2.0)).bg(t.border_subtle()))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "capture-annotate.svg",
+                                    toolbar_label,
+                                    "E",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu_pos = None;
+                                        this.toolbar_visible = !this.toolbar_visible;
+                                        this.sync_window_size(window);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "zoom-original.svg",
+                                    "还原视图",
+                                    "Ctrl+0",
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu_pos = None;
+                                        this.reset_view_to_fit(window);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ctx_menu_item(
+                                    t,
+                                    "close.svg",
+                                    "关闭浮卡",
+                                    "Esc",
+                                    true,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu_pos = None;
+                                        window.remove_window();
+                                        cx.quit();
+                                    }),
+                                )),
+                        ),
                 )
             })
+    }
+}
+
+fn ghost_opacity_on_enter(current: f32) -> f32 {
+    if current > 0.85 {
+        0.45
+    } else {
+        current.clamp(0.20, 1.0)
     }
 }
 
@@ -4265,16 +4651,91 @@ fn apply_zoom_delta(old_zoom: f32, delta: f32) -> f32 {
     (old_zoom * delta.clamp(-0.35, 0.35).exp()).clamp(0.1, 10.0)
 }
 
-fn logical_scale_for_display(zoom: f32, display_scale: f32) -> f32 {
-    zoom / display_scale.max(0.25)
+const SCALE_EPS: f32 = 0.01;
+const OSCILLATION_BOUNCE_WINDOW: Duration = Duration::from_millis(200);
+
+/// Tracks the active monitor's scale and latches immediate bounce-backs so
+/// cross-monitor resizing never oscillates in the boundary dead zone.
+#[derive(Debug, Clone)]
+struct ScaleSync {
+    scale: f32,
+    has_initial: bool,
+    last_live: Option<f32>,
+    last_switch: Option<(f32, Instant)>,
+    suppressed: Option<f32>,
 }
 
-fn logical_image_size(pixel_w: u32, pixel_h: u32, zoom: f32, display_scale: f32) -> (f32, f32) {
-    let eff = logical_scale_for_display(zoom, display_scale);
-    (
-        (pixel_w as f32 * eff).round().max(1.0),
-        (pixel_h as f32 * eff).round().max(1.0),
-    )
+impl ScaleSync {
+    fn new(scale: f32, has_initial: bool) -> Self {
+        Self {
+            scale: sanitize_display_scale(Some(scale)),
+            has_initial,
+            last_live: None,
+            last_switch: None,
+            suppressed: None,
+        }
+    }
+
+    fn reset(&mut self, live: f32) {
+        self.scale = sanitize_display_scale(Some(live));
+        self.has_initial = true;
+        self.last_live = Some(self.scale);
+        self.last_switch = None;
+        self.suppressed = None;
+    }
+
+    fn unlock(&mut self) {
+        self.last_switch = None;
+        self.suppressed = None;
+    }
+
+    /// Returns `(scale_changed, is_initial_adopt)`.
+    fn observe(&mut self, live: f32, now: Instant) -> (bool, bool) {
+        if !live.is_finite() || live <= 0.25 {
+            return (false, false);
+        }
+        let Some(prev) = self.last_live else {
+            self.last_live = Some(live);
+            // Only treat a non-default initial scale (or missing upfront guess) as real;
+            // Wayland reports `1.0` on initial configure before `PreferredScale` arrives.
+            if (live - self.scale).abs() > SCALE_EPS
+                && (!self.has_initial || live > 1.0 + SCALE_EPS)
+            {
+                let is_initial = !self.has_initial;
+                self.scale = live;
+                self.has_initial = true;
+                return (true, is_initial);
+            }
+            return (false, false);
+        };
+        if (live - prev).abs() <= SCALE_EPS {
+            return (false, false);
+        }
+        self.last_live = Some(live);
+        if (live - self.scale).abs() <= SCALE_EPS {
+            self.suppressed = None;
+            return (false, false);
+        }
+        if self
+            .suppressed
+            .is_some_and(|s| (live - s).abs() <= SCALE_EPS)
+        {
+            return (false, false);
+        }
+        if let Some((from, at)) = self.last_switch
+            && (live - from).abs() <= SCALE_EPS
+            && now.saturating_duration_since(at) <= OSCILLATION_BOUNCE_WINDOW
+        {
+            self.last_switch = None;
+            self.suppressed = Some(live);
+            return (false, false);
+        }
+        self.suppressed = None;
+        self.last_switch = Some((self.scale, now));
+        self.scale = live;
+        self.has_initial = true;
+        (true, false)
+    }
 }
 
 fn is_supported_image_ext(path: &Path) -> bool {
@@ -4323,11 +4784,225 @@ fn discover_sibling_images(path: &Path) -> (Vec<PathBuf>, Option<usize>) {
     (files, idx)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct OcrCharRef {
+    line_idx: usize,
+    char_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OcrTextSelection {
+    anchor: OcrCharRef,
+    focus: OcrCharRef,
+}
+
+impl OcrTextSelection {
+    fn ordered(self) -> (OcrCharRef, OcrCharRef) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
+fn nearest_char_in_line(line: &OcrLine, x: f32) -> Option<usize> {
+    line.char_spans
+        .iter()
+        .enumerate()
+        .min_by(|(_, (l1, r1)), (_, (l2, r2))| {
+            let d1 = if x < *l1 {
+                l1 - x
+            } else if x > *r1 {
+                x - r1
+            } else {
+                0.0
+            };
+            let d2 = if x < *l2 {
+                l2 - x
+            } else if x > *r2 {
+                x - r2
+            } else {
+                0.0
+            };
+            d1.total_cmp(&d2).then_with(|| {
+                let m1 = (l1 + r1) * 0.5;
+                let m2 = (l2 + r2) * 0.5;
+                (x - m1).abs().total_cmp(&(x - m2).abs())
+            })
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn hit_test_ocr_char(lines: &[OcrLine], x: f32, y: f32, margin: f32) -> Option<OcrCharRef> {
+    let (line_idx, line) = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.char_spans.is_empty() && l.rect.contains(x, y, margin))
+        .min_by(|(_, a), (_, b)| {
+            let ay = (a.rect.top + a.rect.bottom) * 0.5;
+            let by = (b.rect.top + b.rect.bottom) * 0.5;
+            (y - ay).abs().total_cmp(&(y - by).abs())
+        })?;
+    let char_idx = nearest_char_in_line(line, x)?;
+    Some(OcrCharRef { line_idx, char_idx })
+}
+
+fn nearest_ocr_char_for_drag(lines: &[OcrLine], x: f32, y: f32) -> Option<OcrCharRef> {
+    let (line_idx, line) = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.char_spans.is_empty())
+        .min_by(|(_, a), (_, b)| {
+            let dy_a = if y < a.rect.top {
+                a.rect.top - y
+            } else if y > a.rect.bottom {
+                y - a.rect.bottom
+            } else {
+                0.0
+            };
+            let dy_b = if y < b.rect.top {
+                b.rect.top - y
+            } else if y > b.rect.bottom {
+                y - b.rect.bottom
+            } else {
+                0.0
+            };
+            dy_a.total_cmp(&dy_b).then_with(|| {
+                let dx_a = if x < a.rect.left {
+                    a.rect.left - x
+                } else if x > a.rect.right {
+                    x - a.rect.right
+                } else {
+                    0.0
+                };
+                let dx_b = if x < b.rect.left {
+                    b.rect.left - x
+                } else if x > b.rect.right {
+                    x - b.rect.right
+                } else {
+                    0.0
+                };
+                dx_a.total_cmp(&dx_b)
+            })
+        })?;
+    let char_idx = nearest_char_in_line(line, x)?;
+    Some(OcrCharRef { line_idx, char_idx })
+}
+
+fn selected_ocr_text(lines: &[OcrLine], sel: &OcrTextSelection) -> String {
+    let (start, end) = sel.ordered();
+    let mut parts = Vec::new();
+    for line_idx in start.line_idx..=end.line_idx {
+        let Some(line) = lines.get(line_idx) else {
+            continue;
+        };
+        let chars: Vec<char> = line.text.chars().collect();
+        if chars.is_empty() {
+            continue;
+        }
+        let s = if line_idx == start.line_idx {
+            start.char_idx.min(chars.len() - 1)
+        } else {
+            0
+        };
+        let e = if line_idx == end.line_idx {
+            end.char_idx.min(chars.len() - 1)
+        } else {
+            chars.len() - 1
+        };
+        if s <= e {
+            parts.push(chars[s..=e].iter().collect::<String>());
+        }
+    }
+    parts.join("\n")
+}
+
+fn selected_line_rects(lines: &[OcrLine], sel: &OcrTextSelection) -> Vec<OcrRect> {
+    let (start, end) = sel.ordered();
+    let mut rects = Vec::new();
+    for line_idx in start.line_idx..=end.line_idx {
+        let Some(line) = lines.get(line_idx) else {
+            continue;
+        };
+        if line.char_spans.is_empty() {
+            continue;
+        }
+        let s = if line_idx == start.line_idx {
+            start.char_idx.min(line.char_spans.len() - 1)
+        } else {
+            0
+        };
+        let e = if line_idx == end.line_idx {
+            end.char_idx.min(line.char_spans.len() - 1)
+        } else {
+            line.char_spans.len() - 1
+        };
+        if s <= e {
+            rects.push(OcrRect {
+                left: line.char_spans[s].0,
+                top: line.rect.top,
+                right: line.char_spans[e].1,
+                bottom: line.rect.bottom,
+            });
+        }
+    }
+    rects
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use slate_ui::annotations::PALETTE;
     use slate_ui::ui::layout::dock_layout;
+
+    #[test]
+    fn scale_sync_switches_immediately_and_latches_dead_zone_bounce() {
+        let t0 = Instant::now();
+        let mut s = ScaleSync::new(1.0, true);
+
+        assert_eq!(s.observe(1.0, t0), (false, false));
+        assert_eq!(s.observe(1.25, t0), (true, false));
+        assert_eq!(s.scale, 1.25);
+
+        // Immediate bounce-back to 1.0 is suppressed; reaching 1.25 clears it.
+        assert_eq!(
+            s.observe(1.0, t0 + Duration::from_millis(20)),
+            (false, false)
+        );
+        assert_eq!(s.scale, 1.25);
+        assert_eq!(
+            s.observe(1.25, t0 + Duration::from_millis(60)),
+            (false, false)
+        );
+        assert_eq!(s.suppressed, None);
+
+        // After bounce window, moving back to 1.0 switches cleanly; 3rd monitor breaks latch.
+        assert_eq!(s.observe(1.0, t0 + Duration::from_secs(1)), (true, false));
+        assert_eq!(
+            s.observe(1.25, t0 + Duration::from_millis(1020)),
+            (false, false)
+        );
+        assert_eq!(
+            s.observe(1.5, t0 + Duration::from_millis(1100)),
+            (true, false)
+        );
+
+        // Initial launch without upfront compositor scale adopts first delivery.
+        let mut init = ScaleSync::new(1.0, false);
+        assert_eq!(init.observe(1.5, t0), (true, true));
+        assert_eq!(init.scale, 1.5);
+
+        // Wrong upfront guess (1.0) still adopts a real non-default scale (1.25) immediately.
+        let mut wrong_guess = ScaleSync::new(1.0, true);
+        assert_eq!(wrong_guess.observe(1.25, t0), (true, false));
+        assert_eq!(wrong_guess.scale, 1.25);
+
+        // Upfront 1.25 waits past Wayland's initial dummy 1.0 configure.
+        let mut hidpi_init = ScaleSync::new(1.25, true);
+        assert_eq!(hidpi_init.observe(1.0, t0), (false, false));
+        assert_eq!(hidpi_init.scale, 1.25);
+    }
 
     #[test]
     fn dpi_scaled_dock_maps_physical_pixels_1_to_1_at_100_percent() {
@@ -4469,5 +5144,85 @@ mod tests {
         let (list, idx) = discover_sibling_images(&b);
         assert_eq!(list, vec![a, b, c]);
         assert_eq!(idx, Some(1));
+    }
+
+    #[test]
+    fn ocr_selection_hits_extracts_and_highlights_across_lines() {
+        let lines = vec![
+            OcrLine {
+                text: "ABCD".to_string(),
+                rect: OcrRect {
+                    left: 10.0,
+                    top: 10.0,
+                    right: 50.0,
+                    bottom: 30.0,
+                },
+                char_spans: vec![(10.0, 20.0), (20.0, 30.0), (30.0, 40.0), (40.0, 50.0)],
+            },
+            OcrLine {
+                text: "EFGH".to_string(),
+                rect: OcrRect {
+                    left: 10.0,
+                    top: 40.0,
+                    right: 50.0,
+                    bottom: 60.0,
+                },
+                char_spans: vec![(10.0, 20.0), (20.0, 30.0), (30.0, 40.0), (40.0, 50.0)],
+            },
+        ];
+
+        assert_eq!(
+            hit_test_ocr_char(&lines, 25.0, 20.0, 2.0),
+            Some(OcrCharRef {
+                line_idx: 0,
+                char_idx: 1
+            })
+        );
+        assert_eq!(hit_test_ocr_char(&lines, 90.0, 20.0, 2.0), None);
+
+        // Reverse drag from line 1 char 1 back to line 0 char 2.
+        let sel = OcrTextSelection {
+            anchor: OcrCharRef {
+                line_idx: 1,
+                char_idx: 1,
+            },
+            focus: OcrCharRef {
+                line_idx: 0,
+                char_idx: 2,
+            },
+        };
+        assert_eq!(selected_ocr_text(&lines, &sel), "CD\nEF");
+        assert_eq!(
+            selected_line_rects(&lines, &sel),
+            vec![
+                OcrRect {
+                    left: 30.0,
+                    top: 10.0,
+                    right: 50.0,
+                    bottom: 30.0
+                },
+                OcrRect {
+                    left: 10.0,
+                    top: 40.0,
+                    right: 30.0,
+                    bottom: 60.0
+                },
+            ]
+        );
+        assert_eq!(
+            nearest_ocr_char_for_drag(&lines, 100.0, 80.0),
+            Some(OcrCharRef {
+                line_idx: 1,
+                char_idx: 3
+            })
+        );
+    }
+
+    #[test]
+    fn ghost_mode_drops_opaque_cards_and_preserves_custom_opacity() {
+        assert!((ghost_opacity_on_enter(1.0) - 0.45).abs() < 1e-5);
+        assert!((ghost_opacity_on_enter(0.9) - 0.45).abs() < 1e-5);
+        assert!((ghost_opacity_on_enter(0.6) - 0.6).abs() < 1e-5);
+        assert!((ghost_opacity_on_enter(0.05) - 0.20).abs() < 1e-5);
     }
 }

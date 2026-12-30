@@ -2448,6 +2448,8 @@ impl Render for StickyNoteView {
         };
         let icon_hover = t.ctl_hover();
         let toast = self.toast.clone();
+        let vp_h = f32::from(window.viewport_size().height);
+        let popover_max_h = (vp_h - f32::from(header_px(&t, WORKING_HEADER_H + 12.0))).max(72.0);
 
         // Keep the plain-text editor canvas at least as tall as the visible card body
         // so the line-number gutter and trailing row numbers span the full popup height.
@@ -3236,7 +3238,7 @@ impl Render for StickyNoteView {
                     .top(header_px(&t, WORKING_HEADER_H + 4.0))
                     .left(header_px(&t, 8.0))
                     .w(t.sp(256.0))
-                    .max_h(t.sp(312.0))
+                    .max_h(px(f32::from(t.sp(312.0)).min(popover_max_h)))
                     .rounded(px(ui_theme::R_TROUGH))
                     .bg(surface_alpha(pal.header_bg, 0.98))
                     .border_1()
@@ -3246,6 +3248,7 @@ impl Render for StickyNoteView {
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .id("sticky-switcher-list")
@@ -3472,208 +3475,227 @@ impl Render for StickyNoteView {
                     .top(header_px(&t, WORKING_HEADER_H + 4.0))
                     .right(header_px(&t, 8.0))
                     .w(t.sp(224.0))
-                    .py(px(4.0))
+                    .max_h(px(popover_max_h))
                     .rounded(px(ui_theme::R_TROUGH))
                     .bg(surface_alpha(pal.header_bg, 0.98))
                     .border_1()
                     .border_color(t.border_strong())
                     .shadow(t.float_shadows())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu_action_row(
-                        "sticky-act-rename",
-                        &t,
-                        "pencil.svg",
-                        "重命名便贴",
-                        Some("F2"),
-                        row_hover,
-                        cx.listener(move |this, _, window, cx| {
-                            this.actions_menu_open = false;
-                            this.start_rename_tab(active_idx, window, cx);
-                        }),
-                    ))
-                    .child(menu_action_row(
-                        "sticky-act-paste",
-                        &t,
-                        "paste.svg",
-                        "粘贴替换",
-                        Some("Ctrl+V"),
-                        row_hover,
-                        cx.listener(|this, _, window, cx| {
-                            this.actions_menu_open = false;
-                            this.paste_from_clipboard(window, cx);
-                        }),
-                    ))
-                    .child(menu_action_row(
-                        "sticky-act-append",
-                        &t,
-                        "paste.svg",
-                        "追加剪贴板",
-                        Some("Ctrl+Shift+V"),
-                        row_hover,
-                        cx.listener(|this, _, _, cx| {
-                            this.actions_menu_open = false;
-                            this.append_from_clipboard(cx);
-                        }),
-                    ))
-                    .child(menu_action_row(
-                        "sticky-act-hub",
-                        &t,
-                        "studio-home.svg",
-                        "打开舞台",
-                        None,
-                        row_hover,
-                        cx.listener(|this, _, _, cx| {
-                            this.actions_menu_open = false;
-                            if !crate::shell::open_or_focus_hub() {
-                                this.show_toast("打开舞台失败", true, cx);
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .when(has_content, |m| {
-                        m.child(menu_action_row(
-                            "sticky-act-detach",
-                            &t,
-                            "open-external.svg",
-                            "拆为独立浮卡",
-                            None,
-                            row_hover,
-                            cx.listener(|this, _, _, cx| {
-                                this.actions_menu_open = false;
-                                let content = this.source_editor.read(cx).content.clone();
-                                let is_tbl = this.is_table_mode();
-                                this.detach_tab_to_pin(content, is_tbl, cx);
-                            }),
-                        ))
-                        .child(menu_action_row(
-                            "sticky-act-card-img",
-                            &t,
-                            "edit-copy.svg",
-                            "复制卡片图片",
-                            Some(crate::shell::SHORTCUT_COPY_CARD_IMAGE),
-                            row_hover,
-                            cx.listener(|this, _, _, cx| {
-                                this.actions_menu_open = false;
-                                this.copy_as_card_image(cx);
-                            }),
-                        ))
-                        .when(is_table, |m| {
-                            m.child(menu_action_row(
-                                "sticky-act-copy-md",
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("sticky-actions-scroll")
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .py(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_action_row(
+                                "sticky-act-rename",
                                 &t,
-                                "table.svg",
-                                "复制 Markdown 表格",
+                                "pencil.svg",
+                                "重命名便贴",
+                                Some("F2"),
+                                row_hover,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.actions_menu_open = false;
+                                    this.start_rename_tab(active_idx, window, cx);
+                                }),
+                            ))
+                            .child(menu_action_row(
+                                "sticky-act-paste",
+                                &t,
+                                "paste.svg",
+                                "粘贴替换",
+                                Some("Ctrl+V"),
+                                row_hover,
+                                cx.listener(|this, _, window, cx| {
+                                    this.actions_menu_open = false;
+                                    this.paste_from_clipboard(window, cx);
+                                }),
+                            ))
+                            .child(menu_action_row(
+                                "sticky-act-append",
+                                &t,
+                                "paste.svg",
+                                "追加剪贴板",
+                                Some("Ctrl+Shift+V"),
+                                row_hover,
+                                cx.listener(|this, _, _, cx| {
+                                    this.actions_menu_open = false;
+                                    this.append_from_clipboard(cx);
+                                }),
+                            ))
+                            .child(menu_action_row(
+                                "sticky-act-hub",
+                                &t,
+                                "studio-home.svg",
+                                "打开舞台",
                                 None,
                                 row_hover,
                                 cx.listener(|this, _, _, cx| {
                                     this.actions_menu_open = false;
-                                    this.copy_markdown(cx);
+                                    if !crate::shell::open_or_focus_hub() {
+                                        this.show_toast("打开舞台失败", true, cx);
+                                    }
+                                    cx.notify();
                                 }),
                             ))
-                        })
-                        .child(menu_action_row(
-                            "sticky-act-annotate-img",
-                            &t,
-                            "capture-annotate.svg",
-                            "在图片卡中标注",
-                            None,
-                            row_hover,
-                            cx.listener(|this, _, _, cx| {
-                                this.actions_menu_open = false;
-                                this.annotate_as_image_card(cx);
-                            }),
-                        ))
-                        .child(menu_action_row(
-                            "sticky-act-qr",
-                            &t,
-                            "qr-code.svg",
-                            "生成二维码浮卡",
-                            Some(crate::shell::SHORTCUT_QR_CARD),
-                            row_hover,
-                            cx.listener(|this, _, _, cx| {
-                                this.actions_menu_open = false;
-                                this.open_qr_card(cx);
-                            }),
-                        ))
-                        .child(menu_action_row(
-                            "sticky-act-translate",
-                            &t,
-                            "translate.svg",
-                            "发送到识字翻译",
-                            None,
-                            row_hover,
-                            cx.listener(|this, _, _, cx| {
-                                this.actions_menu_open = false;
-                                this.send_to_translate_workbench(cx);
-                            }),
-                        ))
-                        .child(menu_action_row(
-                            "sticky-act-clear",
-                            &t,
-                            "trash.svg",
-                            "清空当前便贴",
-                            None,
-                            row_hover,
-                            cx.listener(|this, _, window, cx| {
-                                this.actions_menu_open = false;
-                                this.clear_current_tab(window, cx);
-                            }),
-                        ))
-                    })
-                    .child(
-                        div()
-                            .mt(t.sp(4.0))
-                            .pt(t.sp(8.0))
-                            .px(t.sp(8.0))
-                            .pb(t.sp(4.0))
-                            .border_t_1()
-                            .border_color(t.border_subtle())
-                            .flex()
-                            .flex_col()
-                            .gap(t.sp(4.0))
+                            .when(has_content, |m| {
+                                m.child(menu_action_row(
+                                    "sticky-act-detach",
+                                    &t,
+                                    "open-external.svg",
+                                    "拆为独立浮卡",
+                                    None,
+                                    row_hover,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.actions_menu_open = false;
+                                        let content = this.source_editor.read(cx).content.clone();
+                                        let is_tbl = this.is_table_mode();
+                                        this.detach_tab_to_pin(content, is_tbl, cx);
+                                    }),
+                                ))
+                                .child(menu_action_row(
+                                    "sticky-act-card-img",
+                                    &t,
+                                    "edit-copy.svg",
+                                    "复制卡片图片",
+                                    Some(crate::shell::SHORTCUT_COPY_CARD_IMAGE),
+                                    row_hover,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.actions_menu_open = false;
+                                        this.copy_as_card_image(cx);
+                                    }),
+                                ))
+                                .when(is_table, |m| {
+                                    m.child(menu_action_row(
+                                        "sticky-act-copy-md",
+                                        &t,
+                                        "table.svg",
+                                        "复制 Markdown 表格",
+                                        None,
+                                        row_hover,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.actions_menu_open = false;
+                                            this.copy_markdown(cx);
+                                        }),
+                                    ))
+                                })
+                                .child(menu_action_row(
+                                    "sticky-act-annotate-img",
+                                    &t,
+                                    "capture-annotate.svg",
+                                    "在图片卡中标注",
+                                    None,
+                                    row_hover,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.actions_menu_open = false;
+                                        this.annotate_as_image_card(cx);
+                                    }),
+                                ))
+                                .child(menu_action_row(
+                                    "sticky-act-qr",
+                                    &t,
+                                    "qr-code.svg",
+                                    "生成二维码浮卡",
+                                    Some(crate::shell::SHORTCUT_QR_CARD),
+                                    row_hover,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.actions_menu_open = false;
+                                        this.open_qr_card(cx);
+                                    }),
+                                ))
+                                .child(menu_action_row(
+                                    "sticky-act-translate",
+                                    &t,
+                                    "translate.svg",
+                                    "发送到识字翻译",
+                                    None,
+                                    row_hover,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.actions_menu_open = false;
+                                        this.send_to_translate_workbench(cx);
+                                    }),
+                                ))
+                                .child(menu_action_row(
+                                    "sticky-act-clear",
+                                    &t,
+                                    "trash.svg",
+                                    "清空当前便贴",
+                                    None,
+                                    row_hover,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.actions_menu_open = false;
+                                        this.clear_current_tab(window, cx);
+                                    }),
+                                ))
+                            })
                             .child(
                                 div()
-                                    .text_size(t.fs(11.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(ink_alpha(t.text_muted, opacity))
-                                    .child("快捷键速查"),
-                            )
-                            .children(
-                                [
-                                    ("Ctrl+T / W", "新建 / 关闭页签"),
-                                    ("Ctrl+1~9", "直达页签"),
-                                    ("Ctrl+Tab / Alt+[]", "切换页签"),
-                                    ("F2", "重命名页签"),
-                                    ("Ctrl+F", "页内搜索 / 筛选"),
-                                    ("Ctrl+A", "表格全选"),
-                                    ("Ctrl+Shift+V", "追加粘贴"),
-                                    ("Ctrl+Shift+C", "复制卡片图片"),
-                                    ("Ctrl+滚轮 / Alt+滚轮", "字号 / 不透明度"),
-                                ]
-                                .into_iter()
-                                .map(|(k, v)| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(t.sp(8.0))
-                                        .text_size(t.fs(11.0))
-                                        .child(
+                                    .mt(t.sp(4.0))
+                                    .pt(t.sp(8.0))
+                                    .px(t.sp(8.0))
+                                    .pb(t.sp(4.0))
+                                    .border_t_1()
+                                    .border_color(t.border_subtle())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(t.sp(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.fs(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(ink_alpha(t.text_muted, opacity))
+                                            .child("快捷键速查"),
+                                    )
+                                    .children(
+                                        [
+                                            ("Ctrl+T / W", "新建 / 关闭页签"),
+                                            ("Ctrl+1~9", "直达页签"),
+                                            ("Ctrl+Tab / Alt+[]", "切换页签"),
+                                            ("F2", "重命名页签"),
+                                            ("Ctrl+F", "页内搜索 / 筛选"),
+                                            ("Ctrl+A", "表格全选"),
+                                            ("Ctrl+Shift+V", "追加粘贴"),
+                                            ("Ctrl+Shift+C", "复制卡片图片"),
+                                            ("Ctrl+滚轮 / Alt+滚轮", "字号 / 不透明度"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(k, v)| {
                                             div()
-                                                .text_color(ink_alpha(t.text_muted, opacity))
-                                                .child(v),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(t.mono_font())
-                                                .text_size(t.fs(10.0))
-                                                .text_color(ink_alpha(t.text_secondary, opacity))
-                                                .child(k),
-                                        )
-                                }),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(t.sp(8.0))
+                                                .text_size(t.fs(11.0))
+                                                .child(
+                                                    div()
+                                                        .text_color(ink_alpha(
+                                                            t.text_muted,
+                                                            opacity,
+                                                        ))
+                                                        .child(v),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(t.mono_font())
+                                                        .text_size(t.fs(10.0))
+                                                        .text_color(ink_alpha(
+                                                            t.text_secondary,
+                                                            opacity,
+                                                        ))
+                                                        .child(k),
+                                                )
+                                        }),
+                                    ),
                             ),
                     ),
             )

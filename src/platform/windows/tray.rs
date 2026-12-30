@@ -184,25 +184,18 @@ pub fn run_tray(debug: bool) -> Result<()> {
 
     let menu = Menu::new();
     let item_capture = MenuItem::new("智能截图", true, None);
-    let item_record = MenuItem::new("区域录屏", true, None);
-    let item_longshot = MenuItem::new("滚动长图", true, None);
     let item_voice = MenuItem::new("语音速记", true, None);
-    let item_note = MenuItem::new("工作便贴", true, None);
     let item_pin = MenuItem::new("贴剪贴板", true, None);
-    let item_studio = MenuItem::new("打开工作台", true, None);
-    let item_settings = MenuItem::new("偏好设置", true, None);
+    let item_note = MenuItem::new("工作便贴", true, None);
+    let item_studio = MenuItem::new("打开舞台", true, None);
     let item_quit = MenuItem::new("退出", true, None);
 
     menu.append(&item_capture)?;
-    menu.append(&item_record)?;
-    menu.append(&item_longshot)?;
-    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_voice)?;
-    menu.append(&item_note)?;
     menu.append(&item_pin)?;
+    menu.append(&item_note)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_studio)?;
-    menu.append(&item_settings)?;
     menu.append(&item_quit)?;
 
     let _tray = TrayIconBuilder::new()
@@ -249,20 +242,14 @@ pub fn run_tray(debug: bool) -> Result<()> {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == item_capture.id() {
                 spawn_action("capture");
-            } else if ev.id == item_record.id() {
-                spawn_action("record");
-            } else if ev.id == item_longshot.id() {
-                spawn_action("longshot");
             } else if ev.id == item_voice.id() {
                 spawn_action("voice");
-            } else if ev.id == item_note.id() {
-                spawn_action("note");
             } else if ev.id == item_pin.id() {
                 spawn_action("pin");
+            } else if ev.id == item_note.id() {
+                spawn_action("note");
             } else if ev.id == item_studio.id() {
                 spawn_action("studio");
-            } else if ev.id == item_settings.id() {
-                spawn_action("settings");
             } else if ev.id == item_quit.id() {
                 crate::hub::quit_running_windows();
                 return Ok(());

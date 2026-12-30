@@ -540,9 +540,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--format", "mp4"]));
         assert!(args.windows(2).any(|w| w == ["--quality", "high"]));
         assert!(args.windows(2).any(|w| w == ["--poster", "/tmp/out.png"]));
-        assert!(args.contains(&"--no-cursor".to_string()));
-        assert!(args.contains(&"--hw".to_string()));
-        assert!(!args.contains(&"--audio".to_string()));
+        assert!(args.iter().any(|i| i == "--no-cursor"));
+        assert!(args.iter().any(|i| i == "--hw"));
+        assert!(!args.iter().any(|i| i == "--audio"));
         assert!(args.windows(2).any(|w| w == ["--ox", "-2560"]));
     }
 }

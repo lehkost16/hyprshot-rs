@@ -22,6 +22,9 @@ pub enum EditorInput {
     Document(ImageDocument),
 }
 
+/// Optional callback returning the active monitor's exact logical `(width, height)`.
+pub type MonitorSizeQuery = std::sync::Arc<dyn Fn() -> Option<(f32, f32)> + Send + Sync>;
+
 pub struct EditorOptions {
     pub preferences: EditorPreferences,
     pub tool_state: EditorToolState,
@@ -33,6 +36,7 @@ pub struct EditorOptions {
     pub start_pinned: bool,
     pub display_scale: Option<f32>,
     pub screen_size: Option<(f32, f32)>,
+    pub query_screen_size: Option<MonitorSizeQuery>,
     pub initial_physical_pos: Option<(i32, i32)>,
     pub initial_monitor_logical_origin: Option<(f32, f32)>,
     pub animated_gif_bytes: Option<Vec<u8>>,
@@ -86,9 +90,9 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
         .display_scale
         .is_some_and(|s| s.is_finite() && s > 0.25);
     let display_scale = crate::shell::sanitize_display_scale(options.display_scale);
-    // At 100% zoom, 1 image pixel maps to 1 physical screen pixel (logical = physical / scale).
+    // At 100% zoom, 1 image pixel maps to 1 physical pixel on the source monitor (`logical = round(physical / source_scale)`).
     let (logical_img_w, logical_img_h) =
-        crate::shell::logical_image_size(raw_image.width(), raw_image.height(), display_scale);
+        crate::shell::logical_image_size(raw_image.width(), raw_image.height(), 1.0, display_scale);
 
     let final_tool_state = Arc::new(Mutex::new(options.tool_state.clone()));
     let result_state = final_tool_state.clone();
@@ -115,8 +119,15 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
             })
             .unwrap_or((1920.0, 1080.0));
 
-        let (fitted_w, fitted_h, fit_scale) =
+        let (_, _, fit_scale) =
             fit_image_to_screen(logical_img_w, logical_img_h, screen_size.0, screen_size.1);
+        // Recompute from source pixels so initial window bounds match `EditorView::current_dock()` without double rounding.
+        let (fitted_w, fitted_h) = crate::shell::logical_image_size(
+            raw_image.width(),
+            raw_image.height(),
+            fit_scale,
+            display_scale,
+        );
         // Match EditorView defaulting to drag/move mode until the user picks an annotation tool.
         let initial_tool = None;
         let initial_sec_w = secondary_toolbar_width_for_tool(initial_tool);
@@ -156,6 +167,7 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
         );
 
         let final_tool_state_ref = final_tool_state.clone();
+        let query_screen_size = options.query_screen_size;
         let _ = cx.open_window(
             WindowOptions {
                 display_id,
@@ -207,6 +219,9 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
                         Some(final_tool_state_ref),
                     );
                     view.set_screen_size(screen_size);
+                    if let Some(query) = query_screen_size {
+                        view.set_screen_size_query(query);
+                    }
                     if let Some(siblings) = explicit_siblings {
                         view.set_initial_siblings(siblings);
                     }
@@ -216,6 +231,7 @@ pub fn run(input: EditorInput, options: EditorOptions) -> Result<EditorToolState
                     if let Some(anim) = initial_animated {
                         view.set_initial_animated(anim);
                     }
+                    view.observe_window_scale(window, cx);
                     view
                 })
             },

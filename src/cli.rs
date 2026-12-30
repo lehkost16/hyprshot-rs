@@ -1,3 +1,5 @@
+#![allow(clippy::large_unopt_stack_frames)]
+
 use chrono::{DateTime, Local};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;

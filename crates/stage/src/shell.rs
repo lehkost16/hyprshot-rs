@@ -65,10 +65,17 @@ pub fn sanitize_display_scale(scale: Option<f32>) -> f32 {
     scale.filter(|s| s.is_finite() && *s > 0.25).unwrap_or(1.0)
 }
 
-/// Maps physical image pixels to logical points so 100% zoom stays strictly 1:1 physical pixel.
-pub fn logical_image_size(phys_w: u32, phys_h: u32, display_scale: f32) -> (f32, f32) {
-    let s = sanitize_display_scale(Some(display_scale));
-    ((phys_w as f32 / s).max(1.0), (phys_h as f32 / s).max(1.0))
+pub fn logical_scale_for_display(zoom: f32, display_scale: f32) -> f32 {
+    zoom / sanitize_display_scale(Some(display_scale))
+}
+
+/// Maps physical image pixels to rounded logical surface points (`zoom = 1.0` => 1:1 on `display_scale`).
+pub fn logical_image_size(phys_w: u32, phys_h: u32, zoom: f32, display_scale: f32) -> (f32, f32) {
+    let eff = logical_scale_for_display(zoom, display_scale);
+    (
+        (phys_w as f32 * eff).round().max(1.0),
+        (phys_h as f32 * eff).round().max(1.0),
+    )
 }
 
 pub fn begin_card_image_drag(window: &Window, image: &RgbaImage) -> Option<PathBuf> {
@@ -298,10 +305,12 @@ mod tests {
             (1.5, 1280.0, 720.0),
             (2.0, 960.0, 540.0),
         ] {
-            let (lw, lh) = logical_image_size(1920, 1080, scale);
-            assert!((lw - expected_w).abs() < 1e-3);
-            assert!((lh - expected_h).abs() < 1e-3);
+            let (lw, lh) = logical_image_size(1920, 1080, 1.0, scale);
+            assert_eq!((lw, lh), (expected_w, expected_h));
         }
+        assert_eq!(logical_image_size(2002, 650, 1.0, 1.25), (1602.0, 520.0));
+        assert_eq!(logical_image_size(500, 375, 1.0, 1.25), (400.0, 300.0));
+        assert_eq!(logical_scale_for_display(1.0, f32::NAN), 1.0);
     }
 
     #[test]

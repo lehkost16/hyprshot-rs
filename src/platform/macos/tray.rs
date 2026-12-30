@@ -134,25 +134,18 @@ pub fn run_tray(debug: bool) -> Result<()> {
 
     let menu = Menu::new();
     let item_capture = MenuItem::new("智能截图", true, None);
-    let item_record = MenuItem::new("区域录屏", true, None);
-    let item_longshot = MenuItem::new("滚动长图", true, None);
     let item_voice = MenuItem::new("语音速记", true, None);
-    let item_note = MenuItem::new("工作便贴", true, None);
     let item_pin = MenuItem::new("贴剪贴板", true, None);
-    let item_studio = MenuItem::new("打开工作台", true, None);
-    let item_settings = MenuItem::new("偏好设置", true, None);
+    let item_note = MenuItem::new("工作便贴", true, None);
+    let item_studio = MenuItem::new("打开舞台", true, None);
     let item_quit = MenuItem::new("退出", true, None);
 
     menu.append(&item_capture)?;
-    menu.append(&item_record)?;
-    menu.append(&item_longshot)?;
-    menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_voice)?;
-    menu.append(&item_note)?;
     menu.append(&item_pin)?;
+    menu.append(&item_note)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_studio)?;
-    menu.append(&item_settings)?;
     menu.append(&item_quit)?;
 
     let _tray = TrayIconBuilder::new()
@@ -177,31 +170,22 @@ pub fn run_tray(debug: bool) -> Result<()> {
         .and_then(|m| register_hotkey(m, &config.hotkeys.ocr));
 
     let id_capture = item_capture.id().clone();
-    let id_record = item_record.id().clone();
-    let id_longshot = item_longshot.id().clone();
     let id_voice = item_voice.id().clone();
-    let id_note = item_note.id().clone();
     let id_pin = item_pin.id().clone();
+    let id_note = item_note.id().clone();
     let id_studio = item_studio.id().clone();
-    let id_settings = item_settings.id().clone();
     let id_quit = item_quit.id().clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev| {
         if ev.id == id_capture {
             spawn_action("capture");
-        } else if ev.id == id_record {
-            spawn_action("record");
-        } else if ev.id == id_longshot {
-            spawn_action("longshot");
         } else if ev.id == id_voice {
             spawn_action("voice");
-        } else if ev.id == id_note {
-            spawn_action("note");
         } else if ev.id == id_pin {
             spawn_action("pin");
+        } else if ev.id == id_note {
+            spawn_action("note");
         } else if ev.id == id_studio {
             spawn_action("studio");
-        } else if ev.id == id_settings {
-            spawn_action("settings");
         } else if ev.id == id_quit {
             crate::hub::quit_running_windows();
             if let Some(mtm) = MainThreadMarker::new() {

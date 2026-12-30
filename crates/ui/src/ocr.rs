@@ -448,6 +448,40 @@ const OCR_EDGE_PAD: u32 = 16;
 const OCR_DET_BOX_BORDER: u32 = 5;
 const OCR_DET_MAX_SIDE_LEN: u32 = 1280;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl OcrRect {
+    pub fn width(&self) -> f32 {
+        (self.right - self.left).max(0.0)
+    }
+
+    pub fn height(&self) -> f32 {
+        (self.bottom - self.top).max(0.0)
+    }
+
+    pub fn contains(&self, x: f32, y: f32, margin: f32) -> bool {
+        x >= self.left - margin
+            && x <= self.right + margin
+            && y >= self.top - margin
+            && y <= self.bottom + margin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLine {
+    pub text: String,
+    pub rect: OcrRect,
+    /// Approximate per-character `(left, right)` bounds in original image pixels.
+    /// shortcut: proportional width weighting instead of CTC peak alignment; upgrade via RecModel::run_raw when exact glyph alignment is needed.
+    pub char_spans: Vec<(f32, f32)>,
+}
+
 #[derive(Debug, Clone)]
 struct OcrSpan {
     text: String,
@@ -459,26 +493,72 @@ struct OcrSpan {
 }
 
 impl OcrSpan {
-    fn from_ocr_result(item: OcrResult_, box_border: u32) -> Option<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn unpad_rect(
+        raw_left: f32,
+        raw_top: f32,
+        raw_w: f32,
+        raw_h: f32,
+        box_border: u32,
+        edge_pad: u32,
+        image_width: u32,
+        image_height: u32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        if image_width == 0 || image_height == 0 {
+            return None;
+        }
+        let raw_w = raw_w.max(1.0);
+        let raw_h = raw_h.max(1.0);
+        // Undo DetModel::detect_expanded border so tight line spacing doesn't falsely overlap.
+        let inset_x = (box_border as f32).min(((raw_w - 2.0) * 0.4).max(0.0));
+        let inset_y = (box_border as f32).min(((raw_h - 2.0) * 0.4).max(0.0));
+        let pad = edge_pad as f32;
+        let max_x = image_width as f32;
+        let max_y = image_height as f32;
+        let left = (raw_left + inset_x - pad).clamp(0.0, max_x);
+        let top = (raw_top + inset_y - pad).clamp(0.0, max_y);
+        let right = (raw_left + raw_w - inset_x - pad).clamp(0.0, max_x);
+        let bottom = (raw_top + raw_h - inset_y - pad).clamp(0.0, max_y);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some((
+            left,
+            top,
+            right.max(left + 1.0).min(max_x),
+            bottom.max(top + 1.0).min(max_y),
+        ))
+    }
+
+    fn from_ocr_result(
+        item: OcrResult_,
+        box_border: u32,
+        edge_pad: u32,
+        image_width: u32,
+        image_height: u32,
+    ) -> Option<Self> {
         let text = item.text.trim();
         if text.is_empty() {
             return None;
         }
         let rect = item.bbox.rect;
-        let raw_left = rect.left() as f32;
-        let raw_top = rect.top() as f32;
-        let raw_w = rect.width().max(1) as f32;
-        let raw_h = rect.height().max(1) as f32;
-        // Undo DetModel::detect_expanded border so tight line spacing doesn't falsely overlap.
-        let inset_x = (box_border as f32).min(((raw_w - 2.0) * 0.4).max(0.0));
-        let inset_y = (box_border as f32).min(((raw_h - 2.0) * 0.4).max(0.0));
+        let (left, top, right, bottom) = Self::unpad_rect(
+            rect.left() as f32,
+            rect.top() as f32,
+            rect.width().max(1) as f32,
+            rect.height().max(1) as f32,
+            box_border,
+            edge_pad,
+            image_width,
+            image_height,
+        )?;
         Some(Self {
             text: text.to_string(),
             confidence: item.confidence,
-            left: raw_left + inset_x,
-            top: raw_top + inset_y,
-            right: (raw_left + raw_w - inset_x).max(raw_left + inset_x + 1.0),
-            bottom: (raw_top + raw_h - inset_y).max(raw_top + inset_y + 1.0),
+            left,
+            top,
+            right,
+            bottom,
         })
     }
 
@@ -676,7 +756,63 @@ fn should_insert_space_between(prev: &OcrSpan, next: &OcrSpan) -> bool {
     true
 }
 
-fn merge_ocr_spans_into_lines(spans: Vec<OcrSpan>) -> Vec<String> {
+fn char_width_weight(ch: char) -> f32 {
+    if is_cjk_or_fullwidth(ch) {
+        1.0
+    } else if ch.is_whitespace() {
+        0.32
+    } else if matches!(
+        ch,
+        'i' | 'l'
+            | 'I'
+            | '1'
+            | '.'
+            | ','
+            | ':'
+            | ';'
+            | '!'
+            | '|'
+            | '\''
+            | '`'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '-'
+            | '/'
+    ) {
+        0.38
+    } else if matches!(ch, 'm' | 'w' | 'M' | 'W' | '@' | '%' | '#' | '&') {
+        0.78
+    } else if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+        0.62
+    } else {
+        0.54
+    }
+}
+
+fn estimate_char_spans(text: &str, left: f32, right: f32) -> Vec<(f32, f32)> {
+    let weights: Vec<f32> = text.chars().map(char_width_weight).collect();
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    let total: f32 = weights.iter().sum::<f32>().max(f32::EPSILON);
+    let width = (right - left).max(0.0);
+    let mut cursor = left;
+    let mut spans = Vec::with_capacity(weights.len());
+    for (idx, w) in weights.iter().enumerate() {
+        let next = if idx + 1 == weights.len() {
+            right
+        } else {
+            cursor + width * (*w / total)
+        };
+        spans.push((cursor, next.max(cursor)));
+        cursor = next;
+    }
+    spans
+}
+
+fn merge_ocr_spans_into_lines_with_coords(spans: Vec<OcrSpan>) -> Vec<OcrLine> {
     let mut spans = dedupe_overlapping_spans(spans);
     if spans.is_empty() {
         return Vec::new();
@@ -741,23 +877,53 @@ fn merge_ocr_spans_into_lines(spans: Vec<OcrSpan>) -> Vec<String> {
     grouped
         .into_iter()
         .map(|line| {
-            let mut merged = String::new();
+            let mut text = String::new();
+            let mut char_spans = Vec::new();
+            let mut left = f32::INFINITY;
+            let mut top = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
             for (idx, span) in line.iter().enumerate() {
                 if idx > 0 && should_insert_space_between(&line[idx - 1], span) {
-                    merged.push(' ');
+                    text.push(' ');
+                    let gap_l = line[idx - 1].right.min(span.left);
+                    let gap_r = line[idx - 1].right.max(span.left);
+                    char_spans.push((gap_l, gap_r));
                 }
-                merged.push_str(&span.text);
+                text.push_str(&span.text);
+                char_spans.extend(estimate_char_spans(&span.text, span.left, span.right));
+                left = left.min(span.left);
+                top = top.min(span.top);
+                right = right.max(span.right);
+                bottom = bottom.max(span.bottom);
             }
-            merged
+            OcrLine {
+                text,
+                rect: OcrRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                char_spans,
+            }
         })
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.text.is_empty())
         .collect()
 }
 
-pub fn recognize_image_with_prefs(
+#[cfg(test)]
+fn merge_ocr_spans_into_lines(spans: Vec<OcrSpan>) -> Vec<String> {
+    merge_ocr_spans_into_lines_with_coords(spans)
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
+}
+
+pub fn recognize_lines_with_prefs(
     image: &RgbaImage,
     prefs: &OcrPreferences,
-) -> Result<Vec<String>> {
+) -> Result<Vec<OcrLine>> {
     if image.width() == 0 || image.height() == 0 {
         return Ok(Vec::new());
     }
@@ -784,9 +950,27 @@ pub fn recognize_image_with_prefs(
 
     let spans: Vec<OcrSpan> = results
         .into_iter()
-        .filter_map(|item| OcrSpan::from_ocr_result(item, OCR_DET_BOX_BORDER))
+        .filter_map(|item| {
+            OcrSpan::from_ocr_result(
+                item,
+                OCR_DET_BOX_BORDER,
+                OCR_EDGE_PAD,
+                image.width(),
+                image.height(),
+            )
+        })
         .collect();
-    Ok(merge_ocr_spans_into_lines(spans))
+    Ok(merge_ocr_spans_into_lines_with_coords(spans))
+}
+
+pub fn recognize_image_with_prefs(
+    image: &RgbaImage,
+    prefs: &OcrPreferences,
+) -> Result<Vec<String>> {
+    Ok(recognize_lines_with_prefs(image, prefs)?
+        .into_iter()
+        .map(|line| line.text)
+        .collect())
 }
 
 pub fn recognize_image(image: &RgbaImage) -> Result<Vec<String>> {
@@ -1396,6 +1580,38 @@ mod tests {
             },
         ]);
         assert_eq!(deduped, vec!["Slate"]);
+    }
+
+    #[test]
+    fn ocr_coords_undo_padding_and_align_inserted_space_spans() {
+        let rect = OcrSpan::unpad_rect(11.0, 11.0, 110.0, 34.0, 5, 16, 120, 40).unwrap();
+        assert_eq!(rect, (0.0, 0.0, 100.0, 24.0));
+        assert!(OcrSpan::unpad_rect(0.0, 0.0, 10.0, 10.0, 0, 16, 120, 40).is_none());
+
+        let lines = merge_ocr_spans_into_lines_with_coords(vec![
+            OcrSpan {
+                text: "AB".to_string(),
+                confidence: 0.99,
+                left: 10.0,
+                top: 20.0,
+                right: 30.0,
+                bottom: 40.0,
+            },
+            OcrSpan {
+                text: "CD".to_string(),
+                confidence: 0.99,
+                left: 80.0,
+                top: 20.0,
+                right: 100.0,
+                bottom: 40.0,
+            },
+        ]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "AB CD");
+        assert_eq!(lines[0].char_spans.len(), 5);
+        assert_eq!(lines[0].char_spans[2], (30.0, 80.0));
+        assert_eq!(lines[0].rect.left, 10.0);
+        assert_eq!(lines[0].rect.right, 100.0);
     }
 
     #[test]

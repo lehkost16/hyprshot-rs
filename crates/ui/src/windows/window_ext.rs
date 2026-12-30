@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, PostMessageW,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_SHOWWINDOW,
     SetWindowLongPtrW, SetWindowPos, WM_MOUSEMOVE, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -181,17 +181,48 @@ pub fn position_floating_window_physical(window: &Window, x: i32, y: i32, w: i32
     }
 }
 
-/// Toggles Win32 click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) on floating overlays/pins.
+fn compute_click_through_exstyle(ex: isize, ignore: bool, pin_topmost: bool) -> isize {
+    let layered = WS_EX_LAYERED as isize;
+    let transparent = WS_EX_TRANSPARENT as isize;
+    let topmost = WS_EX_TOPMOST as isize;
+    let mut next = if ignore {
+        ex | layered | transparent
+    } else {
+        // Keep WS_EX_LAYERED so DWM/GPUI transparent surfaces do not drop composition or Z-order.
+        (ex | layered) & !transparent
+    };
+    if pin_topmost {
+        next |= topmost;
+    }
+    next
+}
+
+fn apply_click_through_style(hwnd: HWND, ignore: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = compute_click_through_exstyle(ex, ignore, true);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+        // Always re-assert HWND_TOPMOST after exstyle changes so click-through pins never sink.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Toggles Win32 click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) while keeping floating pins topmost.
 pub fn set_click_through(window: &Window, ignore: bool) {
     let Some(hwnd) = hwnd_from(window) else {
         return;
     };
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
-        let next = if ignore { ex | mask } else { ex & !mask };
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-    }
+    apply_click_through_style(hwnd, ignore);
 }
 
 #[derive(Clone)]
@@ -236,19 +267,7 @@ fn cursor_client_logical(hwnd: HWND) -> Option<(POINT, f32, f32)> {
 }
 
 fn apply_transparent_flag(hwnd: HWND, pass_through: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let layered = WS_EX_LAYERED as isize;
-        let transparent = WS_EX_TRANSPARENT as isize;
-        let next = if pass_through {
-            ex | layered | transparent
-        } else {
-            (ex | layered) & !transparent
-        };
-        if next != ex {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        }
-    }
+    apply_click_through_style(hwnd, pass_through);
 }
 
 fn spawn_input_region_watcher() {
@@ -363,7 +382,10 @@ pub fn set_input_region(window: &Window, rects: Option<&[Bounds<Pixels>]>) {
 
 #[cfg(test)]
 mod tests {
-    use super::point_in_any_rect;
+    use super::{compute_click_through_exstyle, point_in_any_rect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
 
     #[test]
     fn input_region_hit_test_matches_unlock_badge_and_passes_rest_through() {
@@ -372,5 +394,19 @@ mod tests {
         assert!(point_in_any_rect(363.5, 8.0, &rects));
         assert!(!point_in_any_rect(200.0, 150.0, &rects));
         assert!(!point_in_any_rect(10.0, 10.0, &rects));
+    }
+
+    #[test]
+    fn click_through_exstyle_always_keeps_topmost_and_layered() {
+        let base = WS_EX_TOOLWINDOW as isize;
+        let enabled = compute_click_through_exstyle(base, true, true);
+        assert_ne!(enabled & (WS_EX_TRANSPARENT as isize), 0);
+        assert_ne!(enabled & (WS_EX_LAYERED as isize), 0);
+        assert_ne!(enabled & (WS_EX_TOPMOST as isize), 0);
+
+        let disabled = compute_click_through_exstyle(enabled, false, true);
+        assert_eq!(disabled & (WS_EX_TRANSPARENT as isize), 0);
+        assert_ne!(disabled & (WS_EX_LAYERED as isize), 0);
+        assert_ne!(disabled & (WS_EX_TOPMOST as isize), 0);
     }
 }

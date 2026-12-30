@@ -18,42 +18,15 @@ use crate::capture::session::{self, SessionLock};
 
 const ID_CAPTURE: i32 = 1;
 const ID_PIN: i32 = 2;
-const ID_RECORD: i32 = 3;
-const ID_LONGSHOT: i32 = 4;
 const ID_SEP_1: i32 = 5;
 const ID_STUDIO: i32 = 7;
-const ID_SETTINGS: i32 = 8;
-const ID_SEP_2: i32 = 9;
 const ID_QUIT: i32 = 10;
-const ID_COLOR: i32 = 11;
-const ID_OCR: i32 = 12;
-const ID_SCAN: i32 = 13;
 const ID_NOTE: i32 = 15;
-const ID_NOTE_APPEND: i32 = 16;
-const ID_NOTE_EMPTY: i32 = 17;
 const ID_VOICE: i32 = 19;
 
 fn root_menu_ids() -> &'static [i32] {
     &[
-        // 舞台
-        ID_PIN,
-        ID_NOTE,
-        ID_NOTE_APPEND,
-        ID_NOTE_EMPTY,
-        ID_SEP_1,
-        // 采集与工具
-        ID_CAPTURE,
-        ID_RECORD,
-        ID_LONGSHOT,
-        ID_VOICE,
-        ID_COLOR,
-        ID_OCR,
-        ID_SCAN,
-        ID_SEP_2,
-        // 中枢
-        ID_STUDIO,
-        ID_SETTINGS,
-        ID_QUIT,
+        ID_CAPTURE, ID_VOICE, ID_PIN, ID_NOTE, ID_SEP_1, ID_STUDIO, ID_QUIT,
     ]
 }
 
@@ -442,7 +415,7 @@ fn menu_item_props(id: i32) -> HashMap<String, OwnedValue> {
             map.insert("children-display".into(), owned_str("submenu"));
         }
         ID_PIN => {
-            map.insert("label".into(), owned_str("贴剪贴板浮卡"));
+            map.insert("label".into(), owned_str("贴剪贴板"));
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
@@ -451,44 +424,8 @@ fn menu_item_props(id: i32) -> HashMap<String, OwnedValue> {
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
-        ID_NOTE_APPEND => {
-            map.insert("label".into(), owned_str("追加剪贴板到便贴"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_NOTE_EMPTY => {
-            map.insert("label".into(), owned_str("新建空白便贴"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
         ID_CAPTURE => {
             map.insert("label".into(), owned_str("智能截图"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_RECORD => {
-            let active = session::has_live_session("record.json");
-            map.insert(
-                "label".into(),
-                owned_str(if active {
-                    "停止录屏"
-                } else {
-                    "区域录屏"
-                }),
-            );
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_LONGSHOT => {
-            let active = session::has_live_session("longshot.json");
-            map.insert(
-                "label".into(),
-                owned_str(if active {
-                    "停止长图"
-                } else {
-                    "滚动长图"
-                }),
-            );
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
@@ -505,37 +442,17 @@ fn menu_item_props(id: i32) -> HashMap<String, OwnedValue> {
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
-        ID_COLOR => {
-            map.insert("label".into(), owned_str("屏幕取色"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_OCR => {
-            map.insert("label".into(), owned_str("识字翻译"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_SCAN => {
-            map.insert("label".into(), owned_str("扫码识别"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_SEP_1 | ID_SEP_2 => {
+        ID_SEP_1 => {
             map.insert("type".into(), owned_str("separator"));
             map.insert("visible".into(), owned_bool(true));
         }
         ID_STUDIO => {
-            map.insert("label".into(), owned_str("打开 Slate 舞台"));
-            map.insert("enabled".into(), owned_bool(true));
-            map.insert("visible".into(), owned_bool(true));
-        }
-        ID_SETTINGS => {
-            map.insert("label".into(), owned_str("偏好设置"));
+            map.insert("label".into(), owned_str("打开舞台"));
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
         ID_QUIT => {
-            map.insert("label".into(), owned_str("退出托盘"));
+            map.insert("label".into(), owned_str("退出"));
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
@@ -615,19 +532,11 @@ impl DBusMenu {
             return;
         }
         match id {
+            ID_CAPTURE => spawn_action(&["capture"]),
+            ID_VOICE => spawn_action(&["voice"]),
             ID_PIN => spawn_action(&["pin"]),
             ID_NOTE => spawn_action(&["note"]),
-            ID_NOTE_APPEND => spawn_action(&["note", "--append"]),
-            ID_NOTE_EMPTY => spawn_action(&["note", "--empty"]),
-            ID_CAPTURE => spawn_action(&["capture"]),
-            ID_RECORD => spawn_action(&["record"]),
-            ID_LONGSHOT => spawn_action(&["longshot"]),
-            ID_VOICE => spawn_action(&["voice"]),
-            ID_COLOR => spawn_action(&["color"]),
-            ID_OCR => spawn_action(&["ocr"]),
-            ID_SCAN => spawn_action(&["scan"]),
             ID_STUDIO => spawn_action(&["studio"]),
-            ID_SETTINGS => spawn_action(&["settings"]),
             ID_QUIT => {
                 let (lock, cvar) = &*self.quit;
                 let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -748,22 +657,7 @@ mod tests {
         assert_eq!(
             ids,
             &[
-                ID_PIN,
-                ID_NOTE,
-                ID_NOTE_APPEND,
-                ID_NOTE_EMPTY,
-                ID_SEP_1,
-                ID_CAPTURE,
-                ID_RECORD,
-                ID_LONGSHOT,
-                ID_VOICE,
-                ID_COLOR,
-                ID_OCR,
-                ID_SCAN,
-                ID_SEP_2,
-                ID_STUDIO,
-                ID_SETTINGS,
-                ID_QUIT,
+                ID_CAPTURE, ID_VOICE, ID_PIN, ID_NOTE, ID_SEP_1, ID_STUDIO, ID_QUIT,
             ]
         );
         let label_of = |id: i32| -> String {
@@ -773,18 +667,12 @@ mod tests {
                 .and_then(|v| String::try_from(v.clone()).ok())
                 .unwrap_or_default()
         };
-        assert_eq!(label_of(ID_PIN), "贴剪贴板浮卡");
-        assert_eq!(label_of(ID_NOTE), "工作便贴");
-        assert_eq!(label_of(ID_NOTE_APPEND), "追加剪贴板到便贴");
-        assert_eq!(label_of(ID_NOTE_EMPTY), "新建空白便贴");
         assert_eq!(label_of(ID_CAPTURE), "智能截图");
         assert_eq!(label_of(ID_VOICE), "语音速记");
-        assert_eq!(label_of(ID_COLOR), "屏幕取色");
-        assert_eq!(label_of(ID_OCR), "识字翻译");
-        assert_eq!(label_of(ID_SCAN), "扫码识别");
-        assert_eq!(label_of(ID_STUDIO), "打开 Slate 舞台");
-        assert_eq!(label_of(ID_SETTINGS), "偏好设置");
-        assert_eq!(label_of(ID_QUIT), "退出托盘");
+        assert_eq!(label_of(ID_PIN), "贴剪贴板");
+        assert_eq!(label_of(ID_NOTE), "工作便贴");
+        assert_eq!(label_of(ID_STUDIO), "打开舞台");
+        assert_eq!(label_of(ID_QUIT), "退出");
     }
 
     #[test]

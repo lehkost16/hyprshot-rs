@@ -75,8 +75,6 @@ impl HubView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = &self.theme;
-        let recording = self.status.recording_active;
-        let longshot = self.status.longshot_active;
         let voice_active = self.status.voice_active;
         let timer_secs = self.config.self_timer_seconds;
         let timer_text = self_timer_label(timer_secs);
@@ -159,270 +157,125 @@ impl HubView {
                             .flex()
                             .flex_col()
                             .gap(t.sp(20.0))
-                            // Band 1: Full-Width Balanced Quick-Stage Strip (5 Equal Primary Actions + Utility/Timer Row)
+                            // Band 1: Unified Quick-Stage Launch Strip (4 Core Actions + Inline Delay)
                             .child(
                                 div()
                                     .w_full()
                                     .flex()
-                                    .flex_col()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
                                     .gap(t.sp(8.0))
-                                    // Row 1: 5 Equal Full-Width Stage Actions spanning edge-to-edge
                                     .child(
                                         div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(t.sp(8.0))
-                                            .child(
-                                                studio_button(
-                                                    "stage-quick-capture",
-                                                    t,
-                                                    if timer_secs == 0 {
-                                                        "智能截图".to_string()
-                                                    } else {
-                                                        format!("{timer_text} 截图")
-                                                    },
-                                                    Some("capture-area.svg"),
-                                                    Some("S"),
-                                                    ButtonVariant::Primary,
-                                                    ButtonSize::Lg,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        let act = if timer_secs == 0 {
-                                                            HubAction::SmartCapture
-                                                        } else {
-                                                            HubAction::SmartCaptureDelayed(
-                                                                timer_secs,
-                                                            )
-                                                        };
-                                                        this.dispatch_action(act, window, cx);
-                                                    }),
-                                                )
-                                                .flex_1()
-                                                .min_w_0(),
-                                            )
-                                            .child(
-                                                studio_button(
-                                                    "stage-quick-record",
-                                                    t,
-                                                    if recording {
-                                                        "停止录屏"
-                                                    } else {
-                                                        "录屏"
-                                                    },
-                                                    Some(if recording {
-                                                        "stop.svg"
-                                                    } else {
-                                                        "capture-record.svg"
-                                                    }),
-                                                    Some("R"),
-                                                    if recording {
-                                                        ButtonVariant::Danger
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    ButtonSize::Lg,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::Record,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .when(!recording, |d| {
-                                                    d.child(status_dot(t.danger, 6.0))
-                                                })
-                                                .flex_1()
-                                                .min_w_0(),
-                                            )
-                                            .child(
-                                                studio_button(
-                                                    "stage-quick-longshot",
-                                                    t,
-                                                    if longshot {
-                                                        "停止长图"
-                                                    } else {
-                                                        "长截图"
-                                                    },
-                                                    Some(if longshot {
-                                                        "stop.svg"
-                                                    } else {
-                                                        "capture-longshot.svg"
-                                                    }),
-                                                    Some("L"),
-                                                    if longshot {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    ButtonSize::Lg,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::Longshot,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .when(!longshot, |d| {
-                                                    d.child(status_dot(t.teal, 6.0))
-                                                })
-                                                .flex_1()
-                                                .min_w_0(),
-                                            )
-                                            .child(
-                                                studio_button(
-                                                    "stage-quick-note",
-                                                    t,
-                                                    "工作便贴",
-                                                    Some("sticky.svg"),
-                                                    Some("N"),
-                                                    ButtonVariant::Secondary,
-                                                    ButtonSize::Lg,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::StickyNote,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .flex_1()
-                                                .min_w_0(),
-                                            )
-                                            .child(
-                                                studio_button(
-                                                    "stage-quick-pin",
-                                                    t,
-                                                    "贴剪贴板",
-                                                    Some("paste.svg"),
-                                                    Some("P"),
-                                                    ButtonVariant::Secondary,
-                                                    ButtonSize::Lg,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::PinClipboard,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .flex_1()
-                                                .min_w_0(),
-                                            ),
-                                    )
-                                    // Row 2: Balanced Utilities (Left) + Inline Delay Cycler (Right)
-                                    .child(
-                                        div()
-                                            .w_full()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_wrap()
                                             .items_center()
-                                            .justify_between()
                                             .gap(t.sp(8.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(t.sp(4.0))
-                                                    .child(studio_button(
-                                                        "stage-util-voice",
-                                                        t,
-                                                        if voice_active {
-                                                            "停止速记"
-                                                        } else {
-                                                            "语音速记"
-                                                        },
-                                                        Some(if voice_active {
-                                                            "stop.svg"
-                                                        } else {
-                                                            "mic.svg"
-                                                        }),
-                                                        Some("V"),
-                                                        if voice_active {
-                                                            ButtonVariant::Danger
-                                                        } else {
-                                                            ButtonVariant::Ghost
-                                                        },
-                                                        ButtonSize::Sm,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            this.dispatch_action(
-                                                                HubAction::VoiceNote,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(studio_button(
-                                                        "stage-util-ocr",
-                                                        t,
-                                                        "屏幕识字",
-                                                        Some("ocr.svg"),
-                                                        Some("T"),
-                                                        ButtonVariant::Ghost,
-                                                        ButtonSize::Sm,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            this.dispatch_action(
-                                                                HubAction::Ocr,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(studio_button(
-                                                        "stage-util-color",
-                                                        t,
-                                                        "屏幕取色",
-                                                        Some("color-picker.svg"),
-                                                        Some("C"),
-                                                        ButtonVariant::Ghost,
-                                                        ButtonSize::Sm,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            this.dispatch_action(
-                                                                HubAction::ColorPicker,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    ))
-                                                    .child(studio_button(
-                                                        "stage-util-scan",
-                                                        t,
-                                                        "屏幕扫码",
-                                                        Some("scan-qr.svg"),
-                                                        Some("Q"),
-                                                        ButtonVariant::Ghost,
-                                                        ButtonSize::Sm,
-                                                        cx.listener(|this, _, window, cx| {
-                                                            this.dispatch_action(
-                                                                HubAction::ScanQr,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )),
-                                            )
-                                            .child(
-                                                studio_button(
-                                                    "stage-timer-cycle",
-                                                    t,
-                                                    format!("延时：{timer_text}"),
-                                                    Some("timer.svg"),
-                                                    None,
-                                                    ButtonVariant::Ghost,
-                                                    ButtonSize::Sm,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.cycle_self_timer(cx);
-                                                    }),
-                                                )
-                                                .font_family(t.mono_font())
-                                                .tooltip(hub_tooltip(
-                                                    t,
-                                                    "点击切换截图延时（即刻 / 3s / 5s / 10s）",
-                                                )),
+                                            .child(studio_button(
+                                                "stage-quick-capture",
+                                                t,
+                                                if timer_secs == 0 {
+                                                    "智能截图".to_string()
+                                                } else {
+                                                    format!("{timer_text} 截图")
+                                                },
+                                                Some("capture-area.svg"),
+                                                Some("S"),
+                                                ButtonVariant::Primary,
+                                                ButtonSize::Lg,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    let act = if timer_secs == 0 {
+                                                        HubAction::SmartCapture
+                                                    } else {
+                                                        HubAction::SmartCaptureDelayed(timer_secs)
+                                                    };
+                                                    this.dispatch_action(act, window, cx);
+                                                }),
+                                            ))
+                                            .child(studio_button(
+                                                "stage-quick-pin",
+                                                t,
+                                                "贴剪贴板",
+                                                Some("paste.svg"),
+                                                Some("P"),
+                                                ButtonVariant::Secondary,
+                                                ButtonSize::Lg,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.dispatch_action(
+                                                        HubAction::PinClipboard,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(studio_button(
+                                                "stage-quick-note",
+                                                t,
+                                                "工作便贴",
+                                                Some("sticky.svg"),
+                                                Some("N"),
+                                                ButtonVariant::Secondary,
+                                                ButtonSize::Lg,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.dispatch_action(
+                                                        HubAction::StickyNote,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(studio_button(
+                                                "stage-util-voice",
+                                                t,
+                                                if voice_active {
+                                                    "停止速记"
+                                                } else {
+                                                    "语音速记"
+                                                },
+                                                Some(if voice_active {
+                                                    "stop.svg"
+                                                } else {
+                                                    "mic.svg"
+                                                }),
+                                                Some("V"),
+                                                if voice_active {
+                                                    ButtonVariant::Danger
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                                ButtonSize::Lg,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.dispatch_action(
+                                                        HubAction::VoiceNote,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        studio_button(
+                                            "stage-timer-cycle",
+                                            t,
+                                            format!("延时：{timer_text}"),
+                                            Some("timer.svg"),
+                                            None,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::Sm,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.cycle_self_timer(cx);
+                                            }),
+                                        )
+                                        .font_family(t.mono_font())
+                                        .tooltip(
+                                            hub_tooltip(
+                                                t,
+                                                "点击切换截图延时（即刻 / 3s / 5s / 10s）",
                                             ),
+                                        ),
                                     ),
                             )
                             // Band 2: Filter + Sort + New Sticky Note

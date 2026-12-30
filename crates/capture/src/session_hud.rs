@@ -66,7 +66,7 @@ pub fn compute_tight_viewfinder_box(
 }
 
 fn rgba_to_argb8888(mut bytes: Vec<u8>) -> Vec<u8> {
-    for px in bytes.chunks_exact_mut(4) {
+    for px in bytes.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     bytes
@@ -731,7 +731,7 @@ pub fn render_hud_pill_argb8888(
     let mut bytes = rgba_to_argb8888(pixmap.take());
     if state.opacity < 0.999 {
         let a_scale = state.opacity.clamp(0.0, 1.0);
-        for px in bytes.chunks_exact_mut(4) {
+        for px in bytes.as_chunks_mut::<4>().0 {
             px[0] = (px[0] as f32 * a_scale).round() as u8;
             px[1] = (px[1] as f32 * a_scale).round() as u8;
             px[2] = (px[2] as f32 * a_scale).round() as u8;

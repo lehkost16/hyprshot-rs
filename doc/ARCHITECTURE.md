@@ -65,9 +65,11 @@ flowchart TB
 ### Fractional DPI & 1:1 Pixel Pinning
 
 - During Smart Capture, inline annotations live in background image pixel coordinates so moving or resizing the selection box keeps strokes pixel-locked.
-- In `image_card` and floating Pin windows, `100%` zoom maps 1 image pixel to 1 physical screen pixel:
-  `logical_size = physical_pixels * zoom / display_scale`.
-- `src/stage/mod.rs` supplies the focused monitor's exact compositor scale upfront to avoid frame-1 size jumps, and `EditorView::render` tracks live `window.scale_factor()` transitions across monitors.
+- In `image_card` and floating Pin windows, `100%` zoom maps 1 image pixel to 1 physical pixel on the active monitor:
+  `logical_size = round(physical_pixels * zoom / display_scale).max(1)` (shared single helper in `slate_stage::shell`).
+- `src/stage/mod.rs` supplies the focused monitor's exact compositor scale upfront to avoid frame-1 size jumps. `EditorView` observes compositor scale transitions via `cx.observe_window_bounds` (ahead of `frame()` draining `pending_resize`) with `ScaleSync` bounce-back suppression so crossing heterogeneous-DPI monitors resizes cleanly without patching GPUI or oscillating inside the boundary dead zone.
+- Explicit view resets (`Ctrl+0` / zoom pill / context menu) clear any oscillation latch, re-align `display_scale` to `window.scale_factor()`, refresh the active monitor's logical bounds via `query_screen_size`, and recompute `fit_scale`.
+- Annotation pixel coordinates, stroke widths, badge radii, text sizes, and arrow-key nudges stay locked to the immutable `source_scale` captured at open time so exported PNG dimensions remain consistent regardless of which monitor hosts the window.
 - The local GPUI Wayland patch (`patches/gpui-0.2.2`) ensures `xdg_surface.set_window_geometry` receives logical surface coordinates during interactive resizes.
 
 ### Session Isolation & Control Pill Avoidance

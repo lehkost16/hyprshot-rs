@@ -711,26 +711,52 @@ fn live_session_monitors() -> Result<(
     let initial_monitor = crate::platform::compositor::focused_monitor_in(&monitors)
         .map(|m| m.name)
         .unwrap_or_else(|| monitors.first().map(|m| m.name.clone()).unwrap_or_default());
-    let (mut candidates_map, _) =
-        crate::platform::compositor::window_candidates_and_titles(&monitors);
-    let overlays = monitors
-        .into_iter()
-        .map(|monitor| {
-            let window_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
-            CaptureMonitorOverlay {
-                name: monitor.name,
-                background: None,
-                display_scale: monitor.scale as f32,
-                monitor_x: monitor.x,
-                monitor_y: monitor.y,
-                logical_width: monitor.width as f32,
-                logical_height: monitor.height as f32,
-                physical_bounds: None,
-                window_candidates,
-            }
-        })
-        .collect();
-    Ok((overlays, initial_monitor, None))
+    let (captured_res, (mut candidates_map, hit_session)) = std::thread::scope(|s| {
+        let win_handle = s.spawn(|| {
+            let (windows, windows_titles) =
+                crate::platform::compositor::window_candidates_and_titles(&monitors);
+            let session = Arc::new(crate::platform::a11y::SnapHitSession::new(
+                &monitors,
+                &windows,
+                &windows_titles,
+            ));
+            (windows, Some(session))
+        });
+        let cap_res = crate::platform::screen_capture::capture_monitors(&monitors);
+        let cands = win_handle.join().unwrap_or_default();
+        (cap_res, cands)
+    });
+    let mut captured_map = captured_res?;
+    let mut overlays = Vec::with_capacity(monitors.len());
+    for monitor in &monitors {
+        let Some(background) = captured_map.remove(&monitor.name) else {
+            continue;
+        };
+        let monitor_candidates = candidates_map.remove(&monitor.name).unwrap_or_default();
+        #[cfg(target_os = "windows")]
+        let physical_bounds =
+            crate::platform::windows::display::physical_monitor_rect(&monitor.name);
+        #[cfg(not(target_os = "windows"))]
+        let physical_bounds = None;
+        overlays.push(CaptureMonitorOverlay {
+            name: monitor.name.clone(),
+            background: Some(Arc::new(background)),
+            display_scale: monitor.scale as f32,
+            monitor_x: monitor.x,
+            monitor_y: monitor.y,
+            logical_width: monitor.width as f32,
+            logical_height: monitor.height as f32,
+            physical_bounds,
+            window_candidates: monitor_candidates,
+        });
+    }
+
+    if overlays.is_empty() {
+        anyhow::bail!("Failed to capture any enabled Wayland output");
+    }
+    let snap_hit_provider: Option<slate_capture::SnapHitFn> = hit_session
+        .map(|session| Arc::new(move |mon: &str, x: f32, y: f32| session.hit_test(mon, x, y)) as _);
+    Ok((overlays, initial_monitor, snap_hit_provider))
 }
 
 fn capture_session_monitors() -> Result<(

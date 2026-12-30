@@ -477,7 +477,7 @@ fn capture_linux_microphone_parec(
             Ok(n) => {
                 carry.extend_from_slice(&raw_buf[..n]);
                 let usable = carry.len() - (carry.len() % 8);
-                for frame in carry[..usable].chunks_exact(8) {
+                for frame in carry[..usable].as_chunks::<8>().0 {
                     let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                     let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
                     pcm_buf.push((l + r) * 0.5);

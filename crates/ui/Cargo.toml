@@ -27,7 +27,6 @@ rxing = { version = "0.9", default-features = false, features = ["decoders", "en
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wl-clipboard-rs = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -35,7 +34,6 @@ raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSArray", "NSURL", "NSGeometry", "NSObject"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSScreen", "NSView", "NSPasteboard", "NSImage", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSApplication", "NSGraphics", "NSPasteboardItem", "NSResponder"] }
-objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"

@@ -212,7 +212,7 @@ impl HubView {
                                             .child(studio_button(
                                                 "stage-quick-note",
                                                 t,
-                                                "便贴",
+                                                "打开便签",
                                                 Some("sticky.svg"),
                                                 Some("N"),
                                                 ButtonVariant::Secondary,
@@ -342,7 +342,7 @@ impl HubView {
                                             .child(filter_tab_item(
                                                 "stage-filter-notes",
                                                 t,
-                                                "便贴",
+                                                "便签",
                                                 note_count,
                                                 self.vault_filter == VaultFilter::Notes,
                                                 cx.listener(|this, _, _, cx| {
@@ -469,7 +469,7 @@ impl HubView {
                                                             div()
                                                                 .text_size(t.fs(12.0))
                                                                 .text_color(rgb(t.text_muted))
-                                                                .child("便贴"),
+                                                                .child("便签"),
                                                         ),
                                                 )
                                                 .child(

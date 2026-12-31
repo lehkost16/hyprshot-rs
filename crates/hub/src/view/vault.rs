@@ -132,8 +132,8 @@ impl HubView {
         let group_name = SharedString::from(format!("stage-note-card-{card_idx}"));
         let id_select = note.id.clone();
         let id_open_dbl = note.id.clone();
+        let id_open_hover = note.id.clone();
         let content_copy = note.content.clone();
-        let content_pin = note.content.clone();
         let is_fav = self.favorites.is_note_favorited(&note.id);
         let age = slate_core::format_relative_age_secs(note.updated_at);
         let format_name = note_format_label(note.format_tag);
@@ -243,7 +243,7 @@ impl HubView {
                                                     ) {
                                                         Ok(()) => this.set_toast(
                                                             ToastState::Success(
-                                                                "已复制便贴内容".into(),
+                                                                "已复制便签内容".into(),
                                                             ),
                                                             true,
                                                             cx,
@@ -259,14 +259,16 @@ impl HubView {
                                                 }),
                                             ))
                                             .child(card_hover_icon_btn(
-                                                ("card-note-pin", card_idx),
+                                                ("card-note-open", card_idx),
                                                 t,
-                                                "sticky.svg",
-                                                "贴为浮卡",
+                                                "open-external.svg",
+                                                "打开便签",
                                                 cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.dispatch_action(
-                                                        HubAction::PinText(content_pin.clone()),
+                                                        HubAction::StickyNoteTab(
+                                                            id_open_hover.clone(),
+                                                        ),
                                                         window,
                                                         cx,
                                                     );
@@ -317,7 +319,7 @@ impl HubView {
                             .text_ellipsis()
                             .text_size(t.fs(12.0))
                             .text_color(rgb(t.text_muted))
-                            .child(format!("便贴 · {age}")),
+                            .child(format!("便签 · {age}")),
                     ),
             )
     }
@@ -644,11 +646,9 @@ impl HubView {
             Some(VaultEntry::Note(note)) => {
                 let paper = note_paper_style(self.active_note_tint, t);
                 let id_open = note.id.clone();
-                let id_append = note.id.clone();
                 let id_del = note.id.clone();
                 let id_fav = note.id.clone();
                 let is_fav = self.favorites.is_note_favorited(&note.id);
-                let content_pin = note.content.clone();
                 let content_img = note.content.clone();
                 let content_annot = note.content.clone();
                 let content_copy = note.content.clone();
@@ -779,7 +779,7 @@ impl HubView {
                                                             this.start_rename_note(&id_ren, cx);
                                                         }),
                                                     )
-                                                    .tooltip(hub_tooltip(t, "重命名便贴")),
+                                                    .tooltip(hub_tooltip(t, "重命名便签")),
                                                 )
                                                 .into_any_element()
                                         },
@@ -791,7 +791,7 @@ impl HubView {
                                         if is_fav {
                                             "取消收藏"
                                         } else {
-                                            "收藏便贴"
+                                            "收藏便签"
                                         },
                                         cx.listener(move |this, _, _, cx| {
                                             this.toggle_note_favorite(&id_fav, cx);
@@ -816,16 +816,16 @@ impl HubView {
                             .gap(t.sp(8.0))
                             .child(
                                 studio_button(
-                                    "ins-note-pin",
+                                    "ins-note-open",
                                     t,
-                                    "贴为浮卡",
-                                    Some("sticky.svg"),
+                                    "打开便签",
+                                    Some("open-external.svg"),
                                     None,
                                     ButtonVariant::Primary,
                                     ButtonSize::Md,
                                     cx.listener(move |this, _, window, cx| {
                                         this.dispatch_action(
-                                            HubAction::PinText(content_pin.clone()),
+                                            HubAction::StickyNoteTab(id_open.clone()),
                                             window,
                                             cx,
                                         );
@@ -835,19 +835,28 @@ impl HubView {
                             )
                             .child(
                                 studio_button(
-                                    "ins-note-open",
+                                    "ins-note-copy-text",
                                     t,
-                                    "打开便贴",
-                                    Some("open-external.svg"),
+                                    "复制文本",
+                                    Some("edit-copy.svg"),
                                     None,
                                     ButtonVariant::Secondary,
                                     ButtonSize::Md,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dispatch_action(
-                                            HubAction::StickyNoteTab(id_open.clone()),
-                                            window,
-                                            cx,
-                                        );
+                                    cx.listener(move |this, _, _, cx| {
+                                        match slate_ui::clipboard::copy_text_to_clipboard(
+                                            &content_copy,
+                                        ) {
+                                            Ok(()) => this.set_toast(
+                                                ToastState::Success("已复制便签文本".into()),
+                                                true,
+                                                cx,
+                                            ),
+                                            Err(err) => this.set_toast(
+                                                ToastState::Error(format!("复制失败: {err}")),
+                                                true,
+                                                cx,
+                                            ),
+                                        }
                                     }),
                                 )
                                 .flex_1(),
@@ -866,44 +875,10 @@ impl HubView {
                                     .child(inspector_section_label(t, "快捷流转")),
                             )
                             .child(inspector_action_row(
-                                "ins-note-copy-text",
-                                t,
-                                "edit-copy.svg",
-                                "复制文本",
-                                cx.listener(move |this, _, _, cx| {
-                                    match slate_ui::clipboard::copy_text_to_clipboard(&content_copy)
-                                    {
-                                        Ok(()) => this.set_toast(
-                                            ToastState::Success("已复制便贴文本".into()),
-                                            true,
-                                            cx,
-                                        ),
-                                        Err(err) => this.set_toast(
-                                            ToastState::Error(format!("复制失败: {err}")),
-                                            true,
-                                            cx,
-                                        ),
-                                    }
-                                }),
-                            ))
-                            .child(inspector_action_row(
-                                "ins-note-append",
-                                t,
-                                "paste.svg",
-                                "追加剪贴板内容",
-                                cx.listener(move |this, _, window, cx| {
-                                    this.dispatch_action(
-                                        HubAction::AppendClipboardToNote(id_append.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(inspector_action_row(
                                 "ins-note-card-img",
                                 t,
                                 "frame.svg",
-                                "复制为卡片图片",
+                                "复制为图片",
                                 cx.listener(move |this, _, _, cx| {
                                     let rgba = render_text_card(content_img.trim());
                                     match slate_ui::clipboard::copy_to_clipboard(&rgba) {
@@ -924,7 +899,7 @@ impl HubView {
                                 "ins-note-annotate",
                                 t,
                                 "capture-annotate.svg",
-                                "在图片卡中标注",
+                                "作为图片标注",
                                 cx.listener(move |this, _, window, cx| {
                                     this.dispatch_action(
                                         HubAction::AnnotateNoteCard(content_annot.clone()),
@@ -981,7 +956,7 @@ impl HubView {
                             .child(studio_button(
                                 "ins-delete-note",
                                 t,
-                                "删除便贴",
+                                "删除便签",
                                 Some("trash.svg"),
                                 None,
                                 ButtonVariant::Ghost,

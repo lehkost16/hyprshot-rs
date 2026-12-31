@@ -77,7 +77,7 @@ impl HubView {
                 studio_button(
                     "ocr-hub-pin-source",
                     t,
-                    "贴为浮卡",
+                    "临时贴屏",
                     None,
                     None,
                     ButtonVariant::Ghost,
@@ -126,7 +126,7 @@ impl HubView {
                 studio_button(
                     "ocr-hub-pin-trans",
                     t,
-                    "贴为浮卡",
+                    "临时贴屏",
                     None,
                     None,
                     ButtonVariant::Ghost,
@@ -478,7 +478,7 @@ impl HubView {
                                                     .child(studio_button(
                                                         "tool-color-pin",
                                                         t,
-                                                        "贴为浮卡",
+                                                        "临时贴屏",
                                                         Some("sticky.svg"),
                                                         None,
                                                         ButtonVariant::Secondary,
@@ -548,7 +548,7 @@ impl HubView {
                                                 row.child(studio_button(
                                                     "tool-color-pin-all",
                                                     t,
-                                                    "全部贴为浮卡",
+                                                    "全部临时贴屏",
                                                     Some("sticky.svg"),
                                                     None,
                                                     ButtonVariant::Secondary,
@@ -857,7 +857,7 @@ impl HubView {
                                                     .child(segmented_item(
                                                         "card-mode-note",
                                                         t,
-                                                        "文本浮卡",
+                                                        "文字卡片",
                                                         card_mode == CardMode::TextNote,
                                                         cx.listener(|this, _, _, cx| {
                                                             this.card_mode = CardMode::TextNote;
@@ -988,7 +988,7 @@ impl HubView {
                                                     .text_color(rgb(t.text_muted))
                                                     .child(match card_mode {
                                                         CardMode::QrCode => "二维码",
-                                                        CardMode::TextNote => "浮卡图",
+                                                        CardMode::TextNote => "文字图",
                                                     }),
                                             ),
                                     )
@@ -1028,7 +1028,7 @@ impl HubView {
                                                         col.child(studio_button(
                                                             "qr-switch-to-note",
                                                             t,
-                                                            "转为文本浮卡",
+                                                            "转为文字卡片",
                                                             Some("sticky.svg"),
                                                             None,
                                                             ButtonVariant::Secondary,
@@ -1090,7 +1090,7 @@ impl HubView {
                                                 studio_button(
                                                     "qr-preview-pin",
                                                     t,
-                                                    "贴为浮卡",
+                                                    "临时贴屏",
                                                     Some("sticky.svg"),
                                                     None,
                                                     ButtonVariant::Primary,
@@ -1099,7 +1099,7 @@ impl HubView {
                                                         if qr_over_limit {
                                                             this.set_toast(
                                                                 ToastState::Error(format!(
-                                                                    "内容超过 {} 字节，请精简或切换为文本浮卡",
+                                                                    "内容超过 {} 字节，请精简或切换为文字卡片",
                                                                     qr::MAX_QR_CONTENT_BYTES
                                                                 )),
                                                                 true,

@@ -116,6 +116,7 @@ impl StageCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum StageIpcCommand {
     Reload,
+    Focus,
     Append { text: String },
     ActivateTab { id: String },
     Close,

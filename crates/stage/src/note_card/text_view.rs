@@ -479,8 +479,6 @@ impl StickyNoteView {
                     }),
             )
             .when(is_empty, |canvas| {
-                let primary_hover = t.primary_pill_hover_bg();
-                let cta_fg = t.accent_fg_safe();
                 canvas.child(
                     div()
                         .absolute()
@@ -496,44 +494,13 @@ impl StickyNoteView {
                                 .text_size(t.fs(14.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(ink_alpha(t.text_primary, opacity))
-                                .child("直接输入，或粘贴剪贴板内容"),
+                                .child("直接输入内容，或按 Ctrl+V 粘贴"),
                         )
                         .child(
                             div()
                                 .text_size(t.fs(13.0))
                                 .text_color(ink_alpha(t.text_muted, opacity))
                                 .child("自动识别表格、键值、清单与命令"),
-                        )
-                        .child(
-                            div()
-                                .id("sticky-empty-paste")
-                                .mt(t.sp(8.0))
-                                .h(t.sp(32.0))
-                                .px(t.sp(12.0))
-                                .rounded(px(theme::R_CONTROL))
-                                .bg(t.primary_pill_bg())
-                                .shadow(t.accent_cta_shadows())
-                                .flex()
-                                .items_center()
-                                .gap(t.sp(8.0))
-                                .text_size(t.fs(13.0))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(cta_fg))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(primary_hover))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.paste_from_clipboard(window, cx);
-                                }))
-                                .child(
-                                    svg()
-                                        .path("paste.svg")
-                                        .size(t.sp(16.0))
-                                        .text_color(rgb(cta_fg)),
-                                )
-                                .child("粘贴剪贴板"),
                         )
                         .child(
                             div()

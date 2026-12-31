@@ -139,8 +139,8 @@ impl HubView {
             // 1. Floating Card & Stage Defaults (with real miniature NoteTint swatches)
             .child(settings_group(
                 t,
-                "浮卡与工作便贴默认",
-                Some("保存后同步应用到当前工作便贴与新建浮卡".into()),
+                "便签与贴屏外观",
+                Some("纸张底色仅用于便签；字号、透明度与自动排版对两者通用".into()),
                 studio_card(t)
                     .p(t.sp(16.0))
                     .gap(t.sp(12.0))
@@ -849,7 +849,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "edit-copy.svg",
-                        "复制后关闭浮卡",
+                        "复制后关闭贴屏",
                         exit_copy,
                         cx.listener(|this, _, _, cx| {
                             this.config.editor.exit_after_copy =
@@ -861,7 +861,7 @@ impl HubView {
                     .child(compact_toggle_row(
                         t,
                         "document-save.svg",
-                        "保存后关闭浮卡",
+                        "保存后关闭贴屏",
                         exit_save,
                         cx.listener(|this, _, _, cx| {
                             this.config.editor.exit_after_save =
@@ -1351,9 +1351,9 @@ impl HubView {
                         "完成后",
                         voice_target,
                         &[
-                            ("note", "存入便贴"),
+                            ("note", "存入便签"),
                             ("copy", "仅复制"),
-                            ("pin", "贴为浮卡"),
+                            ("pin", "临时贴屏"),
                         ],
                         cx,
                         |this, val, cx| {

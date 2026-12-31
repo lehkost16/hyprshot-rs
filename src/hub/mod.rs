@@ -310,18 +310,14 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
             cmd.arg("voice");
         }
         HubAction::StickyNote => {
-            cmd.arg("note");
+            cmd.args(["note", "--show"]);
         }
         HubAction::StickyNoteTab(id) => {
             cmd.args(["note", "--tab"]).arg(id);
         }
-        HubAction::AppendClipboardToNote(id) => {
-            slate_core::activate_sticky_tab(&id);
-            cmd.args(["note", "--append"]);
-        }
         HubAction::AnnotateNoteCard(text) => {
             let trimmed = text.trim();
-            anyhow::ensure!(!trimmed.is_empty(), "便贴内容为空");
+            anyhow::ensure!(!trimmed.is_empty(), "便签内容为空");
             let rgba = slate_ui::renderer::render_text_card(trimmed);
             let path = slate_stage::shell::stage_handoff_png(&rgba, "hub-note")?;
             cmd.arg("edit").arg(path);

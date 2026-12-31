@@ -159,7 +159,6 @@ pub enum HubAction {
     VoiceNote,
     StickyNote,
     StickyNoteTab(String),
-    AppendClipboardToNote(String),
     AnnotateNoteCard(String),
     Longshot,
     Record,
@@ -188,7 +187,6 @@ impl HubAction {
                 | Self::VoiceNote
                 | Self::StickyNote
                 | Self::StickyNoteTab(_)
-                | Self::AppendClipboardToNote(_)
                 | Self::AnnotateNoteCard(_)
                 | Self::GenerateQr(_)
                 | Self::OcrFile(_)

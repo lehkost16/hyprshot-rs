@@ -1171,9 +1171,9 @@ impl EditorView {
             crate::shell::spawn_self_detached(["pin", "--text", &text])
         };
         if launched {
-            self.show_status("已转为工作便贴", false, cx);
+            self.show_status("已存入便签", false, cx);
         } else {
-            self.show_status("打开工作便贴失败", true, cx);
+            self.show_status("打开便签失败", true, cx);
         }
     }
 
@@ -2539,7 +2539,7 @@ impl Render for EditorView {
                                             cx.stop_propagation();
                                             this.convert_text_to_note_card(text.clone(), cx);
                                         }))
-                                        .child("转为工作便贴"),
+                                        .child("存入便签"),
                                 )
                             },
                         ),
@@ -4314,7 +4314,7 @@ impl Render for EditorView {
                                 .child(ctx_menu_item(
                                     t,
                                     "close.svg",
-                                    "关闭浮卡",
+                                    "关闭贴屏",
                                     "Esc",
                                     true,
                                     cx.listener(|this, _, window, cx| {

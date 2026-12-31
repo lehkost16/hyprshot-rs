@@ -699,9 +699,9 @@ pub fn run_sticky_note_window(options: StickyNoteOptions) -> Result<()> {
                 titlebar: Some(gpui::TitlebarOptions {
                     title: Some(
                         if is_ephemeral {
-                            "Slate 浮卡"
+                            "Slate 临时贴屏"
                         } else {
-                            "Slate 工作便贴"
+                            "Slate 便签"
                         }
                         .into(),
                     ),
@@ -1187,7 +1187,7 @@ impl StickyNoteView {
             let now_custom = tab.title.is_some();
             self.persist_workspace_now();
             if now_custom {
-                self.show_toast("已重命名便贴", false, cx);
+                self.show_toast("已重命名便签", false, cx);
             } else if had_custom {
                 self.show_toast("已恢复默认标题", false, cx);
             }
@@ -1299,9 +1299,9 @@ impl StickyNoteView {
         };
         let path_str = path.to_string_lossy().into_owned();
         if crate::shell::spawn_self_detached(["edit", &path_str]) {
-            self.show_toast("已在图片卡中打开标注", false, cx);
+            self.show_toast("已在标注窗口打开", false, cx);
         } else {
-            self.show_toast("打开图片卡失败", true, cx);
+            self.show_toast("打开标注窗口失败", true, cx);
         }
     }
 
@@ -1316,25 +1316,9 @@ impl StickyNoteView {
         let opened = ipc::send_stage_ipc(&StageIpcCommand::Reload)
             || crate::shell::spawn_self_detached(["note", "--serve"]);
         if opened {
-            self.show_toast("已收入工作便贴", false, cx);
+            self.show_toast("已存入便签", false, cx);
         } else {
-            self.show_toast("打开工作便贴失败", true, cx);
-        }
-    }
-
-    fn detach_tab_to_pin(&mut self, content: String, force_table: bool, cx: &mut Context<Self>) {
-        if content.trim().is_empty() {
-            self.show_toast("内容为空", true, cx);
-            return;
-        }
-        let mut args = vec!["pin", "--text", content.as_str()];
-        if force_table {
-            args.push("--table");
-        }
-        if crate::shell::spawn_self_detached(args) {
-            self.show_toast("已拆为独立浮卡", false, cx);
-        } else {
-            self.show_toast("启动浮卡失败", true, cx);
+            self.show_toast("打开便签失败", true, cx);
         }
     }
 
@@ -2110,7 +2094,7 @@ impl StickyNoteView {
         self.sync_source_editor_style(cx);
         self.focus_source_pending = true;
         self.persist_workspace_now();
-        self.show_toast("已清空当前便贴", false, cx);
+        self.show_toast("已清空当前便签", false, cx);
     }
 
     pub(crate) fn copy_with_feedback(
@@ -2352,6 +2336,9 @@ impl Render for StickyNoteView {
                     self.load_active_tab_into_view(window, cx);
                     window.activate_window();
                 }
+                StageIpcCommand::Focus => {
+                    window.activate_window();
+                }
                 StageIpcCommand::Append { text } => {
                     self.append_text_live(&text, cx);
                     window.activate_window();
@@ -2417,10 +2404,26 @@ impl Render for StickyNoteView {
 
         let t = self.theme.clone();
         let opacity = self.pin_opacity;
-        let current_tint = self.ws.tint;
-        let pal = current_tint.palette(&t);
-        let is_table = self.is_table_mode();
         let is_ephemeral = self.is_ephemeral;
+        let current_tint = self.ws.tint;
+        // Neutral tool surface distinguishes temporary clipboard pins from tinted persistent notes.
+        let pal = if is_ephemeral {
+            ui_theme::NotePaperPalette {
+                swatch_hex: t.bg_surface,
+                card_bg: t.bg_surface,
+                well_bg: t.bg_canvas,
+                header_bg: t.bg_sidebar,
+                stripe_bg: t.bg_canvas,
+                table_head_bg: t.bg_sidebar,
+                gutter_bg: t.bg_sidebar,
+                accent_strip: None,
+                border: t.border_strong(),
+                soft_col_divider: t.hairline(),
+            }
+        } else {
+            current_tint.palette(&t)
+        };
+        let is_table = self.is_table_mode();
         let switcher_open = !is_ephemeral && self.switcher_open;
         let actions_menu_open = !is_ephemeral && self.actions_menu_open;
         let is_renaming = !is_ephemeral && self.renaming_tab.is_some();
@@ -2524,46 +2527,54 @@ impl Render for StickyNoteView {
             .search_open
             .then(|| self.search_match_counts(&search_query_now, cx));
 
-        let ephemeral_badge: Option<String> = if is_ephemeral && has_content {
-            match effective_fmt {
-                DetectedFormatKind::Table => self.active_table_state_ref().map(|s| {
-                    let t_data = s.table();
-                    let r = t_data.rows.len();
-                    let c = t_data.rows.iter().map(|row| row.len()).max().unwrap_or(0);
-                    format!("表格 {r}×{c}")
-                }),
-                DetectedFormatKind::Checklist => match &self.parsed_note {
-                    ParsedNote::Checklist { rows } => {
-                        let total = rows
-                            .iter()
-                            .filter(|r| matches!(r, ChecklistRow::Item { .. }))
-                            .count();
-                        let done = rows
-                            .iter()
-                            .filter(|r| matches!(r, ChecklistRow::Item { checked: true, .. }))
-                            .count();
-                        Some(format!("清单 {done}/{total}"))
+        let ephemeral_badge: Option<String> = if is_ephemeral {
+            let detail = if has_content {
+                match effective_fmt {
+                    DetectedFormatKind::Table => self.active_table_state_ref().map(|s| {
+                        let t_data = s.table();
+                        let r = t_data.rows.len();
+                        let c = t_data.rows.iter().map(|row| row.len()).max().unwrap_or(0);
+                        format!("表格 {r}×{c}")
+                    }),
+                    DetectedFormatKind::Checklist => match &self.parsed_note {
+                        ParsedNote::Checklist { rows } => {
+                            let total = rows
+                                .iter()
+                                .filter(|r| matches!(r, ChecklistRow::Item { .. }))
+                                .count();
+                            let done = rows
+                                .iter()
+                                .filter(|r| matches!(r, ChecklistRow::Item { checked: true, .. }))
+                                .count();
+                            Some(format!("清单 {done}/{total}"))
+                        }
+                        _ => None,
+                    },
+                    DetectedFormatKind::Code => match &self.parsed_note {
+                        ParsedNote::Code(c) => {
+                            let lang = c.language.as_deref().unwrap_or("代码");
+                            Some(format!("{lang} · {}行", c.lines.len()))
+                        }
+                        _ => None,
+                    },
+                    DetectedFormatKind::KeyValue => match &self.parsed_note {
+                        ParsedNote::KeyValue { entries, .. } => {
+                            Some(format!("键值 {}项", entries.len()))
+                        }
+                        _ => None,
+                    },
+                    DetectedFormatKind::Text => {
+                        let n = self.ws.tabs[active_idx].content.lines().count().max(1);
+                        Some(format!("{n} 行"))
                     }
-                    _ => None,
-                },
-                DetectedFormatKind::Code => match &self.parsed_note {
-                    ParsedNote::Code(c) => {
-                        let lang = c.language.as_deref().unwrap_or("代码");
-                        Some(format!("{lang} · {}行", c.lines.len()))
-                    }
-                    _ => None,
-                },
-                DetectedFormatKind::KeyValue => match &self.parsed_note {
-                    ParsedNote::KeyValue { entries, .. } => {
-                        Some(format!("键值 {}项", entries.len()))
-                    }
-                    _ => None,
-                },
-                DetectedFormatKind::Text => {
-                    let n = self.ws.tabs[active_idx].content.lines().count().max(1);
-                    Some(format!("{n} 行"))
                 }
-            }
+            } else {
+                None
+            };
+            Some(match detail {
+                Some(d) => format!("临时贴屏 · {d}"),
+                None => "临时贴屏".to_string(),
+            })
         } else {
             None
         };
@@ -2817,14 +2828,35 @@ impl Render for StickyNoteView {
                             )
                         })
                         .when(has_content, |bar| {
-                            bar.child(compact_icon_btn(
-                                "ephemeral-promote",
-                                &t,
-                                "plus.svg",
-                                t.text_secondary,
-                                "收入工作便贴",
-                                cx.listener(|this, _, _, cx| this.promote_to_working_note(cx)),
-                            ))
+                            bar.child(
+                                div()
+                                    .id("ephemeral-promote")
+                                    .h(header_px(&t, 20.0))
+                                    .px(header_px(&t, 8.0))
+                                    .rounded(px(ui_theme::R_BADGE))
+                                    .bg(t.ctl_fill())
+                                    .border_1()
+                                    .border_color(t.border_subtle())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(ui_theme::SPACE_1))
+                                    .text_size(header_px(&t, 12.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text_primary))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(icon_hover))
+                                    .tooltip(note_tooltip(&t, "保存到持久便签"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.promote_to_working_note(cx)
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("plus.svg")
+                                            .size(header_px(&t, 12.0))
+                                            .text_color(rgb(t.text_secondary)),
+                                    )
+                                    .child("存入便签"),
+                            )
                             .child(compact_icon_btn(
                                 "ephemeral-copy",
                                 &t,
@@ -2849,7 +2881,7 @@ impl Render for StickyNoteView {
                                 .active(|s| {
                                     s.bg(with_alpha(t.danger, if t.is_dark { 0.34 } else { 0.22 }))
                                 })
-                                .tooltip(note_tooltip(&t, "关闭浮卡 (Esc)"))
+                                .tooltip(note_tooltip(&t, "关闭（不保存 · Esc）"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.hide_window(window, cx);
                                 }))
@@ -3059,7 +3091,7 @@ impl Render for StickyNoteView {
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(icon_hover))
-                                .tooltip(note_tooltip(&t, "切换便贴底色"))
+                                .tooltip(note_tooltip(&t, "切换便签底色"))
                                 .on_click(cx.listener(|this, _, _, cx| this.cycle_tint(cx)))
                                 .child(
                                     div()
@@ -3113,7 +3145,7 @@ impl Render for StickyNoteView {
                                 .active(|s| {
                                     s.bg(with_alpha(t.danger, if t.is_dark { 0.34 } else { 0.22 }))
                                 })
-                                .tooltip(note_tooltip(&t, "隐藏便贴 (Esc)"))
+                                .tooltip(note_tooltip(&t, "隐藏（已自动保存 · Esc）"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.hide_window(window, cx);
                                 }))
@@ -3349,43 +3381,6 @@ impl Render for StickyNoteView {
                                                         )),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .id(("sticky-sw-detach", idx))
-                                                .size(t.sp(24.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(ui_theme::R_BADGE))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .hover(move |s| s.bg(row_hover))
-                                                .tooltip(note_tooltip(&t, "拆为独立浮卡"))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if let Some(tab) =
-                                                        this.ws.tabs.get(idx).cloned()
-                                                    {
-                                                        this.switcher_open = false;
-                                                        this.detach_tab_to_pin(
-                                                            tab.content,
-                                                            tab.view_as_table,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }))
-                                                .child(
-                                                    svg()
-                                                        .path("open-external.svg")
-                                                        .size(t.sp(12.0))
-                                                        .text_color(ink_alpha(
-                                                            t.text_muted,
-                                                            opacity,
-                                                        )),
-                                                ),
-                                        )
                                         .when(show_del, |row| {
                                             row.child(
                                                 div()
@@ -3447,7 +3442,7 @@ impl Render for StickyNoteView {
                                     .size(t.sp(14.0))
                                     .text_color(rgb(t.accent)),
                             )
-                            .child("新建空白便贴"),
+                            .child("新建空白便签"),
                     ),
             )
         })
@@ -3501,36 +3496,12 @@ impl Render for StickyNoteView {
                                 "sticky-act-rename",
                                 &t,
                                 "pencil.svg",
-                                "重命名便贴",
+                                "重命名便签",
                                 Some("F2"),
                                 row_hover,
                                 cx.listener(move |this, _, window, cx| {
                                     this.actions_menu_open = false;
                                     this.start_rename_tab(active_idx, window, cx);
-                                }),
-                            ))
-                            .child(menu_action_row(
-                                "sticky-act-paste",
-                                &t,
-                                "paste.svg",
-                                "粘贴替换",
-                                Some("Ctrl+V"),
-                                row_hover,
-                                cx.listener(|this, _, window, cx| {
-                                    this.actions_menu_open = false;
-                                    this.paste_from_clipboard(window, cx);
-                                }),
-                            ))
-                            .child(menu_action_row(
-                                "sticky-act-append",
-                                &t,
-                                "paste.svg",
-                                "追加剪贴板",
-                                Some("Ctrl+Shift+V"),
-                                row_hover,
-                                cx.listener(|this, _, _, cx| {
-                                    this.actions_menu_open = false;
-                                    this.append_from_clipboard(cx);
                                 }),
                             ))
                             .child(menu_action_row(
@@ -3550,20 +3521,6 @@ impl Render for StickyNoteView {
                             ))
                             .when(has_content, |m| {
                                 m.child(menu_action_row(
-                                    "sticky-act-detach",
-                                    &t,
-                                    "open-external.svg",
-                                    "拆为独立浮卡",
-                                    None,
-                                    row_hover,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.actions_menu_open = false;
-                                        let content = this.source_editor.read(cx).content.clone();
-                                        let is_tbl = this.is_table_mode();
-                                        this.detach_tab_to_pin(content, is_tbl, cx);
-                                    }),
-                                ))
-                                .child(menu_action_row(
                                     "sticky-act-card-img",
                                     &t,
                                     "edit-copy.svg",
@@ -3593,7 +3550,7 @@ impl Render for StickyNoteView {
                                     "sticky-act-annotate-img",
                                     &t,
                                     "capture-annotate.svg",
-                                    "在图片卡中标注",
+                                    "作为图片标注",
                                     None,
                                     row_hover,
                                     cx.listener(|this, _, _, cx| {
@@ -3605,7 +3562,7 @@ impl Render for StickyNoteView {
                                     "sticky-act-qr",
                                     &t,
                                     "qr-code.svg",
-                                    "生成二维码浮卡",
+                                    "生成二维码贴屏",
                                     Some(crate::shell::SHORTCUT_QR_CARD),
                                     row_hover,
                                     cx.listener(|this, _, _, cx| {
@@ -3629,7 +3586,7 @@ impl Render for StickyNoteView {
                                     "sticky-act-clear",
                                     &t,
                                     "trash.svg",
-                                    "清空当前便贴",
+                                    "清空当前便签",
                                     None,
                                     row_hover,
                                     cx.listener(|this, _, window, cx| {

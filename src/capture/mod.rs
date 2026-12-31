@@ -458,6 +458,7 @@ pub fn run_sticky_note(
     force_table: bool,
     empty: bool,
     tab: Option<String>,
+    show: bool,
     serve: bool,
     debug: bool,
     config: &Config,
@@ -499,6 +500,14 @@ pub fn run_sticky_note(
     }
 
     let has_explicit = empty || from_clipboard || text.is_some() || force_table;
+    if show && !has_explicit {
+        // Explicit UI open never toggles shut or silently reads the clipboard.
+        if slate_core::send_note_ipc(&slate_core::NoteIpcCommand::Focus) {
+            return Ok(());
+        }
+        return spawn_sticky_note_daemon(debug);
+    }
+
     if !has_explicit {
         // Prefer graceful IPC close so the live window saves coordinates and shuts down cleanly.
         if slate_core::send_note_ipc(&slate_core::NoteIpcCommand::Close) {
@@ -507,15 +516,6 @@ pub fn run_sticky_note(
         snapshot_live_note_position();
         if crate::capture::session::try_stop_singleton("note.json").unwrap_or(false) {
             return Ok(());
-        }
-        // Only seed from clipboard when the saved workspace is completely empty.
-        if !slate_core::sticky_workspace_has_content() {
-            let clip_html = slate_ui::clipboard::read_html_from_clipboard()
-                .filter(|h| slate_core::ParsedTable::from_html(h).is_some());
-            let clip_text = slate_ui::clipboard::read_text_from_clipboard();
-            if clip_html.is_some() || clip_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                slate_core::seed_sticky_workspace(clip_text, clip_html, false, false);
-            }
         }
         return spawn_sticky_note_daemon(debug);
     }

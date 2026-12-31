@@ -208,11 +208,11 @@ pub fn run_voice_quick_note(opts: VoiceRunOptions, debug: bool, config: &Config)
                 slate_core::append_sticky_workspace(cleaned);
                 let _ = crate::capture::spawn_sticky_note_daemon_public(debug);
             }
-            notify("语音速记已存入便贴");
+            notify("语音速记已存入便签");
         }
         VoiceAction::PinCard => {
             let _ = crate::capture::spawn_detached_self_public(&["pin", "--text", cleaned], debug);
-            notify("语音速记已贴出浮卡");
+            notify("语音速记已临时贴屏");
         }
         VoiceAction::CopyOnly => {
             notify("语音速记已复制");

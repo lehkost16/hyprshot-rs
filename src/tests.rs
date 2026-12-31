@@ -697,6 +697,7 @@ fn new_tool_subcommands_parse_cleanly() {
             table,
             empty,
             tab,
+            show,
             resume,
             serve,
         }) => {
@@ -706,6 +707,7 @@ fn new_tool_subcommands_parse_cleanly() {
             assert!(table);
             assert!(!empty);
             assert!(tab.is_none());
+            assert!(!show);
             assert!(!resume);
             assert!(!serve);
         }
@@ -722,6 +724,7 @@ fn new_tool_subcommands_parse_cleanly() {
             table: false,
             empty: false,
             tab: None,
+            show: false,
             resume: false,
             serve: false,
         })
@@ -737,6 +740,7 @@ fn new_tool_subcommands_parse_cleanly() {
             table: false,
             empty: false,
             tab: None,
+            show: false,
             resume: false,
             serve: false,
         })
@@ -760,6 +764,7 @@ fn new_tool_subcommands_parse_cleanly() {
             table: false,
             empty: true,
             tab: None,
+            show: false,
             resume: false,
             serve: false,
         })

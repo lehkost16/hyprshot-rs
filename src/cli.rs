@@ -94,6 +94,8 @@ pub enum Subcommands {
         #[arg(long, hide = true)]
         tab: Option<String>,
         #[arg(long, hide = true)]
+        show: bool,
+        #[arg(long, hide = true)]
         resume: bool,
         #[arg(long, hide = true)]
         serve: bool,

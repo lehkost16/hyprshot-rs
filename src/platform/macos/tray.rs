@@ -76,7 +76,7 @@ pub fn spawn_tray_detached() -> std::result::Result<(), String> {
 fn spawn_action(subcmd: &str) {
     if let Ok(exe) = std::env::current_exe()
         && let Ok(mut child) = Command::new(exe)
-            .arg(subcmd)
+            .args(subcmd.split_whitespace())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -136,7 +136,7 @@ pub fn run_tray(debug: bool) -> Result<()> {
     let item_capture = MenuItem::new("智能截图", true, None);
     let item_voice = MenuItem::new("语音速记", true, None);
     let item_pin = MenuItem::new("贴剪贴板", true, None);
-    let item_note = MenuItem::new("工作便贴", true, None);
+    let item_note = MenuItem::new("打开便签", true, None);
     let item_studio = MenuItem::new("打开舞台", true, None);
     let item_quit = MenuItem::new("退出", true, None);
 
@@ -183,7 +183,7 @@ pub fn run_tray(debug: bool) -> Result<()> {
         } else if ev.id == id_pin {
             spawn_action("pin");
         } else if ev.id == id_note {
-            spawn_action("note");
+            spawn_action("note --show");
         } else if ev.id == id_studio {
             spawn_action("studio");
         } else if ev.id == id_quit {

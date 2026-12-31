@@ -424,7 +424,7 @@ fn menu_item_props(id: i32) -> HashMap<String, OwnedValue> {
             map.insert("visible".into(), owned_bool(true));
         }
         ID_NOTE => {
-            map.insert("label".into(), owned_str("工作便贴"));
+            map.insert("label".into(), owned_str("打开便签"));
             map.insert("enabled".into(), owned_bool(true));
             map.insert("visible".into(), owned_bool(true));
         }
@@ -539,7 +539,7 @@ impl DBusMenu {
             ID_CAPTURE => spawn_action(&["capture"]),
             ID_VOICE => spawn_action(&["voice"]),
             ID_PIN => spawn_action(&["pin"]),
-            ID_NOTE => spawn_action(&["note"]),
+            ID_NOTE => spawn_action(&["note", "--show"]),
             ID_STUDIO => spawn_action(&["studio"]),
             ID_QUIT => {
                 let (lock, cvar) = &*self.quit;
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(label_of(ID_CAPTURE), "智能截图");
         assert_eq!(label_of(ID_VOICE), "语音速记");
         assert_eq!(label_of(ID_PIN), "贴剪贴板");
-        assert_eq!(label_of(ID_NOTE), "工作便贴");
+        assert_eq!(label_of(ID_NOTE), "打开便签");
         assert_eq!(label_of(ID_STUDIO), "打开舞台");
         assert_eq!(label_of(ID_QUIT), "退出");
     }

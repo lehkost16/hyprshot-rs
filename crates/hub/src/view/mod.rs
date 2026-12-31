@@ -1260,13 +1260,13 @@ impl HubView {
                 ToastState::Success(if trimmed.is_empty() {
                     "已恢复默认标题".into()
                 } else {
-                    "已重命名便贴".into()
+                    "已重命名便签".into()
                 }),
                 true,
                 cx,
             );
         } else {
-            self.set_toast(ToastState::Error("重命名便贴失败".into()), true, cx);
+            self.set_toast(ToastState::Error("重命名便签失败".into()), true, cx);
         }
     }
 
@@ -1458,9 +1458,9 @@ impl HubView {
                     self.ensure_preview_loaded(&p, cx);
                 }
             }
-            self.set_toast(ToastState::Success("已删除便贴".into()), true, cx);
+            self.set_toast(ToastState::Success("已删除便签".into()), true, cx);
         } else {
-            self.set_toast(ToastState::Error("删除便贴失败".into()), true, cx);
+            self.set_toast(ToastState::Error("删除便签失败".into()), true, cx);
         }
     }
 
@@ -1483,7 +1483,7 @@ impl HubView {
         let _ = slate_core::save_favorites(&self.favorites);
         self.set_toast(
             ToastState::Success(if added {
-                "已收藏便贴".into()
+                "已收藏便签".into()
             } else {
                 "已取消收藏".into()
             }),

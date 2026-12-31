@@ -320,10 +320,11 @@ pub fn run(mut args: Args) -> Result<()> {
             table,
             empty,
             tab,
+            show,
             resume: _,
             serve,
         } => capture::run_sticky_note(
-            text, clipboard, append, table, empty, tab, serve, debug, &config,
+            text, clipboard, append, table, empty, tab, show, serve, debug, &config,
         ),
         Subcommands::Voice {
             lang,

@@ -134,7 +134,14 @@ impl VoicePreferences {
 pub struct AsrModelPaths {
     pub asr: PathBuf,
     pub vad: PathBuf,
+    pub para: Option<PathBuf>,
 }
+
+const PARA_MODEL_FILE: &str = "tinypar.tpar";
+const PARA_REMOTE_GZ_FILE: &str = "tinypar.tpar.gz";
+const MIN_PARA_BYTES: u64 = 100_000;
+const SESSION_BEAM_WIDTH: usize = 6;
+const TURN_GAP_SECS: f32 = 1.5;
 
 pub fn default_models_dir() -> Result<PathBuf> {
     if let Some(env_dir) = std::env::var_os("SLATE_ASR_MODELS_DIR")
@@ -152,8 +159,13 @@ pub fn discover_models(lang: AsrLanguage) -> Option<AsrModelPaths> {
     let dir = default_models_dir().ok()?;
     let asr = dir.join(lang.model_filename());
     let vad = dir.join("silero_vad.onnx");
+    let para_path = dir.join(PARA_MODEL_FILE);
     if asr.is_file() && vad.is_file() {
-        Some(AsrModelPaths { asr, vad })
+        Some(AsrModelPaths {
+            asr,
+            vad,
+            para: para_path.is_file().then_some(para_path),
+        })
     } else {
         None
     }
@@ -182,12 +194,13 @@ pub fn delete_language_files(lang: AsrLanguage) -> Result<()> {
             return Err(err).with_context(|| format!("删除语音模型失败: {}", path.display()));
         }
     }
-    // Remove shared Silero VAD only if no language model remains installed.
+    // Remove shared Silero VAD and tinypar only if no language model remains installed.
     let any_left = AsrLanguage::ALL
         .iter()
         .any(|l| dir.join(l.model_filename()).is_file());
     if !any_left {
         let _ = fs::remove_file(dir.join("silero_vad.onnx"));
+        let _ = fs::remove_file(dir.join(PARA_MODEL_FILE));
     }
     Ok(())
 }
@@ -358,9 +371,22 @@ pub fn ensure_models(
         )?;
     }
 
+    let para_path = dir.join(PARA_MODEL_FILE);
+    if !para_path.is_file() {
+        on_status("下载分段排版模型 (~0.7 MB)…");
+        // Optional enhancement: keep voice notes working even if paragraph model fails to fetch.
+        let _ = download_and_gunzip(
+            &format!("{base}/{PARA_REMOTE_GZ_FILE}"),
+            &para_path,
+            MIN_PARA_BYTES,
+            PARA_MODEL_FILE,
+        );
+    }
+
     Ok(AsrModelPaths {
         asr: asr_path,
         vad: vad_path,
+        para: para_path.is_file().then_some(para_path),
     })
 }
 
@@ -374,6 +400,15 @@ pub fn load_models(paths: &AsrModelPaths) -> Result<tinyasr::Models> {
         vad: &vad_bytes,
     })
     .map_err(|err| anyhow::anyhow!("加载 TinyASR 模型失败: {err}"))?;
+    if let Some(para_path) = &paths.para
+        && let Ok(para_bytes) = fs::read(para_path)
+        && let Err(err) = models.set_para(Some(&para_bytes))
+    {
+        eprintln!(
+            "Warning: ignoring invalid tinypar model {}: {err}",
+            para_path.display()
+        );
+    }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(2);
@@ -444,8 +479,60 @@ impl TranscriptAccumulator {
         if !self.partial.is_empty() {
             self.committed.append(&mut self.partial);
         }
-        format_words(&self.committed).trim().to_string()
+        format_transcript_with_turns(&self.committed)
+            .trim()
+            .to_string()
     }
+}
+
+fn format_mmss(secs: f32) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+/// Preserves `tinypar` paragraph breaks verbatim; otherwise groups words into `[MM:SS]` turns on pauses.
+pub fn format_transcript_with_turns(words: &[tinyasr::Word]) -> String {
+    if words.iter().any(|w| w.text == "\n" || w.text == "\n\n") {
+        return format_words(words);
+    }
+    let mut segments: Vec<(f32, Vec<&tinyasr::Word>)> = Vec::new();
+    let mut last_end: Option<f32> = None;
+    for word in words {
+        if word.text.is_empty() {
+            continue;
+        }
+        let split = last_end.is_some_and(|prev| word.start - prev >= TURN_GAP_SECS);
+        if segments.is_empty() || split {
+            segments.push((word.start, vec![word]));
+        } else if let Some((_, seg)) = segments.last_mut() {
+            seg.push(word);
+        }
+        if word.end > 0.0 || last_end.is_none() {
+            last_end = Some(word.end.max(word.start));
+        }
+    }
+    if segments.len() <= 1 {
+        return format_words(words);
+    }
+    let mut lines = Vec::with_capacity(segments.len());
+    for (start, seg) in segments {
+        let mut line = String::new();
+        for word in seg {
+            if !word.join
+                && !line.is_empty()
+                && !line.ends_with(|c: char| c.is_whitespace())
+                && !word.text.starts_with(|c: char| c.is_whitespace())
+            {
+                line.push(' ');
+            }
+            line.push_str(&word.text);
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("[{}] {trimmed}", format_mmss(start)));
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn format_words(words: &[tinyasr::Word]) -> String {
@@ -511,8 +598,12 @@ pub fn resolve_model_lang<'a>(model_langs: &[&'a str], requested: AsrLanguage) -
 pub fn create_session<'m>(models: &'m tinyasr::Models, lang: AsrLanguage) -> tinyasr::Session<'m> {
     let available = models.langs();
     let resolved = resolve_model_lang(&available, lang);
+    let started = std::time::Instant::now();
     let opts = tinyasr::Options {
         start_lang: resolved.to_string(),
+        // Real monotonic clock lets TinyASR pace full-context re-decodes to actual CPU speed.
+        clock: Some(Box::new(move || started.elapsed().as_secs_f64())),
+        beam: SESSION_BEAM_WIDTH,
         ..Default::default()
     };
     tinyasr::Session::new(models, &[resolved], opts)
@@ -572,5 +663,44 @@ mod tests {
 
         acc.apply(vec![tinyasr::Event::Replace(vec![w("最终文本。", true)])]);
         assert_eq!(acc.finalize_text(), "最终文本。");
+    }
+
+    #[test]
+    fn preserves_tinypar_breaks_and_segments_paused_turns() {
+        let wt = |text: &str, start: f32, end: f32, join: bool| tinyasr::Word {
+            text: text.to_string(),
+            start,
+            end,
+            join,
+        };
+
+        let para_zh = vec![
+            wt("第一段。", 0.0, 1.0, true),
+            wt("\n\n", 1.0, 1.0, true),
+            wt("第二段。", 1.5, 2.5, true),
+        ];
+        assert_eq!(
+            format_transcript_with_turns(&para_zh),
+            "第一段。\n\n第二段。"
+        );
+
+        let para_en = vec![
+            wt("Hello.", 0.0, 1.0, false),
+            wt("\n\n", 1.0, 1.0, false),
+            wt("World.", 1.5, 2.5, false),
+        ];
+        assert_eq!(format_transcript_with_turns(&para_en), "Hello.\n\nWorld.");
+
+        let turns = vec![
+            wt("先看需求。", 0.2, 1.4, true),
+            wt("再确认排期。", 4.0, 5.2, true),
+        ];
+        assert_eq!(
+            format_transcript_with_turns(&turns),
+            "[00:00] 先看需求。\n[00:04] 再确认排期。"
+        );
+
+        let single = vec![wt("单句速记。", 0.2, 1.0, true)];
+        assert_eq!(format_transcript_with_turns(&single), "单句速记。");
     }
 }

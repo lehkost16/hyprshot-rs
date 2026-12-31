@@ -87,6 +87,9 @@ gpui = { path = "patches/gpui-0.2.2" }
 [profile.dev.package.slate-kernels]
 opt-level = 3
 
+[profile.dev.package.tinyasr]
+opt-level = 3
+
 [profile.release]
 strip = "symbols"
 lto = "thin"

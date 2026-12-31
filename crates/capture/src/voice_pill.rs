@@ -358,13 +358,14 @@ impl Render for VoicePillView {
         let combined = {
             let c = snap.committed.trim();
             let p = snap.partial.trim();
-            if c.is_empty() {
+            let raw = if c.is_empty() {
                 p.to_string()
             } else if p.is_empty() {
                 c.to_string()
             } else {
                 format!("{c}{p}")
-            }
+            };
+            raw.replace('\n', " ")
         };
         let (clipped, display_tail) = tail_display_slice(&combined, 34);
         let display_line = if clipped {

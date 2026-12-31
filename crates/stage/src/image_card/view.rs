@@ -2324,7 +2324,7 @@ impl Render for EditorView {
                                 .top(px(y))
                                 .w(px(w))
                                 .h(px(h))
-                                .rounded(px(2.0))
+                                .rounded(px(theme::R_MICRO))
                                 .bg(line_bg)
                                 .border_1()
                                 .border_color(line_border)
@@ -2341,7 +2341,7 @@ impl Render for EditorView {
                                 .top(px(y))
                                 .w(px(w))
                                 .h(px(h))
-                                .rounded(px(2.0))
+                                .rounded(px(theme::R_MICRO))
                                 .bg(sel_bg)
                                 .border_1()
                                 .border_color(sel_border)
@@ -2554,9 +2554,9 @@ impl Render for EditorView {
                     + 0.587 * text_col[1] as f32
                     + 0.114 * text_col[2] as f32;
                 let inline_bg = if luma > 165.0 {
-                    rgba(0x1617197A)
+                    rgba(theme::INLINE_EDIT_BG_DARK)
                 } else {
-                    rgba(0xFFFFFF66)
+                    rgba(theme::INLINE_EDIT_BG_LIGHT)
                 };
                 // Offset by border (1px) + padding (4px / 2px) so text stays pixel-locked on Enter.
                 parent.child(
@@ -3224,7 +3224,7 @@ impl Render for EditorView {
                                                                             div()
                                                                                 .w(px(32.0))
                                                                                 .h(px(20.0))
-                                                                                .rounded(px(3.0))
+                                                                                .rounded(px(theme::R_BADGE))
                                                                                 .bg(rgba(0xFFFFFFCC))
                                                                                 .border_1()
                                                                                 .border_color(rgba(
@@ -3235,7 +3235,7 @@ impl Render for EditorView {
                                                                 .child(
                                                                     div()
                                                                         .text_center()
-                                                                        .text_size(px(11.0))
+                                                                        .text_size(px(12.0))
                                                                         .font_weight(
                                                                             gpui::FontWeight::MEDIUM,
                                                                         )
@@ -3269,7 +3269,7 @@ impl Render for EditorView {
                                                 .child(
                                                     div()
                                                         .font_family(t.mono_font())
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(12.0))
                                                         .text_color(rgb(t.text_muted))
                                                         .child(format!("{}%", cfg.padding_pct)),
                                                 ),
@@ -3317,7 +3317,7 @@ impl Render for EditorView {
                                                 .child(
                                                     div()
                                                         .font_family(t.mono_font())
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(12.0))
                                                         .text_color(rgb(t.text_muted))
                                                         .child(format!(
                                                             "{}px",
@@ -4127,7 +4127,7 @@ impl Render for EditorView {
                             .border_color(t.float_border())
                             .shadow(t.float_shadows())
                             .font_family(t.mono_font())
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(rgb(t.text_secondary))
                             .child(info),
                     )
@@ -4407,7 +4407,7 @@ fn ctx_menu_item(
             row.child(
                 div()
                     .font_family(t.mono_font())
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(rgb(t.text_muted))
                     .whitespace_nowrap()
                     .child(shortcut),

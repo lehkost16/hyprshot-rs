@@ -1443,7 +1443,7 @@ pub fn render_annotation_hover(pixmap: &mut Pixmap, ann: &Annotation, scale: f32
 }
 
 pub fn render_annotation_selection(pixmap: &mut Pixmap, ann: &Annotation, scale: f32) {
-    render_annotation_selection_with_style(pixmap, ann, scale, 0x1D63B8, None);
+    render_annotation_selection_with_style(pixmap, ann, scale, crate::ui::theme::ACCENT_BLUE, None);
 }
 
 pub fn render_annotation_selection_with_style(
@@ -1637,20 +1637,28 @@ pub fn render_text_card(text: &str) -> RgbaImage {
         ((PAD_TOP + wrapped.len() as f32 * LINE_H + PAD_BOTTOM).ceil() as u32).clamp(82, 860);
 
     let mut pixmap = Pixmap::new(width, height).expect("Failed to create text card pixmap");
-    // Warm Xuan-paper porcelain card background
-    pixmap.fill(Color::from_rgba8(252, 251, 248, 255));
+    let t = crate::ui::theme::StudioTheme::default();
+    let paper = t.note_paper_palette(slate_core::NoteTint::Paper);
+    let [bg_r, bg_g, bg_b, _] = crate::ui::theme::rgb_u32_to_rgba_u8(paper.card_bg);
+    let [ac_r, ac_g, ac_b, _] = crate::ui::theme::rgb_u32_to_rgba_u8(t.accent);
+    let [bd_r, bd_g, bd_b, _] = crate::ui::theme::rgb_u32_to_rgba_u8(crate::ui::theme::mix_rgb(
+        paper.card_bg,
+        t.text_primary,
+        0.14,
+    ));
+    pixmap.fill(Color::from_rgba8(bg_r, bg_g, bg_b, 255));
 
-    // Subtle mineral-blue top accent bar
+    // Subtle top accent bar derived from StudioTheme
     if let Some(accent) = Rect::from_xywh(0.0, 0.0, width as f32, 3.0) {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(29, 99, 184, 255));
+        paint.set_color(Color::from_rgba8(ac_r, ac_g, ac_b, 255));
         pixmap.fill_rect(accent, &paint, Transform::identity(), None);
     }
-    // Delicate warm porcelain hairline border
+    // Delicate slate hairline border derived from StudioTheme
     if let Some(border) = Rect::from_xywh(0.5, 0.5, width as f32 - 1.0, height as f32 - 1.0) {
         let path = PathBuilder::from_rect(border);
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(219, 216, 208, 255));
+        paint.set_color(Color::from_rgba8(bd_r, bd_g, bd_b, 255));
         let stroke = Stroke {
             width: 1.0,
             ..Default::default()
@@ -1787,12 +1795,18 @@ fn render_table_card(table: &slate_core::table::ParsedTable) -> RgbaImage {
     let height = ((grid_h + OUTER_PAD * 2.0 + footer_h).ceil() as u32).clamp(96, 2600);
 
     let mut pixmap = Pixmap::new(width, height).expect("Failed to create table card pixmap");
-    pixmap.fill(Color::from_rgba8(248, 247, 243, 255));
+    let t = crate::ui::theme::StudioTheme::default();
+    let paper = t.note_paper_palette(slate_core::NoteTint::Paper);
+    let to_c = |hex: u32| {
+        let [r, g, b, _] = crate::ui::theme::rgb_u32_to_rgba_u8(hex);
+        Color::from_rgba8(r, g, b, 255)
+    };
+    pixmap.fill(to_c(t.bg_canvas));
 
-    // Inner porcelain table card fill
+    // Inner table card fill
     if let Some(card) = Rect::from_xywh(OUTER_PAD, OUTER_PAD, grid_w, grid_h) {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+        paint.set_color(to_c(paper.card_bg));
         pixmap.fill_rect(card, &paint, Transform::identity(), None);
     }
 
@@ -1801,9 +1815,9 @@ fn render_table_card(table: &slate_core::table::ParsedTable) -> RgbaImage {
         let row_h = row_heights[r];
         let is_header = table.has_header && r == 0;
         let row_fill = if is_header {
-            Some(Color::from_rgba8(242, 240, 234, 255))
+            Some(to_c(paper.table_head_bg))
         } else if r % 2 == 1 {
-            Some(Color::from_rgba8(251, 250, 247, 255))
+            Some(to_c(paper.stripe_bg))
         } else {
             None
         };
@@ -1820,9 +1834,17 @@ fn render_table_card(table: &slate_core::table::ParsedTable) -> RgbaImage {
         {
             let mut paint = Paint::default();
             paint.set_color(if is_header {
-                Color::from_rgba8(212, 209, 200, 255)
+                to_c(crate::ui::theme::mix_rgb(
+                    paper.card_bg,
+                    t.text_primary,
+                    0.18,
+                ))
             } else {
-                Color::from_rgba8(233, 231, 225, 255)
+                to_c(crate::ui::theme::mix_rgb(
+                    paper.card_bg,
+                    t.text_primary,
+                    0.09,
+                ))
             });
             pixmap.fill_rect(line, &paint, Transform::identity(), None);
         }
@@ -1833,7 +1855,11 @@ fn render_table_card(table: &slate_core::table::ParsedTable) -> RgbaImage {
                 && let Some(vline) = Rect::from_xywh(x + col_w - 1.0, y, 1.0, row_h)
             {
                 let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(238, 236, 230, 255));
+                paint.set_color(to_c(crate::ui::theme::mix_rgb(
+                    paper.card_bg,
+                    t.text_primary,
+                    0.07,
+                )));
                 pixmap.fill_rect(vline, &paint, Transform::identity(), None);
             }
             let lines = &wrapped_cells[r][c];

@@ -872,7 +872,7 @@ impl Render for TextEditor {
 
         let mut font = window.text_style().font();
         if self.monospace {
-            font.family = "monospace".into();
+            font.family = crate::ui::theme::FONT_MONO.into();
         }
         let text_hsla = rgba_to_hsla(self.color);
         let placeholder_hsla = rgba_to_hsla(self.placeholder_color);
@@ -911,7 +911,9 @@ impl Render for TextEditor {
         let logical_line_count = line_ranges.len().max(1);
         let show_line_numbers = self.show_line_numbers && !self.single_line;
         let highlight_checked_lines = self.highlight_checked_lines && !self.single_line;
-        let gutter_font_px = (self.font_size * 0.80).max(11.0).round();
+        let gutter_font_px = (self.font_size * 0.80)
+            .max(crate::ui::theme::FS_META)
+            .round();
         let est_min_rows = if show_line_numbers && self.min_height > 0.0 {
             ((self.min_height - vertical_padding * 2.0) / line_h)
                 .ceil()
@@ -946,7 +948,7 @@ impl Render for TextEditor {
         let check_accent_hsla = rgba_to_hsla(self.check_accent_color);
         let muted_hsla = rgba_to_hsla(self.muted_text_color);
         let mut mono_font = font.clone();
-        mono_font.family = "monospace".into();
+        mono_font.family = crate::ui::theme::FONT_MONO.into();
 
         let gutter_num_shaped: Vec<ShapedLine> = if show_line_numbers {
             (1..=logical_line_count)

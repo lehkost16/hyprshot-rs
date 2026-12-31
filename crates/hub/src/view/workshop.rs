@@ -142,7 +142,7 @@ impl HubView {
                     "复制译文",
                     None,
                     None,
-                    ButtonVariant::Primary,
+                    ButtonVariant::Secondary,
                     ButtonSize::Sm,
                     cx.listener(move |this, _, _, cx| {
                         match slate_ui::clipboard::copy_text_to_clipboard(&copy_t) {
@@ -646,14 +646,12 @@ impl HubView {
                                                             theme::R_CARD,
                                                             theme::SPACE_1,
                                                         ))
-                                                        .bg(rgb(c_u32))
-                                                        .border_1()
-                                                        .border_color(t.border_subtle()),
+                                                        .bg(rgb(c_u32)),
                                                 )
                                                 .child(
                                                     div()
                                                         .px(px(theme::SPACE_1))
-                                                        .py(px(2.0))
+                                                        .py(px(theme::SPACE_1))
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
@@ -760,7 +758,7 @@ impl HubView {
                                 "屏幕扫码",
                                 Some("scan-qr.svg"),
                                 Some("Q"),
-                                ButtonVariant::Primary,
+                                ButtonVariant::Secondary,
                                 ButtonSize::Md,
                                 cx.listener(|this, _, window, cx| {
                                     this.dispatch_action(HubAction::ScanQr, window, cx);
@@ -831,7 +829,7 @@ impl HubView {
                                                     .when(card_mode == CardMode::QrCode, |row| {
                                                         row.child(
                                                             mono_text(t)
-                                                                .text_size(t.fs(11.0))
+                                                                .text_size(t.fs(12.0))
                                                                 .text_color(rgb(if qr_over_limit {
                                                                     t.danger
                                                                 } else {

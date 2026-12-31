@@ -312,9 +312,6 @@ fn spawn_hub_action(action: HubAction, debug: bool, wait_for_unmap: bool) -> Res
         HubAction::StickyNote => {
             cmd.arg("note");
         }
-        HubAction::NewEmptyStickyNote => {
-            cmd.args(["note", "--empty"]);
-        }
         HubAction::StickyNoteTab(id) => {
             cmd.args(["note", "--tab"]).arg(id);
         }

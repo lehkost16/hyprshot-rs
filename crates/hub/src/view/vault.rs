@@ -77,6 +77,47 @@ fn favorite_icon_btn(
         )
 }
 
+fn inspector_action_row(
+    id: impl Into<ElementId>,
+    t: &StudioTheme,
+    icon: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = t.ctl_hover();
+    let active_bg = t.ctl_active();
+    let focus_ring = t.focus_ring();
+    div()
+        .id(id)
+        .w_full()
+        .h(t.sp(32.0))
+        .px(t.sp(8.0))
+        .rounded(px(theme::R_CONTROL))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .flex()
+        .items_center()
+        .gap(t.sp(8.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .focus(move |s| s.border_color(focus_ring))
+        .on_click(on_click)
+        .child(
+            svg()
+                .path(icon)
+                .size(t.sp(16.0))
+                .text_color(rgb(t.text_secondary)),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(t.fs(13.0))
+                .text_color(rgb(t.text_primary))
+                .child(label),
+        )
+}
+
 impl HubView {
     /// Tactile Note Card displaying the real `NoteTint` paper wash + quiet format meta + hover actions.
     pub(super) fn render_stage_note_card(
@@ -135,7 +176,7 @@ impl HubView {
                     }
                 }),
             )
-            // Inner Tactile Paper Sheet (`inner_radius = 12 - 4 = 8px`)
+            // Inner Tactile Paper Sheet (`inner_radius = 12 - 4 = 8px`, surface step only — no nested border)
             .child(
                 div()
                     .relative()
@@ -143,8 +184,6 @@ impl HubView {
                     .h(t.sp(136.0))
                     .rounded(theme::inner_radius(theme::R_CARD, theme::SPACE_1))
                     .bg(rgb(paper.well_bg))
-                    .border_1()
-                    .border_color(t.border_subtle())
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -172,7 +211,7 @@ impl HubView {
                                             .gap(t.sp(4.0))
                                             .child(
                                                 mono_text(t)
-                                                    .text_size(t.fs(11.0))
+                                                    .text_size(t.fs(12.0))
                                                     .text_color(rgb(t.text_muted))
                                                     .child(format_name),
                                             )
@@ -276,7 +315,7 @@ impl HubView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(t.fs(11.0))
+                            .text_size(t.fs(12.0))
                             .text_color(rgb(t.text_muted))
                             .child(format!("便贴 · {age}")),
                     ),
@@ -396,9 +435,9 @@ impl HubView {
                                 .absolute()
                                 .size(t.sp(32.0))
                                 .rounded_full()
-                                .bg(rgba(0x161719C8))
+                                .bg(rgba(theme::SCRIM_BADGE))
                                 .border_1()
-                                .border_color(theme::with_alpha(0xFFFFFF, 0.22))
+                                .border_color(theme::with_alpha(theme::ON_DARK_INK, 0.22))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -406,7 +445,7 @@ impl HubView {
                                     svg()
                                         .path("play.svg")
                                         .size(t.sp(16.0))
-                                        .text_color(rgb(0xFAFAFA)),
+                                        .text_color(rgb(theme::ON_DARK_INK)),
                                 ),
                         )
                     })
@@ -542,7 +581,7 @@ impl HubView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(t.fs(11.0))
+                            .text_size(t.fs(12.0))
                             .text_color(rgb(t.text_muted))
                             .child(meta),
                     ),
@@ -561,9 +600,7 @@ impl HubView {
     ) -> impl IntoElement {
         let t = &self.theme;
         let s = t.ui_scale();
-        let panel_w = ((if viewport_w < 920.0 * s { 276.0 } else { 304.0 }) * s)
-            .min(372.0)
-            .round();
+        let panel_w = hub_inspector_width(viewport_w, s);
 
         let shell = div()
             .w(px(panel_w))
@@ -639,7 +676,7 @@ impl HubView {
                                 div()
                                     .id("vault-note-preview")
                                     .w_full()
-                                    .h(t.sp(196.0))
+                                    .h(t.sp(192.0))
                                     .p(t.sp(12.0))
                                     .overflow_y_scroll()
                                     .text_size(t.fs(13.0))
@@ -816,129 +853,86 @@ impl HubView {
                                 .flex_1(),
                             ),
                     )
-                    // Tier 2: Secondary Actions (2x2 clean grid)
+                    // Tier 2: Quiet Borderless Action List
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(t.sp(8.0))
-                            .child(inspector_section_label(t, "快捷流转"))
+                            .gap(px(theme::SPACE_1))
                             .child(
                                 div()
-                                    .flex()
-                                    .gap(t.sp(8.0))
-                                    .child(
-                                        studio_button(
-                                            "ins-note-copy-text",
-                                            t,
-                                            "复制文本",
-                                            Some("edit-copy.svg"),
-                                            None,
-                                            ButtonVariant::Secondary,
-                                            ButtonSize::Md,
-                                            cx.listener(move |this, _, _, cx| {
-                                                match slate_ui::clipboard::copy_text_to_clipboard(
-                                                    &content_copy,
-                                                ) {
-                                                    Ok(()) => this.set_toast(
-                                                        ToastState::Success(
-                                                            "已复制便贴文本".into(),
-                                                        ),
-                                                        true,
-                                                        cx,
-                                                    ),
-                                                    Err(err) => this.set_toast(
-                                                        ToastState::Error(format!(
-                                                            "复制失败: {err}"
-                                                        )),
-                                                        true,
-                                                        cx,
-                                                    ),
-                                                }
-                                            }),
-                                        )
-                                        .flex_1(),
-                                    )
-                                    .child(
-                                        studio_button(
-                                            "ins-note-append",
-                                            t,
-                                            "追加剪贴",
-                                            Some("paste.svg"),
-                                            None,
-                                            ButtonVariant::Secondary,
-                                            ButtonSize::Md,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.dispatch_action(
-                                                    HubAction::AppendClipboardToNote(
-                                                        id_append.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .flex_1(),
-                                    ),
+                                    .px(t.sp(8.0))
+                                    .pb(px(theme::SPACE_1))
+                                    .child(inspector_section_label(t, "快捷流转")),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(t.sp(8.0))
-                                    .child(
-                                        studio_button(
-                                            "ins-note-card-img",
-                                            t,
-                                            "复制卡片图",
-                                            Some("frame.svg"),
-                                            None,
-                                            ButtonVariant::Secondary,
-                                            ButtonSize::Md,
-                                            cx.listener(move |this, _, _, cx| {
-                                                let rgba = render_text_card(content_img.trim());
-                                                match slate_ui::clipboard::copy_to_clipboard(&rgba)
-                                                {
-                                                    Ok(()) => this.set_toast(
-                                                        ToastState::Success(
-                                                            "已复制卡片图片".into(),
-                                                        ),
-                                                        true,
-                                                        cx,
-                                                    ),
-                                                    Err(err) => this.set_toast(
-                                                        ToastState::Error(format!(
-                                                            "复制失败: {err}"
-                                                        )),
-                                                        true,
-                                                        cx,
-                                                    ),
-                                                }
-                                            }),
-                                        )
-                                        .flex_1(),
-                                    )
-                                    .child(
-                                        studio_button(
-                                            "ins-note-annotate",
-                                            t,
-                                            "图片标注",
-                                            Some("capture-annotate.svg"),
-                                            None,
-                                            ButtonVariant::Secondary,
-                                            ButtonSize::Md,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.dispatch_action(
-                                                    HubAction::AnnotateNoteCard(
-                                                        content_annot.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .flex_1(),
-                                    ),
-                            ),
+                            .child(inspector_action_row(
+                                "ins-note-copy-text",
+                                t,
+                                "edit-copy.svg",
+                                "复制文本",
+                                cx.listener(move |this, _, _, cx| {
+                                    match slate_ui::clipboard::copy_text_to_clipboard(&content_copy)
+                                    {
+                                        Ok(()) => this.set_toast(
+                                            ToastState::Success("已复制便贴文本".into()),
+                                            true,
+                                            cx,
+                                        ),
+                                        Err(err) => this.set_toast(
+                                            ToastState::Error(format!("复制失败: {err}")),
+                                            true,
+                                            cx,
+                                        ),
+                                    }
+                                }),
+                            ))
+                            .child(inspector_action_row(
+                                "ins-note-append",
+                                t,
+                                "paste.svg",
+                                "追加剪贴板内容",
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dispatch_action(
+                                        HubAction::AppendClipboardToNote(id_append.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(inspector_action_row(
+                                "ins-note-card-img",
+                                t,
+                                "frame.svg",
+                                "复制为卡片图片",
+                                cx.listener(move |this, _, _, cx| {
+                                    let rgba = render_text_card(content_img.trim());
+                                    match slate_ui::clipboard::copy_to_clipboard(&rgba) {
+                                        Ok(()) => this.set_toast(
+                                            ToastState::Success("已复制卡片图片".into()),
+                                            true,
+                                            cx,
+                                        ),
+                                        Err(err) => this.set_toast(
+                                            ToastState::Error(format!("复制失败: {err}")),
+                                            true,
+                                            cx,
+                                        ),
+                                    }
+                                }),
+                            ))
+                            .child(inspector_action_row(
+                                "ins-note-annotate",
+                                t,
+                                "capture-annotate.svg",
+                                "在图片卡中标注",
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dispatch_action(
+                                        HubAction::AnnotateNoteCard(content_annot.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )),
                     )
                     .child(div().flex_1())
                     .child(divider(t))
@@ -1048,12 +1042,12 @@ impl HubView {
                 let p_del = item.path.clone();
 
                 scroll_body
-                    // Archival Preview Well (recessed on bg_canvas inside white/elevated inspector)
+                    // Archival Preview Well (unified 192px height matching note inspector)
                     .child(
                         div()
                             .id("ins-media-preview-well")
                             .w_full()
-                            .h(t.sp(184.0))
+                            .h(t.sp(192.0))
                             .rounded(px(theme::R_CONTROL))
                             .bg(rgb(t.bg_canvas))
                             .border_1()
@@ -1187,115 +1181,75 @@ impl HubView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(t.sp(8.0))
-                                .child(inspector_section_label(t, "快捷流转"))
+                                .gap(px(theme::SPACE_1))
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap(t.sp(8.0))
-                                        .child(
-                                            studio_button(
-                                                "ins-img-pin",
-                                                t,
-                                                "贴为浮卡",
-                                                Some("sticky.svg"),
-                                                None,
-                                                ButtonVariant::Secondary,
-                                                ButtonSize::Md,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.dispatch_action(
-                                                        HubAction::PinFile(p_pin.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        )
-                                        .child(gallery_drag_button(
-                                            "ins-img-drag",
-                                            t,
-                                            "拖出文件",
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.drag_recent_file(&p_drag_img, window, cx);
-                                            }),
-                                        )),
+                                        .px(t.sp(8.0))
+                                        .pb(px(theme::SPACE_1))
+                                        .child(inspector_section_label(t, "快捷流转")),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(t.sp(8.0))
-                                        .when(ocr_available, |r| {
-                                            r.child(
-                                                studio_button(
-                                                    "ins-img-ocr",
-                                                    t,
-                                                    "识字翻译",
-                                                    Some("ocr.svg"),
-                                                    None,
-                                                    ButtonVariant::Secondary,
-                                                    ButtonSize::Md,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.start_in_app_ocr_path(&p_ocr, cx);
-                                                    }),
-                                                )
-                                                .flex_1(),
-                                            )
-                                        })
-                                        .child(
-                                            studio_button(
-                                                "ins-img-qr",
-                                                t,
-                                                "解析二维码",
-                                                Some("scan-qr.svg"),
-                                                None,
-                                                ButtonVariant::Secondary,
-                                                ButtonSize::Md,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.scan_qr_from_file(&p_qr, cx);
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(t.sp(8.0))
-                                        .child(
-                                            studio_button(
-                                                "ins-img-copy-uri",
-                                                t,
-                                                "复制文件",
-                                                Some("link.svg"),
-                                                None,
-                                                ButtonVariant::Secondary,
-                                                ButtonSize::Md,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.copy_recent_file_uri(&p_copy_uri_img, cx);
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        )
-                                        .child(
-                                            studio_button(
-                                                "ins-img-open-dir",
-                                                t,
-                                                "打开目录",
-                                                Some("folder-open.svg"),
-                                                None,
-                                                ButtonVariant::Secondary,
-                                                ButtonSize::Md,
-                                                cx.listener({
-                                                    let dir = dir_path.clone();
-                                                    move |this, _, _, _| {
-                                                        (this.on_open_path)(&dir);
-                                                    }
-                                                }),
-                                            )
-                                            .flex_1(),
-                                        ),
-                                ),
+                                .child(inspector_action_row(
+                                    "ins-img-pin",
+                                    t,
+                                    "sticky.svg",
+                                    "贴为浮卡",
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.dispatch_action(
+                                            HubAction::PinFile(p_pin.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(gallery_drag_button(
+                                    "ins-img-drag",
+                                    t,
+                                    "拖出文件到其他应用",
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.drag_recent_file(&p_drag_img, window, cx);
+                                    }),
+                                ))
+                                .when(ocr_available, |col| {
+                                    col.child(inspector_action_row(
+                                        "ins-img-ocr",
+                                        t,
+                                        "ocr.svg",
+                                        "识字翻译",
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.start_in_app_ocr_path(&p_ocr, cx);
+                                        }),
+                                    ))
+                                })
+                                .child(inspector_action_row(
+                                    "ins-img-qr",
+                                    t,
+                                    "scan-qr.svg",
+                                    "解析二维码",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.scan_qr_from_file(&p_qr, cx);
+                                    }),
+                                ))
+                                .child(inspector_action_row(
+                                    "ins-img-copy-uri",
+                                    t,
+                                    "link.svg",
+                                    "复制文件路径",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.copy_recent_file_uri(&p_copy_uri_img, cx);
+                                    }),
+                                ))
+                                .child(inspector_action_row(
+                                    "ins-img-open-dir",
+                                    t,
+                                    "folder-open.svg",
+                                    "打开所在目录",
+                                    cx.listener({
+                                        let dir = dir_path.clone();
+                                        move |this, _, _, _| {
+                                            (this.on_open_path)(&dir);
+                                        }
+                                    }),
+                                )),
                         )
                     })
                     // Video Actions (2-tier)
@@ -1339,60 +1293,48 @@ impl HubView {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(t.sp(8.0))
-                                .child(inspector_section_label(t, "快捷流转"))
+                                .gap(px(theme::SPACE_1))
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap(t.sp(8.0))
-                                        .when(is_gif_vid, |r| {
-                                            r.child(
-                                                studio_button(
-                                                    "ins-vid-pin",
-                                                    t,
-                                                    "贴为浮卡",
-                                                    Some("sticky.svg"),
-                                                    None,
-                                                    ButtonVariant::Secondary,
-                                                    ButtonSize::Md,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::PinFile(p_pin_vid.clone()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .flex_1(),
-                                            )
-                                        })
-                                        .child(gallery_drag_button(
-                                            "ins-vid-drag",
-                                            t,
-                                            "拖出文件",
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.drag_recent_file(&p_drag_vid, window, cx);
-                                            }),
-                                        )),
+                                        .px(t.sp(8.0))
+                                        .pb(px(theme::SPACE_1))
+                                        .child(inspector_section_label(t, "快捷流转")),
                                 )
-                                .child(
-                                    studio_button(
-                                        "ins-vid-open-dir",
+                                .when(is_gif_vid, |col| {
+                                    col.child(inspector_action_row(
+                                        "ins-vid-pin",
                                         t,
-                                        "打开目录",
-                                        Some("folder-open.svg"),
-                                        None,
-                                        ButtonVariant::Secondary,
-                                        ButtonSize::Md,
-                                        cx.listener({
-                                            let dir = dir_path.clone();
-                                            move |this, _, _, _| {
-                                                (this.on_open_path)(&dir);
-                                            }
+                                        "sticky.svg",
+                                        "贴为浮卡",
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.dispatch_action(
+                                                HubAction::PinFile(p_pin_vid.clone()),
+                                                window,
+                                                cx,
+                                            );
                                         }),
-                                    )
-                                    .w_full(),
-                                ),
+                                    ))
+                                })
+                                .child(gallery_drag_button(
+                                    "ins-vid-drag",
+                                    t,
+                                    "拖出文件到其他应用",
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.drag_recent_file(&p_drag_vid, window, cx);
+                                    }),
+                                ))
+                                .child(inspector_action_row(
+                                    "ins-vid-open-dir",
+                                    t,
+                                    "folder-open.svg",
+                                    "打开所在目录",
+                                    cx.listener({
+                                        let dir = dir_path.clone();
+                                        move |this, _, _, _| {
+                                            (this.on_open_path)(&dir);
+                                        }
+                                    }),
+                                )),
                         )
                     })
                     .child(div().flex_1())
@@ -1499,7 +1441,7 @@ impl HubView {
             .id("vault-media-lightbox-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x121315D9))
+            .bg(rgba(theme::SCRIM_LIGHTBOX))
             .p(t.sp(24.0))
             .flex()
             .items_center()

@@ -113,7 +113,7 @@ impl StickyNoteView {
                                 .when(is_checked, |d| d.line_through())
                                 .child(display_text);
                             if monospace {
-                                text_div = text_div.font_family("monospace");
+                                text_div = text_div.font_family(t.mono_font());
                             }
 
                             let row_bg = if is_flashed {
@@ -161,7 +161,7 @@ impl StickyNoteView {
                                         .border_color(col_divider)
                                         .text_right()
                                         .text_size(t.fs(12.0))
-                                        .font_family("monospace")
+                                        .font_family(t.mono_font())
                                         .line_height(match_lh)
                                         .text_color(ink_alpha(t.text_muted, opacity))
                                         .child(format!("{line_no}")),
@@ -556,13 +556,13 @@ impl StickyNoteView {
                                                 .child(
                                                     div()
                                                         .px(t.sp(4.0))
-                                                        .py(px(1.0))
+                                                        .py(px(2.0))
                                                         .rounded(px(theme::R_BADGE))
                                                         .bg(t.ctl_fill())
                                                         .border_1()
                                                         .border_color(t.border_subtle())
                                                         .font_family(t.mono_font())
-                                                        .text_size(t.fs(11.0))
+                                                        .text_size(t.fs(12.0))
                                                         .text_color(ink_alpha(
                                                             t.text_secondary,
                                                             opacity,

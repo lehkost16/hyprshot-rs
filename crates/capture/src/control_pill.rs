@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const PILL_WIDTH: f32 = 228.0;
-pub const LONGSHOT_PILL_WIDTH: f32 = 268.0;
-pub const PILL_HEIGHT: f32 = 40.0;
+pub const PILL_WIDTH: f32 = theme::PILL_RECORD_W;
+pub const LONGSHOT_PILL_WIDTH: f32 = theme::PILL_LONGSHOT_W;
+pub const PILL_HEIGHT: f32 = theme::PILL_HEIGHT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillKind {
@@ -421,7 +421,7 @@ impl Render for ControlPillView {
                                 .child(
                                     div()
                                         .font_family(t.mono_font())
-                                        .text_size(px(11.0))
+                                        .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(badge_fg))
                                         .whitespace_nowrap()

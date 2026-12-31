@@ -158,7 +158,6 @@ pub enum HubAction {
     PinText(String),
     VoiceNote,
     StickyNote,
-    NewEmptyStickyNote,
     StickyNoteTab(String),
     AppendClipboardToNote(String),
     AnnotateNoteCard(String),
@@ -188,7 +187,6 @@ impl HubAction {
                 | Self::PinText(_)
                 | Self::VoiceNote
                 | Self::StickyNote
-                | Self::NewEmptyStickyNote
                 | Self::StickyNoteTab(_)
                 | Self::AppendClipboardToNote(_)
                 | Self::AnnotateNoteCard(_)

@@ -17,6 +17,12 @@ pub const LAYER_INPUT_OVERLAY: &str = "slate-input-overlay";
 pub const LAYER_COUNTDOWN: &str = "slate-countdown";
 pub const LAYER_OVERLAY: &str = "slate-overlay";
 
+pub const CONFIG_FILE: &str = "config.toml";
+pub const FAVORITES_FILE: &str = "favorites.json";
+pub const STAGE_SOCKET_FILE: &str = "stage.sock";
+pub const HUB_SOCKET_FILE: &str = "hub.sock";
+pub const AUTOSTART_DESKTOP_FILE: &str = "slate-tray.desktop";
+
 pub fn config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(APP_BIN))
 }

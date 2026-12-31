@@ -126,11 +126,11 @@ pub enum StageIpcCommand {
 pub type NoteIpcCommand = StageIpcCommand;
 
 pub fn stage_socket_path() -> PathBuf {
-    paths::runtime_dir().join("stage.sock")
+    paths::runtime_dir().join(paths::STAGE_SOCKET_FILE)
 }
 
 pub fn hub_socket_path() -> PathBuf {
-    paths::runtime_dir().join("hub.sock")
+    paths::runtime_dir().join(paths::HUB_SOCKET_FILE)
 }
 
 pub fn format_relative_age_secs(updated_at: u64) -> String {

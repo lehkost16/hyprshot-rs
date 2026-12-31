@@ -156,7 +156,7 @@ impl Render for CardTooltipView {
                 row.child(
                     div()
                         .px(px(theme::SPACE_1))
-                        .py(px(1.0))
+                        .py(px(2.0))
                         .rounded(px(theme::R_BADGE))
                         .bg(self.key_bg)
                         .border_1()
@@ -196,7 +196,7 @@ pub fn card_tooltip_with_shortcut(
     let shadows = t.float_shadows();
     let mono_font = t.mono_font();
     let font_size = t.fs(12.0);
-    let key_font_size = t.fs(11.0);
+    let key_font_size = t.fs(12.0);
     move |_window, cx| {
         let text = text.clone();
         let shortcut = shortcut.clone();

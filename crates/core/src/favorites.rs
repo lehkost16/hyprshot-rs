@@ -69,7 +69,7 @@ impl VaultFavorites {
 }
 
 pub fn favorites_path() -> Option<PathBuf> {
-    paths::data_dir().map(|dir| dir.join("favorites.json"))
+    paths::data_dir().map(|dir| dir.join(paths::FAVORITES_FILE))
 }
 
 pub fn load_favorites() -> VaultFavorites {

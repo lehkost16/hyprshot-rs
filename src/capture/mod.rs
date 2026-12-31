@@ -211,9 +211,6 @@ pub fn run_smart_capture_with_options(
             }
             copy_res
         }
-        CaptureOutcome::PinClipboard => spawn_detached_self(&["pin"], None, debug),
-        CaptureOutcome::OpenGallery => spawn_detached_self(&["gallery"], None, debug),
-        CaptureOutcome::OpenSettings => spawn_detached_self(&["settings"], None, debug),
         CaptureOutcome::Copy { image, .. } => {
             let png = encode_fast_png(&image)?;
             save::save_image(&png, None, silent, notif_timeout)

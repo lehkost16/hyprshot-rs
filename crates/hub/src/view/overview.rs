@@ -59,7 +59,7 @@ fn filter_tab_item(
         .when(count > 0, |row| {
             row.child(
                 mono_text(t)
-                    .text_size(t.fs(11.0))
+                    .text_size(t.fs(12.0))
                     .text_color(rgb(t.text_muted))
                     .child(count.to_string()),
             )
@@ -106,10 +106,8 @@ impl HubView {
 
         let vp_w = f32::from(window.viewport_size().width);
         let s = t.ui_scale();
-        let rail_w = ((if vp_w < 840.0 * s { 204.0 } else { 228.0 }) * s).round();
-        let inspector_w = ((if vp_w < 920.0 * s { 276.0 } else { 304.0 }) * s)
-            .min(372.0)
-            .round();
+        let rail_w = hub_rail_width(vp_w, s);
+        let inspector_w = hub_inspector_width(vp_w, s);
         let avail_w = (vp_w - rail_w - inspector_w - 48.0 * s).max(320.0);
         let base_cols = if avail_w >= 1040.0 * s {
             4
@@ -156,8 +154,8 @@ impl HubView {
                             .max_w(t.sp(1440.0))
                             .flex()
                             .flex_col()
-                            .gap(t.sp(20.0))
-                            // Band 1: Unified Quick-Stage Launch Strip (4 Core Actions + Inline Delay)
+                            .gap(t.sp(16.0))
+                            // Band 1: Compact Quick-Stage Launch Strip (1 Primary + 3 Secondary + Inline Delay)
                             .child(
                                 div()
                                     .w_full()
@@ -185,7 +183,7 @@ impl HubView {
                                                 Some("capture-area.svg"),
                                                 Some("S"),
                                                 ButtonVariant::Primary,
-                                                ButtonSize::Lg,
+                                                ButtonSize::Md,
                                                 cx.listener(move |this, _, window, cx| {
                                                     let act = if timer_secs == 0 {
                                                         HubAction::SmartCapture
@@ -202,7 +200,7 @@ impl HubView {
                                                 Some("paste.svg"),
                                                 Some("P"),
                                                 ButtonVariant::Secondary,
-                                                ButtonSize::Lg,
+                                                ButtonSize::Md,
                                                 cx.listener(|this, _, window, cx| {
                                                     this.dispatch_action(
                                                         HubAction::PinClipboard,
@@ -214,11 +212,11 @@ impl HubView {
                                             .child(studio_button(
                                                 "stage-quick-note",
                                                 t,
-                                                "工作便贴",
+                                                "便贴",
                                                 Some("sticky.svg"),
                                                 Some("N"),
                                                 ButtonVariant::Secondary,
-                                                ButtonSize::Lg,
+                                                ButtonSize::Md,
                                                 cx.listener(|this, _, window, cx| {
                                                     this.dispatch_action(
                                                         HubAction::StickyNote,
@@ -227,56 +225,86 @@ impl HubView {
                                                     );
                                                 }),
                                             ))
-                                            .child(studio_button(
-                                                "stage-util-voice",
-                                                t,
-                                                if voice_active {
-                                                    "停止速记"
-                                                } else {
-                                                    "语音速记"
-                                                },
-                                                Some(if voice_active {
-                                                    "stop.svg"
-                                                } else {
-                                                    "mic.svg"
-                                                }),
-                                                Some("V"),
-                                                if voice_active {
-                                                    ButtonVariant::Danger
-                                                } else {
-                                                    ButtonVariant::Secondary
-                                                },
-                                                ButtonSize::Lg,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.dispatch_action(
-                                                        HubAction::VoiceNote,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    )
-                                    .child(
-                                        studio_button(
-                                            "stage-timer-cycle",
-                                            t,
-                                            format!("延时：{timer_text}"),
-                                            Some("timer.svg"),
-                                            None,
-                                            ButtonVariant::Ghost,
-                                            ButtonSize::Sm,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.cycle_self_timer(cx);
+                                            .when(cfg!(target_os = "linux"), |row| {
+                                                row.child(studio_button(
+                                                    "stage-util-voice",
+                                                    t,
+                                                    if voice_active {
+                                                        "停止速记"
+                                                    } else {
+                                                        "语音速记"
+                                                    },
+                                                    Some(if voice_active {
+                                                        "stop.svg"
+                                                    } else {
+                                                        "mic.svg"
+                                                    }),
+                                                    Some("V"),
+                                                    if voice_active {
+                                                        ButtonVariant::Danger
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    },
+                                                    ButtonSize::Md,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.dispatch_action(
+                                                            HubAction::VoiceNote,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ))
                                             }),
-                                        )
-                                        .font_family(t.mono_font())
-                                        .tooltip(
-                                            hub_tooltip(
+                                    )
+                                    .child({
+                                        let hover_bg = t.ctl_hover();
+                                        let active_bg = t.ctl_active();
+                                        let focus_ring = t.focus_ring();
+                                        div()
+                                            .id("stage-timer-cycle")
+                                            .h(t.sp(28.0))
+                                            .px(t.sp(8.0))
+                                            .rounded(px(theme::R_CONTROL))
+                                            .border_1()
+                                            .border_color(rgba(0x00000000))
+                                            .flex()
+                                            .items_center()
+                                            .gap(t.sp(4.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .active(move |s| s.bg(active_bg))
+                                            .focus(move |s| s.border_color(focus_ring))
+                                            .tooltip(hub_tooltip(
                                                 t,
                                                 "点击切换截图延时（即刻 / 3s / 5s / 10s）",
-                                            ),
-                                        ),
-                                    ),
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_self_timer(cx);
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("timer.svg")
+                                                    .size(t.sp(16.0))
+                                                    .text_color(rgb(t.text_secondary)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs(12.0))
+                                                    .text_color(rgb(t.text_secondary))
+                                                    .child("延时"),
+                                            )
+                                            .child(
+                                                mono_text(t)
+                                                    .text_size(t.fs(12.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(rgb(if timer_secs > 0 {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_primary
+                                                    }))
+                                                    .child(timer_text),
+                                            )
+                                    }),
                             )
                             // Band 2: Filter + Sort + New Sticky Note
                             .child(
@@ -349,57 +377,35 @@ impl HubView {
                                             )),
                                     )
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(t.sp(8.0))
-                                            .child(
-                                                segmented_trough(t)
-                                                    .child(segmented_item(
-                                                        "stage-sort-newest",
-                                                        t,
-                                                        "最新",
-                                                        self.vault_sort == VaultSort::Newest,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.vault_sort = VaultSort::Newest;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(segmented_item(
-                                                        "stage-sort-largest",
-                                                        t,
-                                                        "大小",
-                                                        self.vault_sort == VaultSort::Largest,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.vault_sort = VaultSort::Largest;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(segmented_item(
-                                                        "stage-sort-name",
-                                                        t,
-                                                        "名称",
-                                                        self.vault_sort == VaultSort::Name,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.vault_sort = VaultSort::Name;
-                                                            cx.notify();
-                                                        }),
-                                                    )),
-                                            )
-                                            .child(studio_button(
-                                                "stage-new-note",
+                                        segmented_trough(t)
+                                            .child(segmented_item(
+                                                "stage-sort-newest",
                                                 t,
-                                                "新建便贴",
-                                                Some("plus.svg"),
-                                                None,
-                                                ButtonVariant::Secondary,
-                                                ButtonSize::Sm,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.dispatch_action(
-                                                        HubAction::NewEmptyStickyNote,
-                                                        window,
-                                                        cx,
-                                                    );
+                                                "最新",
+                                                self.vault_sort == VaultSort::Newest,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.vault_sort = VaultSort::Newest;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(segmented_item(
+                                                "stage-sort-largest",
+                                                t,
+                                                "大小",
+                                                self.vault_sort == VaultSort::Largest,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.vault_sort = VaultSort::Largest;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(segmented_item(
+                                                "stage-sort-name",
+                                                t,
+                                                "名称",
+                                                self.vault_sort == VaultSort::Name,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.vault_sort = VaultSort::Name;
+                                                    cx.notify();
                                                 }),
                                             )),
                                     ),
@@ -465,7 +471,7 @@ impl HubView {
                                                             div()
                                                                 .text_size(t.fs(12.0))
                                                                 .text_color(rgb(t.text_muted))
-                                                                .child("工作便贴"),
+                                                                .child("便贴"),
                                                         ),
                                                 )
                                                 .child(

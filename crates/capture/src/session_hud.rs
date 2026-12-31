@@ -21,9 +21,9 @@ pub const VIEWFINDER_OUTER_GAP: i32 = 3;
 pub const VIEWFINDER_OUTER_PAD: i32 = 16;
 
 pub const HUD_PILL_PAD: i32 = 4;
-pub const HUD_PILL_RECORD_W: f32 = 228.0;
-pub const HUD_PILL_LONGSHOT_W: f32 = 268.0;
-pub const HUD_PILL_H: f32 = 40.0;
+pub const HUD_PILL_RECORD_W: f32 = theme::PILL_RECORD_W;
+pub const HUD_PILL_LONGSHOT_W: f32 = theme::PILL_LONGSHOT_W;
+pub const HUD_PILL_H: f32 = theme::PILL_HEIGHT;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ViewfinderBorderSpec {
@@ -614,7 +614,7 @@ pub fn render_hud_pill_argb8888(
 
     if state.kind == HudPillKind::Longshot && state.stitched_px > 0 {
         let badge = format!("{}px", state.stitched_px);
-        let badge_sz = 11.0 * s;
+        let badge_sz = 12.0 * s;
         let max_right = layout.drag_x1 * s - 4.0 * s;
         if cursor_x + measure_text_size(&badge, badge_sz).0 <= max_right {
             render_text_at(

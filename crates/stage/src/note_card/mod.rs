@@ -2763,12 +2763,12 @@ impl Render for StickyNoteView {
                             bar.child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
+                                    .px(px(ui_theme::SPACE_2))
+                                    .py(px(2.0))
+                                    .rounded(px(ui_theme::R_BADGE))
                                     .bg(t.ctl_fill())
-                                    .font_family("monospace")
-                                    .text_size(header_px(&t, 10.0))
+                                    .font_family(t.mono_font())
+                                    .text_size(header_px(&t, 12.0))
                                     .text_color(ink_alpha(t.text_muted, opacity))
                                     .child(badge),
                             )
@@ -2797,7 +2797,7 @@ impl Render for StickyNoteView {
                                     })
                                     .flex()
                                     .items_center()
-                                    .text_size(header_px(&t, 11.0))
+                                    .text_size(header_px(&t, 12.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(if is_raw { t.accent } else { t.text_muted }))
                                     .cursor_pointer()
@@ -2908,8 +2908,8 @@ impl Render for StickyNoteView {
                                 .flex_1()
                                 .min_w_0()
                                 .h(header_px(&t, 24.0))
-                                .px(px(6.0))
-                                .rounded(px(6.0))
+                                .px(px(ui_theme::SPACE_2))
+                                .rounded(px(ui_theme::R_BADGE))
                                 .bg(surface_alpha(pal.card_bg, opacity))
                                 .border_1()
                                 .border_color(rgb(t.accent))
@@ -2947,12 +2947,12 @@ impl Render for StickyNoteView {
                                 .max_w_full()
                                 .min_w_0()
                                 .h(header_px(&t, 24.0))
-                                .px(header_px(&t, 6.0))
-                                .rounded(px(6.0))
+                                .px(header_px(&t, 8.0))
+                                .rounded(px(ui_theme::R_BADGE))
                                 .bg(trigger_bg)
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(ui_theme::SPACE_1))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(icon_hover))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2968,7 +2968,7 @@ impl Render for StickyNoteView {
                                         .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .text_size(header_px(&t, 12.5))
+                                        .text_size(header_px(&t, 13.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(ink_alpha(t.text_primary, opacity))
                                         .child(active_label),
@@ -2978,8 +2978,8 @@ impl Render for StickyNoteView {
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_size(header_px(&t, 11.0))
-                                            .font_family("monospace")
+                                            .text_size(header_px(&t, 12.0))
+                                            .font_family(t.mono_font())
                                             .text_color(ink_alpha(t.text_muted, opacity))
                                             .child(format!("{}/{tab_count}", active_idx + 1)),
                                     )
@@ -3053,7 +3053,7 @@ impl Render for StickyNoteView {
                             div()
                                 .id("sticky-tint-cycle")
                                 .size(header_px(&t, 24.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui_theme::R_BADGE))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3102,7 +3102,7 @@ impl Render for StickyNoteView {
                             div()
                                 .id("sticky-hide")
                                 .size(header_px(&t, 24.0))
-                                .rounded(px(6.0))
+                                .rounded(px(ui_theme::R_BADGE))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3181,11 +3181,11 @@ impl Render for StickyNoteView {
                                 bar.child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(t.sp(6.0))
-                                        .py(px(1.0))
+                                        .px(t.sp(8.0))
+                                        .py(px(2.0))
                                         .rounded(px(ui_theme::R_BADGE))
                                         .bg(t.ctl_fill())
-                                        .text_size(t.fs(11.0))
+                                        .text_size(t.fs(12.0))
                                         .text_color(ink_alpha(t.text_muted, opacity))
                                         .whitespace_nowrap()
                                         .child("点击复制 · Esc 编辑"),
@@ -3195,7 +3195,7 @@ impl Render for StickyNoteView {
                                 div()
                                     .flex_shrink_0()
                                     .font_family(t.mono_font())
-                                    .text_size(t.fs(11.0))
+                                    .text_size(t.fs(12.0))
                                     .text_color(ink_alpha(count_color, opacity))
                                     .whitespace_nowrap()
                                     .child(count_text),
@@ -3651,7 +3651,7 @@ impl Render for StickyNoteView {
                                     .gap(t.sp(4.0))
                                     .child(
                                         div()
-                                            .text_size(t.fs(11.0))
+                                            .text_size(t.fs(12.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(ink_alpha(t.text_muted, opacity))
                                             .child("快捷键速查"),
@@ -3675,7 +3675,7 @@ impl Render for StickyNoteView {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(t.sp(8.0))
-                                                .text_size(t.fs(11.0))
+                                                .text_size(t.fs(12.0))
                                                 .child(
                                                     div()
                                                         .text_color(ink_alpha(
@@ -3687,7 +3687,7 @@ impl Render for StickyNoteView {
                                                 .child(
                                                     div()
                                                         .font_family(t.mono_font())
-                                                        .text_size(t.fs(10.0))
+                                                        .text_size(t.fs(12.0))
                                                         .text_color(ink_alpha(
                                                             t.text_secondary,
                                                             opacity,
@@ -3718,7 +3718,7 @@ impl Render for StickyNoteView {
                     .child(
                         div()
                             .px(t.sp(12.0))
-                            .py(t.sp(6.0))
+                            .py(t.sp(8.0))
                             .rounded(px(ui_theme::R_CONTROL))
                             .bg(rgb(pill_bg))
                             .border_1()
@@ -3726,7 +3726,7 @@ impl Render for StickyNoteView {
                             .shadow(t.float_shadows())
                             .flex()
                             .items_center()
-                            .gap(t.sp(6.0))
+                            .gap(t.sp(8.0))
                             .child(
                                 svg()
                                     .path(if fb.is_error {
@@ -3909,7 +3909,7 @@ fn menu_action_row(
             row.child(
                 div()
                     .whitespace_nowrap()
-                    .text_size(t.fs(11.0))
+                    .text_size(t.fs(12.0))
                     .font_family(t.mono_font())
                     .text_color(rgb(t.text_muted))
                     .child(sc),
@@ -3945,7 +3945,7 @@ fn seg_mode_btn(
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .text_size(header_px(t, 11.0))
+        .text_size(header_px(t, 12.0))
         .font_weight(if active {
             gpui::FontWeight::MEDIUM
         } else {
@@ -4014,7 +4014,7 @@ pub(crate) fn header_icon_btn(
     div()
         .id(id)
         .size(header_px(t, 24.0))
-        .rounded(px(6.0))
+        .rounded(px(ui_theme::R_BADGE))
         .when(active, |d| {
             d.bg(t.segmented_pill_bg())
                 .border_1()

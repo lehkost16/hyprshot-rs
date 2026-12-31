@@ -3,10 +3,8 @@
 //! keep identical 4px rhythm, neutral surfaces, release-click controls, and copy.
 
 use crate::assets::SlateAssets;
-use crate::clipboard::{
-    copy_text_to_clipboard, read_image_from_clipboard, read_text_from_clipboard,
-};
-use crate::ocr::{self, OcrModelPreset, OcrPreferences, TranslateDirection, TranslateResult};
+use crate::clipboard::copy_text_to_clipboard;
+use crate::ocr::{self, TranslateDirection, TranslateResult};
 use crate::ui::primitives::{
     ButtonSize, ButtonVariant, mono_text, segmented_item, segmented_trough, status_dot,
     studio_button, studio_card, studio_icon_button,
@@ -42,12 +40,6 @@ pub struct OcrActionStripProps<'a> {
 
 /// Crisp top action strip replacing heavy 3-card hero grids across standalone OCR and Hub.
 pub fn ocr_action_strip(t: &StudioTheme, props: OcrActionStripProps<'_>) -> Div {
-    let has_capture = props.capture_screen.is_some();
-    let clip_variant = if has_capture {
-        ButtonVariant::Secondary
-    } else {
-        ButtonVariant::Primary
-    };
     let status_color = if props.model_ready {
         t.success
     } else {
@@ -138,7 +130,7 @@ pub fn ocr_action_strip(t: &StudioTheme, props: OcrActionStripProps<'_>) -> Div 
                         "导入剪贴板",
                         Some("paste.svg"),
                         None,
-                        clip_variant,
+                        ButtonVariant::Secondary,
                         ButtonSize::Md,
                         move |ev, window, cx| handler(ev, window, cx),
                     ))
@@ -225,7 +217,7 @@ pub fn ocr_translate_bar(
                 },
                 Some("translate.svg"),
                 None,
-                ButtonVariant::Primary,
+                ButtonVariant::Secondary,
                 ButtonSize::Md,
                 on_translate,
             ))
@@ -581,10 +573,7 @@ struct OcrResultView {
     translated: Option<TranslateResult>,
     translate_error: Option<String>,
     translating: bool,
-    recognizing: bool,
     translator_available: bool,
-    active_model: OcrModelPreset,
-    model_ready: bool,
     status: StatusState,
     selected_action: Arc<Mutex<Option<OcrWindowAction>>>,
 }
@@ -609,12 +598,6 @@ impl OcrResultView {
         } else {
             StatusState::Ready("已复制全文".to_string())
         };
-        let active_model = OcrModelPreset::ALL
-            .iter()
-            .copied()
-            .find(|&p| ocr::is_preset_installed(p))
-            .unwrap_or_else(|| OcrPreferences::default().primary_preset());
-        let model_ready = ocr::is_preset_installed(active_model);
 
         let initial_text = full_text;
         let theme_for_ed = theme.clone();
@@ -656,10 +639,7 @@ impl OcrResultView {
             translated: None,
             translate_error: None,
             translating: false,
-            recognizing: false,
             translator_available: ocr::is_translator_available(),
-            active_model,
-            model_ready,
             status,
             selected_action,
         }
@@ -684,67 +664,6 @@ impl OcrResultView {
             ed.reset("");
             cx.notify();
         });
-        cx.notify();
-    }
-
-    fn import_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.recognizing {
-            return;
-        }
-        if let Some(bytes) = read_image_from_clipboard() {
-            self.recognizing = true;
-            self.translated = None;
-            self.translate_error = None;
-            self.status = StatusState::Busy("提字中…".to_string());
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let rgba = image::load_from_memory(&bytes)?.to_rgba8();
-                        ocr::recognize_image(&rgba)
-                    })
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    view.recognizing = false;
-                    match result {
-                        Ok(lines) if lines.is_empty() => {
-                            view.status = StatusState::Ready("剪贴板图片未检测到文字".to_string());
-                        }
-                        Ok(lines) => {
-                            let joined = lines.join("\n");
-                            let _ = copy_text_to_clipboard(&joined);
-                            view.source_input.update(cx, |ed, cx| {
-                                ed.reset(&joined);
-                                cx.notify();
-                            });
-                            view.status = StatusState::Ready("已提字并复制".to_string());
-                        }
-                        Err(err) => {
-                            view.status = StatusState::Error(format!("提字失败: {err}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        if let Some(text) = read_text_from_clipboard() {
-            let trimmed = text.trim().to_string();
-            if !trimmed.is_empty() {
-                self.translated = None;
-                self.translate_error = None;
-                self.source_input.update(cx, |ed, cx| {
-                    ed.reset(&trimmed);
-                    cx.notify();
-                });
-                self.status = StatusState::Ready("已载入剪贴板文本".to_string());
-                cx.notify();
-                return;
-            }
-        }
-        self.status = StatusState::Error("剪贴板中没有图片或文本".to_string());
         cx.notify();
     }
 
@@ -954,21 +873,6 @@ impl Render for OcrResultView {
         .when(!stack_columns, |d| d.flex_1().min_w_0())
         .when(stack_columns, |d| d.w_full());
 
-        let action_strip = ocr_action_strip(
-            t,
-            OcrActionStripProps {
-                id_prefix: "ocr-popup-strip",
-                capture_screen: None,
-                import_clipboard: Some(Box::new(cx.listener(|this, _, _, cx| {
-                    this.import_from_clipboard(cx);
-                }))),
-                pick_file: None,
-                model_label: self.active_model.label(),
-                model_ready: self.model_ready,
-                on_open_models: None,
-            },
-        );
-
         let translate_bar = ocr_translate_bar(
             "ocr-popup-dir",
             t,
@@ -1047,7 +951,7 @@ impl Render for OcrResultView {
                             )
                             .child(
                                 div()
-                                    .text_size(t.fs(14.0))
+                                    .text_size(t.fs(16.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgb(t.text_primary))
                                     .child("识字翻译"),
@@ -1109,7 +1013,7 @@ impl Render for OcrResultView {
                             )),
                     ),
             )
-            // Main Body: Source Strip + Direction Bar + Full-Height Neutral Dual-Pane Workbench
+            // Main Body: Focused Result + On-Demand Translate Dual-Pane (full workbench lives in Hub)
             .child(
                 div()
                     .id("ocr-workbench-scroll")
@@ -1120,7 +1024,6 @@ impl Render for OcrResultView {
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_4))
-                    .child(action_strip)
                     .child(translate_bar)
                     .child(ocr_dual_pane(stack_columns, left_pane, right_pane)),
             )

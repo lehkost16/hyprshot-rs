@@ -5,6 +5,25 @@ use slate_core::NoteTint;
 // Hub-Specific Domain Helpers Built Strictly on `slate_ui::ui::{theme, primitives}`
 // =============================================================================
 
+pub(super) fn hub_rail_width(viewport_w: f32, ui_scale: f32) -> f32 {
+    ((if viewport_w < 840.0 * ui_scale {
+        204.0
+    } else {
+        228.0
+    }) * ui_scale)
+        .round()
+}
+
+pub(super) fn hub_inspector_width(viewport_w: f32, ui_scale: f32) -> f32 {
+    ((if viewport_w < 920.0 * ui_scale {
+        276.0
+    } else {
+        304.0
+    }) * ui_scale)
+        .min(372.0)
+        .round()
+}
+
 pub(super) fn hex_rgb_to_array(hex: u32) -> [u8; 3] {
     [
         ((hex >> 16) & 0xFF) as u8,
@@ -45,7 +64,7 @@ pub(super) fn sanitize_preview_tabs(text: &str) -> String {
     text.replace('\t', "  ")
 }
 
-/// Real-tint paper wash tokens harmonized with the crisp slate-stone light & dark ramp.
+/// Paper wash tokens sourced directly from `StudioTheme::note_paper_palette` so Hub matches floating cards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct NotePaperStyle {
     pub well_bg: u32,
@@ -54,57 +73,11 @@ pub(super) struct NotePaperStyle {
 }
 
 pub(super) fn note_paper_style(tint: NoteTint, t: &StudioTheme) -> NotePaperStyle {
-    match (tint, t.is_dark) {
-        (NoteTint::Paper, false) => NotePaperStyle {
-            well_bg: t.bg_canvas,
-            swatch_hex: 0xE5E8EE,
-            accent_strip: None,
-        },
-        (NoteTint::Paper, true) => NotePaperStyle {
-            well_bg: t.bg_canvas,
-            swatch_hex: 0x4C525E,
-            accent_strip: None,
-        },
-        (NoteTint::Amber, false) => NotePaperStyle {
-            well_bg: 0xFFFBF0,
-            swatch_hex: 0xF0C962,
-            accent_strip: Some(0xD4A234),
-        },
-        (NoteTint::Amber, true) => NotePaperStyle {
-            well_bg: 0x26221A,
-            swatch_hex: 0xC49A3A,
-            accent_strip: Some(0xCCA042),
-        },
-        (NoteTint::Sage, false) => NotePaperStyle {
-            well_bg: 0xF3FAF5,
-            swatch_hex: 0x7EC49A,
-            accent_strip: Some(0x3B9468),
-        },
-        (NoteTint::Sage, true) => NotePaperStyle {
-            well_bg: 0x1A2520,
-            swatch_hex: 0x4E916A,
-            accent_strip: Some(0x52A478),
-        },
-        (NoteTint::Sky, false) => NotePaperStyle {
-            well_bg: 0xF2F7FE,
-            swatch_hex: 0x82B4EE,
-            accent_strip: Some(0x3B76C4),
-        },
-        (NoteTint::Sky, true) => NotePaperStyle {
-            well_bg: 0x1A222E,
-            swatch_hex: 0x4E7EB8,
-            accent_strip: Some(0x5A90D6),
-        },
-        (NoteTint::Rose, false) => NotePaperStyle {
-            well_bg: 0xFEF5F6,
-            swatch_hex: 0xEC9DAA,
-            accent_strip: Some(0xC95C74),
-        },
-        (NoteTint::Rose, true) => NotePaperStyle {
-            well_bg: 0x281D22,
-            swatch_hex: 0xB56072,
-            accent_strip: Some(0xC46A7E),
-        },
+    let p = t.note_paper_palette(tint);
+    NotePaperStyle {
+        well_bg: p.well_bg,
+        swatch_hex: p.swatch_hex,
+        accent_strip: p.accent_strip,
     }
 }
 
@@ -441,7 +414,7 @@ pub(super) fn color_value_row(
         )
 }
 
-/// Wayland file drag requires the active pointer-press serial (`on_mouse_down`).
+/// Quiet borderless drag row for Wayland file drag (requires active pointer-press serial).
 pub(super) fn gallery_drag_button(
     id: impl Into<ElementId>,
     t: &StudioTheme,
@@ -449,24 +422,18 @@ pub(super) fn gallery_drag_button(
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = t.ctl_hover();
-    let hover_border = t.border_strong();
     let active_bg = t.ctl_active();
     div()
         .id(id)
-        .flex_1()
-        .min_w_0()
+        .w_full()
         .h(t.sp(32.0))
         .px(t.sp(8.0))
         .rounded(px(theme::R_CONTROL))
-        .bg(rgb(t.bg_surface))
-        .border_1()
-        .border_color(t.border_subtle())
         .flex()
         .items_center()
-        .justify_center()
         .gap(t.sp(8.0))
         .cursor_grab()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
         .on_mouse_down(MouseButton::Left, handler)
         .child(
@@ -478,8 +445,7 @@ pub(super) fn gallery_drag_button(
         .child(
             div()
                 .whitespace_nowrap()
-                .text_size(t.fs(12.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_size(t.fs(13.0))
                 .text_color(rgb(t.text_primary))
                 .child(label),
         )

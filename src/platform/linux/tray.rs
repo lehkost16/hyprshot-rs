@@ -34,7 +34,11 @@ static MENU_REVISION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 
 pub fn autostart_desktop_path() -> Option<PathBuf> {
     let config_dir = dirs::config_dir()?;
-    Some(config_dir.join("autostart").join("slate-tray.desktop"))
+    Some(
+        config_dir
+            .join("autostart")
+            .join(slate_core::paths::AUTOSTART_DESKTOP_FILE),
+    )
 }
 
 pub fn is_autostart_enabled() -> bool {

@@ -582,7 +582,7 @@ impl BorderSamples {
         Self {
             frames: Vec::new(),
             seen: 0,
-            random: 0x485953484f54,
+            random: 0x534C41544530,
         }
     }
 

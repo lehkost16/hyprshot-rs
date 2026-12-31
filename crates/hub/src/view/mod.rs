@@ -411,7 +411,7 @@ impl HubView {
             ed.enter_inserts_newline = true;
             ed.soft_wrap = true;
             ed.min_height = (136.0 * ui_scale).round();
-            ed.font_size = 13.5 * ui_scale;
+            ed.font_size = 13.0 * ui_scale;
             ed
         });
         cx.subscribe(
@@ -687,7 +687,7 @@ impl HubView {
         self.card_text_input.update(cx, |ed, _| {
             ed.apply_theme(t);
             ed.min_height = (136.0 * ui_scale).round();
-            ed.font_size = 13.5 * ui_scale;
+            ed.font_size = 13.0 * ui_scale;
         });
         self.new_tool_name_input.update(cx, |ed, _| {
             ed.apply_theme(t);
@@ -2417,7 +2417,9 @@ impl Render for HubView {
                     "l" | "L" => this.dispatch_action(HubAction::Longshot, window, cx),
                     "n" | "N" => this.dispatch_action(HubAction::StickyNote, window, cx),
                     "p" | "P" => this.dispatch_action(HubAction::PinClipboard, window, cx),
-                    "v" | "V" => this.dispatch_action(HubAction::VoiceNote, window, cx),
+                    "v" | "V" if cfg!(target_os = "linux") => {
+                        this.dispatch_action(HubAction::VoiceNote, window, cx)
+                    }
                     "t" | "T" => this.dispatch_action(HubAction::Ocr, window, cx),
                     "c" | "C" => this.dispatch_action(HubAction::ColorPicker, window, cx),
                     "q" | "Q" => this.dispatch_action(HubAction::ScanQr, window, cx),

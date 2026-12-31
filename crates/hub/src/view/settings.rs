@@ -11,7 +11,7 @@ fn nearest_option_key<'a>(val: f32, options: &[(f32, &'a str)]) -> &'a str {
 
 impl HubView {
     // -------------------------------------------------------------------------
-    // Consolidated 3-Tab Settings (`max_w(760px)`, strict 4px grid)
+    // Consolidated 3-Tab Settings (`max_w(820px)`, strict 4px grid)
     // -------------------------------------------------------------------------
 
     pub(super) fn render_settings(
@@ -468,7 +468,7 @@ impl HubView {
                         )),
                 ))
             })
-            // 5. Environment Diagnostics (plain Chinese status items, 8px radius — no 999 pills)
+            // 5. Environment Diagnostics (clean typographic status rows — no decorative chips)
             .child(settings_group(
                 t,
                 if cfg!(target_os = "macos") {
@@ -476,38 +476,67 @@ impl HubView {
                 } else {
                     "环境状态"
                 },
-                Some(match t.source_label.as_str() {
-                    "宣纸浅色" => "浅色板岩".to_string(),
-                    "石板深色" => "深色板岩".to_string(),
-                    other => other.to_string(),
-                }),
+                Some(t.source_label.clone()),
                 studio_card(t)
                     .p(t.sp(16.0))
                     .gap(t.sp(12.0))
-                    .child(div().flex().flex_wrap().gap(t.sp(8.0)).children(
-                        health_checks.into_iter().map(|hc| {
-                            div()
-                                .h(t.sp(28.0))
-                                .px(t.sp(12.0))
-                                .rounded(px(theme::R_CONTROL))
-                                .bg(t.ctl_fill())
-                                .border_1()
-                                .border_color(t.border_subtle())
-                                .flex()
-                                .items_center()
-                                .gap(t.sp(8.0))
-                                .child(status_dot(
-                                    if hc.ok { t.success } else { t.danger },
-                                    6.0,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(t.fs(12.0))
-                                        .text_color(rgb(t.text_primary))
-                                        .child(hc.name),
-                                )
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(t.sp(8.0))
+                            .children(health_checks.chunks(2).map(|pair| {
+                                let mut row = div().w_full().flex().flex_row().gap(t.sp(16.0));
+                                for hc in pair {
+                                    row = row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(t.sp(28.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(t.sp(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(t.sp(8.0))
+                                                    .min_w_0()
+                                                    .child(status_dot(
+                                                        if hc.ok { t.success } else { t.danger },
+                                                        6.0,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_ellipsis()
+                                                            .text_size(t.fs(13.0))
+                                                            .text_color(rgb(t.text_primary))
+                                                            .child(hc.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(t.fs(12.0))
+                                                    .text_color(rgb(if hc.ok {
+                                                        t.text_muted
+                                                    } else {
+                                                        t.danger
+                                                    }))
+                                                    .child(if hc.ok { "正常" } else { "未就绪" }),
+                                            ),
+                                    );
+                                }
+                                if pair.len() == 1 {
+                                    row = row.child(div().flex_1().min_w_0());
+                                }
+                                row
+                            })),
+                    )
                     .when(cfg!(target_os = "macos"), |c| {
                         c.child(divider(t)).child(path_row(
                             "settings-macos-privacy",
@@ -1283,219 +1312,225 @@ impl HubView {
                             )
                     })),
             ))
-            // 2. Offline Voice ASR (TinyASR)
-            .child(settings_group(
-                t,
-                "离线语音速记 (TinyASR)",
-                None,
-                studio_card(t)
-                    .p(t.sp(16.0))
-                    .gap(t.sp(12.0))
-                    .child(compact_toggle_row(
-                        t,
-                        "mic.svg",
-                        "缺省时自动下载",
-                        voice_auto_dl,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_voice_auto_download(cx);
-                        }),
-                    ))
-                    .child(divider(t))
-                    .child(segmented_row_id(
-                        "voice-lang",
-                        t,
-                        "translate.svg",
-                        "默认语言",
-                        voice_lang.code(),
-                        &[("zh", "中文"), ("en", "英文"), ("yue", "粤语")],
-                        cx,
-                        |this, val, cx| {
-                            this.config.voice.language = val.to_string();
-                            this.persist_change("已保存", cx);
-                        },
-                    ))
-                    .child(divider(t))
-                    .child(segmented_row_id(
-                        "voice-target",
-                        t,
-                        "sticky.svg",
-                        "完成后",
-                        voice_target,
-                        &[
-                            ("note", "存入便贴"),
-                            ("copy", "仅复制"),
-                            ("pin", "贴为浮卡"),
-                        ],
-                        cx,
-                        |this, val, cx| {
-                            this.config.voice.default_target = val.to_string();
-                            this.persist_change("已保存", cx);
-                        },
-                    ))
-                    .child(divider(t))
-                    .children(AsrLanguage::ALL.into_iter().enumerate().map(|(idx, lang)| {
-                        let installed = self.is_asr_cached_installed(lang);
-                        let is_downloading = asr_downloading == Some(lang);
-                        let is_default = lang == voice_lang;
-                        let lang_tag = match lang {
-                            AsrLanguage::Zh => "中文",
-                            AsrLanguage::En => "英文",
-                            AsrLanguage::Yue => "粤语",
-                        };
+            // 2. Offline Voice ASR (TinyASR, Linux mic capture only)
+            .when(cfg!(target_os = "linux"), |col| {
+                col.child(settings_group(
+                    t,
+                    "离线语音速记 (TinyASR)",
+                    None,
+                    studio_card(t)
+                        .p(t.sp(16.0))
+                        .gap(t.sp(12.0))
+                        .child(compact_toggle_row(
+                            t,
+                            "mic.svg",
+                            "缺省时自动下载",
+                            voice_auto_dl,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_voice_auto_download(cx);
+                            }),
+                        ))
+                        .child(divider(t))
+                        .child(segmented_row_id(
+                            "voice-lang",
+                            t,
+                            "translate.svg",
+                            "默认语言",
+                            voice_lang.code(),
+                            &[("zh", "中文"), ("en", "英文"), ("yue", "粤语")],
+                            cx,
+                            |this, val, cx| {
+                                this.config.voice.language = val.to_string();
+                                this.persist_change("已保存", cx);
+                            },
+                        ))
+                        .child(divider(t))
+                        .child(segmented_row_id(
+                            "voice-target",
+                            t,
+                            "sticky.svg",
+                            "完成后",
+                            voice_target,
+                            &[
+                                ("note", "存入便贴"),
+                                ("copy", "仅复制"),
+                                ("pin", "贴为浮卡"),
+                            ],
+                            cx,
+                            |this, val, cx| {
+                                this.config.voice.default_target = val.to_string();
+                                this.persist_change("已保存", cx);
+                            },
+                        ))
+                        .child(divider(t))
+                        .children(AsrLanguage::ALL.into_iter().enumerate().map(|(idx, lang)| {
+                            let installed = self.is_asr_cached_installed(lang);
+                            let is_downloading = asr_downloading == Some(lang);
+                            let is_default = lang == voice_lang;
+                            let lang_tag = match lang {
+                                AsrLanguage::Zh => "中文",
+                                AsrLanguage::En => "英文",
+                                AsrLanguage::Yue => "粤语",
+                            };
 
-                        div()
-                            .w_full()
-                            .min_h(t.sp(36.0))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(t.sp(12.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(t.sp(8.0))
-                                    .child(
-                                        div()
-                                            .h(t.sp(24.0))
-                                            .px(t.sp(8.0))
-                                            .rounded(px(theme::R_BADGE))
-                                            .bg(if is_default {
-                                                rgb(t.accent_bg).into()
-                                            } else {
-                                                t.ctl_fill()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .text_size(t.fs(12.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(if is_default {
-                                                t.accent
-                                            } else {
-                                                t.text_muted
-                                            }))
-                                            .child(lang_tag),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(t.fs(13.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(rgb(t.text_primary))
-                                            .child(lang.label()),
-                                    )
-                                    .child(
-                                        mono_text(t)
-                                            .text_size(t.fs(12.0))
-                                            .text_color(rgb(t.text_muted))
-                                            .child(lang.subtitle()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(t.sp(8.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(t.sp(8.0))
-                                            .child(status_dot(
-                                                if installed { t.success } else { t.text_muted },
-                                                6.0,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .whitespace_nowrap()
-                                                    .text_size(t.fs(12.0))
-                                                    .text_color(rgb(if installed {
-                                                        t.text_secondary
+                            div()
+                                .w_full()
+                                .min_h(t.sp(36.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(t.sp(12.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(t.sp(8.0))
+                                        .child(
+                                            div()
+                                                .h(t.sp(24.0))
+                                                .px(t.sp(8.0))
+                                                .rounded(px(theme::R_BADGE))
+                                                .bg(if is_default {
+                                                    rgb(t.accent_bg).into()
+                                                } else {
+                                                    t.ctl_fill()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .text_size(t.fs(12.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(if is_default {
+                                                    t.accent
+                                                } else {
+                                                    t.text_muted
+                                                }))
+                                                .child(lang_tag),
+                                        )
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(t.fs(13.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_primary))
+                                                .child(lang.label()),
+                                        )
+                                        .child(
+                                            mono_text(t)
+                                                .text_size(t.fs(12.0))
+                                                .text_color(rgb(t.text_muted))
+                                                .child(lang.subtitle()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(t.sp(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(t.sp(8.0))
+                                                .child(status_dot(
+                                                    if installed {
+                                                        t.success
                                                     } else {
                                                         t.text_muted
-                                                    }))
-                                                    .child(if installed {
-                                                        "已就绪"
-                                                    } else {
-                                                        "未下载"
-                                                    }),
-                                            ),
-                                    )
-                                    .child(if is_downloading {
-                                        div()
-                                            .px(t.sp(8.0))
-                                            .text_size(t.fs(12.0))
-                                            .text_color(rgb(t.accent))
-                                            .child("下载中…")
-                                            .into_any_element()
-                                    } else if !installed {
-                                        studio_button(
-                                            ("asr-dl", idx),
-                                            t,
-                                            "下载",
-                                            None,
-                                            None,
-                                            ButtonVariant::Primary,
-                                            ButtonSize::Sm,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.download_asr_language(lang, cx);
-                                            }),
+                                                    },
+                                                    6.0,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .whitespace_nowrap()
+                                                        .text_size(t.fs(12.0))
+                                                        .text_color(rgb(if installed {
+                                                            t.text_secondary
+                                                        } else {
+                                                            t.text_muted
+                                                        }))
+                                                        .child(if installed {
+                                                            "已就绪"
+                                                        } else {
+                                                            "未下载"
+                                                        }),
+                                                ),
                                         )
-                                        .into_any_element()
-                                    } else if self.confirm_delete_asr == Some(lang) {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(theme::SPACE_1))
-                                            .child(studio_button(
-                                                ("asr-del-confirm", idx),
+                                        .child(if is_downloading {
+                                            div()
+                                                .px(t.sp(8.0))
+                                                .text_size(t.fs(12.0))
+                                                .text_color(rgb(t.accent))
+                                                .child("下载中…")
+                                                .into_any_element()
+                                        } else if !installed {
+                                            studio_button(
+                                                ("asr-dl", idx),
                                                 t,
-                                                "确认删除",
+                                                "下载",
                                                 None,
                                                 None,
-                                                ButtonVariant::Danger,
+                                                ButtonVariant::Primary,
                                                 ButtonSize::Sm,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.delete_asr_language(lang, cx);
+                                                    this.download_asr_language(lang, cx);
                                                 }),
-                                            ))
-                                            .child(studio_button(
-                                                ("asr-del-cancel", idx),
+                                            )
+                                            .into_any_element()
+                                        } else if self.confirm_delete_asr == Some(lang) {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(theme::SPACE_1))
+                                                .child(studio_button(
+                                                    ("asr-del-confirm", idx),
+                                                    t,
+                                                    "确认删除",
+                                                    None,
+                                                    None,
+                                                    ButtonVariant::Danger,
+                                                    ButtonSize::Sm,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.delete_asr_language(lang, cx);
+                                                    }),
+                                                ))
+                                                .child(studio_button(
+                                                    ("asr-del-cancel", idx),
+                                                    t,
+                                                    "取消",
+                                                    None,
+                                                    None,
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Sm,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.confirm_delete_asr = None;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .into_any_element()
+                                        } else {
+                                            studio_icon_button(
+                                                ("asr-del", idx),
                                                 t,
-                                                "取消",
-                                                None,
-                                                None,
+                                                "trash.svg",
                                                 ButtonVariant::Ghost,
                                                 ButtonSize::Sm,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.confirm_delete_asr = None;
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_delete_asr = Some(lang);
+                                                    this.confirm_delete_ocr = None;
                                                     cx.notify();
                                                 }),
-                                            ))
+                                            )
+                                            .tooltip(hub_tooltip(t, "删除本地语音模型"))
                                             .into_any_element()
-                                    } else {
-                                        studio_icon_button(
-                                            ("asr-del", idx),
-                                            t,
-                                            "trash.svg",
-                                            ButtonVariant::Ghost,
-                                            ButtonSize::Sm,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.confirm_delete_asr = Some(lang);
-                                                this.confirm_delete_ocr = None;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .tooltip(hub_tooltip(t, "删除本地语音模型"))
-                                        .into_any_element()
-                                    }),
-                            )
-                    })),
-            ))
+                                        }),
+                                )
+                        })),
+                ))
+            })
             // 3. External Custom Commands (also surfaced 1-click in Left Rail)
             .child(settings_group(
                 t,

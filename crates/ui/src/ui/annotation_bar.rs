@@ -47,7 +47,7 @@ pub fn tool_identity_pill(
                 .items_center()
                 .justify_center()
                 .font_family(t.mono_font())
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(rgb(t.text_muted))
                 .child(shortcut),

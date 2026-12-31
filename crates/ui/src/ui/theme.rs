@@ -36,7 +36,18 @@ pub const DARK_ACCENT_EMERALD: u32 = 0x6BBF96;
 pub const DARK_ACCENT_AMBER: u32 = 0xD9A959;
 
 /// Monospace family used for tabular figures, shortcut keycaps, timers, and color specs.
+#[cfg(target_os = "macos")]
+pub const FONT_MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+pub const FONT_MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const FONT_MONO: &str = "monospace";
+
+// Canonical 3-step body type scale (+ title) shared across Hub, Stage, and Capture UI.
+pub const FS_META: f32 = 12.0;
+pub const FS_BODY: f32 = 13.0;
+pub const FS_HEADING: f32 = 14.0;
+pub const FS_TITLE: f32 = 16.0;
 
 // Strict 4px spacing scale constants.
 pub const SPACE_1: f32 = 4.0;
@@ -47,12 +58,30 @@ pub const SPACE_5: f32 = 20.0;
 pub const SPACE_6: f32 = 24.0;
 pub const SPACE_8: f32 = 32.0;
 
-// Nested corner radius tokens (`inner = outer - padding`, min 4px).
+// Nested corner radius tokens (`inner = outer - padding`, min 4px; 2px micro for OCR boxes).
 pub const R_PANEL: f32 = 16.0;
 pub const R_CARD: f32 = 12.0;
 pub const R_TROUGH: f32 = 10.0;
 pub const R_CONTROL: f32 = 8.0;
 pub const R_BADGE: f32 = 4.0;
+pub const R_MICRO: f32 = 2.0;
+
+// Shared floating control pill dimensions consumed by GPUI pill and Wayland session HUD.
+pub const PILL_RECORD_W: f32 = 228.0;
+pub const PILL_LONGSHOT_W: f32 = 268.0;
+pub const PILL_HEIGHT: f32 = 40.0;
+
+// Shared overlay, scrim, and viewfinder colors (single source outside ad-hoc hex literals).
+pub const SCRIM_LIGHTBOX: u32 = 0x121315D9;
+pub const SCRIM_BADGE: u32 = 0x161719C8;
+pub const SCRIM_DIM_NO_BG: u32 = 0x080A1036;
+pub const SCRIM_DIM_ACTIVE: u32 = 0x080A108E;
+pub const SCRIM_VEIL_ACTIVE: u32 = 0x080A1068;
+pub const INLINE_EDIT_BG_DARK: u32 = 0x1617197A;
+pub const INLINE_EDIT_BG_LIGHT: u32 = 0xFFFFFF66;
+pub const LOUPE_OUTER_INK: u32 = 0x111114;
+pub const LOUPE_INNER_INK: u32 = 0xFFFFFF;
+pub const ON_DARK_INK: u32 = 0xFAFAFA;
 
 pub fn mono_font() -> &'static str {
     FONT_MONO
@@ -820,6 +849,149 @@ pub fn float_shadows() -> Vec<BoxShadow> {
 
 pub fn rgba_u8(c: [u8; 4]) -> Rgba {
     rgba(((c[0] as u32) << 24) | ((c[1] as u32) << 16) | ((c[2] as u32) << 8) | (c[3] as u32))
+}
+
+/// Shared paper tint palette consumed by both floating note cards and Hub previews.
+#[derive(Clone, Copy, Debug)]
+pub struct NotePaperPalette {
+    pub swatch_hex: u32,
+    pub card_bg: u32,
+    pub well_bg: u32,
+    pub header_bg: u32,
+    pub stripe_bg: u32,
+    pub table_head_bg: u32,
+    pub gutter_bg: u32,
+    pub accent_strip: Option<u32>,
+    pub border: Hsla,
+    pub soft_col_divider: Hsla,
+}
+
+impl StudioTheme {
+    pub fn note_paper_palette(&self, tint: slate_core::NoteTint) -> NotePaperPalette {
+        use slate_core::NoteTint;
+        match (tint, self.is_dark) {
+            (NoteTint::Paper, false) => NotePaperPalette {
+                swatch_hex: 0xE6E9EF,
+                card_bg: self.bg_surface,
+                well_bg: self.bg_canvas,
+                header_bg: self.bg_sidebar,
+                stripe_bg: self.bg_canvas,
+                table_head_bg: mix_rgb(self.bg_sidebar, self.bg_canvas, 0.30),
+                gutter_bg: mix_rgb(self.bg_canvas, self.bg_sidebar, 0.50),
+                accent_strip: None,
+                border: self.border_strong(),
+                soft_col_divider: self.border_subtle(),
+            },
+            (NoteTint::Paper, true) => NotePaperPalette {
+                swatch_hex: 0x464C56,
+                card_bg: self.bg_surface,
+                well_bg: self.bg_canvas,
+                header_bg: self.bg_sidebar,
+                stripe_bg: mix_rgb(self.bg_surface, self.bg_canvas, 0.45),
+                table_head_bg: mix_rgb(self.bg_sidebar, self.bg_surface, 0.45),
+                gutter_bg: mix_rgb(self.bg_canvas, self.bg_sidebar, 0.55),
+                accent_strip: None,
+                border: self.border_strong(),
+                soft_col_divider: self.border_subtle(),
+            },
+            (NoteTint::Amber, false) => NotePaperPalette {
+                swatch_hex: 0xE6C66C,
+                card_bg: 0xFDFBF4,
+                well_bg: 0xFDFBF4,
+                header_bg: 0xF5EED8,
+                stripe_bg: 0xF9F5E8,
+                table_head_bg: 0xF2E9CC,
+                gutter_bg: 0xF6F0DC,
+                accent_strip: Some(0xC99832),
+                border: with_alpha(0x9C6514, 0.24),
+                soft_col_divider: with_alpha(0x9C6514, 0.11),
+            },
+            (NoteTint::Amber, true) => NotePaperPalette {
+                swatch_hex: 0xB89140,
+                card_bg: 0x221F19,
+                well_bg: 0x221F19,
+                header_bg: 0x28241D,
+                stripe_bg: 0x26221B,
+                table_head_bg: 0x2E2920,
+                gutter_bg: 0x27231C,
+                accent_strip: Some(0xC79B46),
+                border: with_alpha(0xD9A959, 0.20),
+                soft_col_divider: with_alpha(0xD9A959, 0.10),
+            },
+            (NoteTint::Sage, false) => NotePaperPalette {
+                swatch_hex: 0x8BC2A2,
+                card_bg: 0xF8FCF9,
+                well_bg: 0xF8FCF9,
+                header_bg: 0xE6F1EA,
+                stripe_bg: 0xEFF7F2,
+                table_head_bg: 0xDFEDE4,
+                gutter_bg: 0xE9F3EC,
+                accent_strip: Some(0x368964),
+                border: with_alpha(0x247A57, 0.22),
+                soft_col_divider: with_alpha(0x247A57, 0.10),
+            },
+            (NoteTint::Sage, true) => NotePaperPalette {
+                swatch_hex: 0x528E6E,
+                card_bg: 0x1A221E,
+                well_bg: 0x1A221E,
+                header_bg: 0x202924,
+                stripe_bg: 0x1D2621,
+                table_head_bg: 0x24302A,
+                gutter_bg: 0x1F2823,
+                accent_strip: Some(0x5DA480),
+                border: with_alpha(0x6BBF96, 0.18),
+                soft_col_divider: with_alpha(0x6BBF96, 0.10),
+            },
+            (NoteTint::Sky, false) => NotePaperPalette {
+                swatch_hex: 0x8BB2E2,
+                card_bg: 0xF8FBFE,
+                well_bg: 0xF8FBFE,
+                header_bg: 0xE6EEF8,
+                stripe_bg: 0xEFF4FB,
+                table_head_bg: 0xDFEAF6,
+                gutter_bg: 0xEAF1FA,
+                accent_strip: Some(0x3B72BD),
+                border: with_alpha(0x2558B8, 0.20),
+                soft_col_divider: with_alpha(0x2558B8, 0.10),
+            },
+            (NoteTint::Sky, true) => NotePaperPalette {
+                swatch_hex: 0x527CB0,
+                card_bg: 0x1A202A,
+                well_bg: 0x1A202A,
+                header_bg: 0x202733,
+                stripe_bg: 0x1D232E,
+                table_head_bg: 0x242D3B,
+                gutter_bg: 0x1F2632,
+                accent_strip: Some(0x6490CC),
+                border: with_alpha(0x6E9EF5, 0.18),
+                soft_col_divider: with_alpha(0x6E9EF5, 0.10),
+            },
+            (NoteTint::Rose, false) => NotePaperPalette {
+                swatch_hex: 0xE2A0AA,
+                card_bg: 0xFDF9FA,
+                well_bg: 0xFDF9FA,
+                header_bg: 0xF4E7EA,
+                stripe_bg: 0xF9F0F2,
+                table_head_bg: 0xF0E0E4,
+                gutter_bg: 0xF5EAEC,
+                accent_strip: Some(0xBA5B70),
+                border: with_alpha(0xB83D3D, 0.20),
+                soft_col_divider: with_alpha(0xB83D3D, 0.10),
+            },
+            (NoteTint::Rose, true) => NotePaperPalette {
+                swatch_hex: 0xAD606F,
+                card_bg: 0x241B1E,
+                well_bg: 0x241B1E,
+                header_bg: 0x2C2125,
+                stripe_bg: 0x281E22,
+                table_head_bg: 0x32252A,
+                gutter_bg: 0x2A2024,
+                accent_strip: Some(0xBD677A),
+                border: with_alpha(0xE06C6C, 0.18),
+                soft_col_divider: with_alpha(0xE06C6C, 0.10),
+            },
+        }
+    }
 }
 
 /// Border colour for capture selection overlays; channels stay in `1..=254` for contrast.

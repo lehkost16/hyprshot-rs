@@ -397,7 +397,7 @@ impl Config {
     }
 
     pub fn config_path() -> Result<PathBuf> {
-        Ok(Self::config_dir()?.join("config.toml"))
+        Ok(Self::config_dir()?.join(slate_core::paths::CONFIG_FILE))
     }
 
     pub fn load() -> Result<Self> {

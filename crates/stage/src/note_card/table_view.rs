@@ -226,7 +226,7 @@ impl StickyNoteView {
                             cell_text
                         });
                     if monospace {
-                        text_div = text_div.font_family("monospace");
+                        text_div = text_div.font_family(t.mono_font());
                     }
 
                     let cell_container = div()
@@ -696,7 +696,7 @@ impl StickyNoteView {
                         div()
                             .px(t.sp(4.0))
                             .font_family(t.mono_font())
-                            .text_size(t.fs(11.0))
+                            .text_size(t.fs(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(accent_hsla)
                             .child(sel_label),
@@ -714,7 +714,7 @@ impl StickyNoteView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(t.fs(11.0))
+                            .text_size(t.fs(12.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(accent_hsla)
                             .cursor_pointer()

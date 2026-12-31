@@ -12,7 +12,7 @@ impl HubView {
     ) -> impl IntoElement {
         let t = &self.theme;
         let s = t.ui_scale();
-        let rail_w = ((if viewport_w < 840.0 * s { 204.0 } else { 228.0 }) * s).round();
+        let rail_w = hub_rail_width(viewport_w, s);
         let recording = self.status.recording_active;
         let longshot = self.status.longshot_active;
         let voice = self.status.voice_active;
@@ -58,13 +58,13 @@ impl HubView {
                     .child(
                         svg()
                             .path("slate-mark.svg")
-                            .size(t.sp(18.0))
+                            .size(t.sp(20.0))
                             .text_color(rgb(t.text_primary)),
                     )
                     .child(
                         div()
-                            .text_size(t.fs(14.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_size(t.fs(16.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(t.text_primary))
                             .child("Slate"),
                     ),

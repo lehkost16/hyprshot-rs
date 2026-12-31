@@ -148,7 +148,7 @@ impl StickyNoteView {
                     div()
                         .w_full()
                         .text_size(t.fs(13.0))
-                        .font_family("monospace")
+                        .font_family(t.mono_font())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(ink_alpha(
                             if is_key_flashed {
@@ -232,7 +232,7 @@ impl StickyNoteView {
                         div()
                             .w_full()
                             .text_size(px(eff_fs))
-                            .font_family("monospace")
+                            .font_family(t.mono_font())
                             .line_height(line_h)
                             .text_color(if is_val_flashed {
                                 ink_alpha(t.success, opacity)
@@ -269,7 +269,7 @@ impl StickyNoteView {
                         .border_color(col_divider)
                         .text_right()
                         .text_size(t.fs(12.0))
-                        .font_family("monospace")
+                        .font_family(t.mono_font())
                         .line_height(line_h)
                         .text_color(ink_alpha(t.text_muted, opacity))
                         .child(format!("{line_no}")),
@@ -535,7 +535,7 @@ impl StickyNoteView {
                                 div()
                                     .mt(px(2.0))
                                     .size(t.sp(18.0))
-                                    .rounded(px(5.0))
+                                    .rounded(px(theme::R_BADGE))
                                     .bg(if checked {
                                         success_fg.into()
                                     } else {
@@ -566,7 +566,7 @@ impl StickyNoteView {
                                 .min_w_0()
                                 .px(t.sp(10.0))
                                 .py(t.sp(4.0))
-                                .rounded(px(6.0))
+                                .rounded(px(theme::R_CONTROL))
                                 .bg(rgb(t.bg_surface))
                                 .border_1()
                                 .border_color(rgb(t.accent))
@@ -678,7 +678,7 @@ impl StickyNoteView {
                                     .border_color(col_divider)
                                     .text_right()
                                     .text_size(t.fs(12.0))
-                                    .font_family("monospace")
+                                    .font_family(t.mono_font())
                                     .line_height(line_h)
                                     .text_color(ink_alpha(t.text_muted, opacity))
                                     .child(format!("{line_no}")),
@@ -699,7 +699,7 @@ impl StickyNoteView {
                                                 .flex_shrink_0()
                                                 .line_height(line_h)
                                                 .text_size(t.fs(12.0))
-                                                .font_family("monospace")
+                                                .font_family(t.mono_font())
                                                 .text_color(ink_alpha(t.text_muted, opacity))
                                                 .child(badge),
                                         )
@@ -1010,7 +1010,7 @@ impl StickyNoteView {
                             .border_color(col_divider)
                             .text_right()
                             .text_size(t.fs(12.0))
-                            .font_family("monospace")
+                            .font_family(t.mono_font())
                             .line_height(code_lh)
                             .text_color(ink_alpha(t.text_muted, opacity))
                             .child(format!("{line_no}")),
@@ -1023,7 +1023,7 @@ impl StickyNoteView {
                             .pt(top_pad)
                             .pb(bot_pad)
                             .text_size(px(eff_fs))
-                            .font_family("monospace")
+                            .font_family(t.mono_font())
                             .line_height(code_lh)
                             .text_color(ink_alpha(
                                 if is_flashed {
@@ -1092,7 +1092,7 @@ impl StickyNoteView {
                         .when(is_flashed, |d| d.bg(copied_bg))
                         .text_right()
                         .text_size(t.fs(12.0))
-                        .font_family("monospace")
+                        .font_family(t.mono_font())
                         .line_height(code_lh)
                         .text_color(ink_alpha(
                             if is_flashed { t.success } else { t.text_muted },
@@ -1125,7 +1125,7 @@ impl StickyNoteView {
                         .when(is_flashed, |d| d.bg(copied_bg))
                         .whitespace_nowrap()
                         .text_size(px(eff_fs))
-                        .font_family("monospace")
+                        .font_family(t.mono_font())
                         .line_height(code_lh)
                         .text_color(ink_alpha(
                             if is_flashed {
@@ -1206,7 +1206,7 @@ impl StickyNoteView {
                             .child(
                                 div()
                                     .text_size(t.fs(12.0))
-                                    .font_family("monospace")
+                                    .font_family(t.mono_font())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(ink_alpha(t.text_secondary, opacity))
                                     .child(lang_label),

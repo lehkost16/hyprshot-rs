@@ -46,6 +46,10 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "device", "software-scaling", "software-resampling"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# Cross-platform CoreAudio (macOS) / WASAPI (Windows) mic input; Linux keeps parec/libav without libasound2-dev.
+cpal = "0.18"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = "0.2.2"
 objc2 = "0.6"

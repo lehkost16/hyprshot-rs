@@ -294,10 +294,31 @@ fn run_voice_worker(
         },
     );
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let capture_res = capture_cpal_microphone(
+        debug,
+        stop_flag.clone(),
+        |chunk, rms| {
+            let events = session.push(chunk);
+            let changed = acc.apply(events);
+            if let Ok(mut guard) = state.lock() {
+                guard.audio_level = guard.audio_level * 0.45 + (rms * 6.5).clamp(0.0, 1.0) * 0.55;
+                if changed {
+                    let snap = acc.snapshot();
+                    guard.committed = snap.committed;
+                    guard.partial = snap.partial;
+                }
+            }
+        },
+        || {
+            set_phase(&state, VoicePhase::Listening);
+        },
+    );
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let capture_res: Result<()> = {
         let _ = (&debug, &stop_flag);
-        bail!("当前平台暂未接入麦克风采集（Linux PulseAudio/PipeWire 已支持）")
+        bail!("当前平台暂未接入麦克风采集")
     };
 
     if let Err(err) = capture_res {
@@ -336,13 +357,11 @@ fn default_microphone_source() -> String {
         .unwrap_or_else(|| "default".to_string())
 }
 
-#[cfg(target_os = "linux")]
 struct DcBlocker {
     prev_x: f32,
     prev_y: f32,
 }
 
-#[cfg(target_os = "linux")]
 impl DcBlocker {
     fn new() -> Self {
         Self {
@@ -362,6 +381,247 @@ impl DcBlocker {
             *s = y.clamp(-1.0, 1.0);
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn downmix_interleaved<T: Copy>(data: &[T], channels: usize, to_f32: fn(T) -> f32) -> Vec<f32> {
+    let ch = channels.max(1);
+    let frames = data.len() / ch;
+    let mut out = Vec::with_capacity(frames);
+    let inv = 1.0 / ch as f32;
+    for frame in data.chunks_exact(ch) {
+        let mut sum = 0.0f32;
+        for &s in frame {
+            sum += to_f32(s);
+        }
+        out.push(sum * inv);
+    }
+    out
+}
+
+/// Streaming anti-aliased mono resampler (fractional boxcar integration for downsampling).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct MonoResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    step: f64,
+    pos: f64,
+    pending: Vec<f32>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl MonoResampler {
+    fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let src = src_rate.max(1);
+        let dst = dst_rate.max(1);
+        Self {
+            src_rate: src,
+            dst_rate: dst,
+            step: src as f64 / dst as f64,
+            pos: 0.0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn push_mono(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.src_rate == self.dst_rate {
+            out.extend_from_slice(input);
+            return;
+        }
+        self.pending.extend_from_slice(input);
+        if self.step > 1.0 {
+            while self.pos + self.step < self.pending.len() as f64 {
+                let next = self.pos + self.step;
+                let i0 = self.pos.floor() as usize;
+                let f0 = (self.pos - i0 as f64) as f32;
+                let i1 = next.floor() as usize;
+                let f1 = (next - i1 as f64) as f32;
+                let mut acc = -f0 * self.pending[i0];
+                for &s in &self.pending[i0..i1] {
+                    acc += s;
+                }
+                acc += f1 * self.pending[i1];
+                out.push(acc / self.step as f32);
+                self.pos = next;
+            }
+        } else {
+            while self.pos + 1.0 < self.pending.len() as f64 {
+                let i0 = self.pos.floor() as usize;
+                let frac = (self.pos - i0 as f64) as f32;
+                let s0 = self.pending[i0];
+                let s1 = self.pending[i0 + 1];
+                out.push(s0 + (s1 - s0) * frac);
+                self.pos += self.step;
+            }
+        }
+        let drop_n = self.pos.floor() as usize;
+        if drop_n > 0 {
+            let drain_n = drop_n.min(self.pending.len());
+            self.pending.drain(..drain_n);
+            self.pos -= drain_n as f64;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn format_cpal_error(err: &cpal::Error) -> String {
+    match err.kind() {
+        cpal::ErrorKind::PermissionDenied => "没有麦克风权限，请在系统设置中授权 Slate".to_string(),
+        cpal::ErrorKind::DeviceNotAvailable => "麦克风设备已断开或不可用".to_string(),
+        _ => format!("麦克风采集异常: {err}"),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn build_typed_cpal_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    tx: std::sync::mpsc::SyncSender<Vec<f32>>,
+    err_fn: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    use cpal::traits::DeviceTrait as _;
+
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let mono =
+                    downmix_interleaved(data, channels, <f32 as cpal::Sample>::from_sample::<T>);
+                if !mono.is_empty() {
+                    // Non-blocking try_send keeps CoreAudio/WASAPI callbacks glitch-free.
+                    let _ = tx.try_send(mono);
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!(format_cpal_error(&e)))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn capture_cpal_microphone(
+    debug: bool,
+    stop: Arc<AtomicBool>,
+    mut on_chunk: impl FnMut(&[f32], f32),
+    on_ready: impl FnOnce(),
+) -> Result<()> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{ErrorKind, SampleFormat};
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::Duration;
+
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .context("未检测到可用麦克风输入设备")?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| anyhow::anyhow!(format_cpal_error(&e)))?;
+    let src_rate = supported.sample_rate();
+    let channels = usize::from(supported.channels()).max(1);
+    let sample_format = supported.sample_format();
+    let stream_cfg = supported.into();
+
+    let (tx, rx) = sync_channel::<Vec<f32>>(64);
+    let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stream_failed = Arc::new(AtomicBool::new(false));
+
+    let err_slot_cb = err_slot.clone();
+    let failed_cb = stream_failed.clone();
+    let err_fn = move |err: cpal::Error| match err.kind() {
+        ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {
+            if debug {
+                eprintln!("cpal input warning: {err}");
+            }
+        }
+        _ => {
+            if let Ok(mut guard) = err_slot_cb.lock()
+                && guard.is_none()
+            {
+                *guard = Some(format_cpal_error(&err));
+            }
+            failed_cb.store(true, Ordering::Relaxed);
+        }
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            build_typed_cpal_stream::<f32>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::F64 => {
+            build_typed_cpal_stream::<f64>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::I16 => {
+            build_typed_cpal_stream::<i16>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::I32 => {
+            build_typed_cpal_stream::<i32>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::U16 => {
+            build_typed_cpal_stream::<u16>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::I8 => {
+            build_typed_cpal_stream::<i8>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        SampleFormat::U8 => {
+            build_typed_cpal_stream::<u8>(&device, stream_cfg, channels, tx, err_fn)?
+        }
+        other => bail!("不支持的麦克风采样格式: {other}"),
+    };
+
+    stream
+        .play()
+        .map_err(|e| anyhow::anyhow!(format_cpal_error(&e)))?;
+    on_ready();
+
+    const CHUNK_SAMPLES: usize = 2_560;
+    let mut resampler = MonoResampler::new(src_rate, asr::SAMPLE_RATE);
+    let mut resampled_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    let mut dc = DcBlocker::new();
+
+    while !stop.load(Ordering::Relaxed) && !stream_failed.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(mono) => {
+                resampler.push_mono(&mono, &mut resampled_buf);
+                while resampled_buf.len() >= CHUNK_SAMPLES {
+                    let mut chunk: Vec<f32> = resampled_buf.drain(..CHUNK_SAMPLES).collect();
+                    dc.process_in_place(&mut chunk);
+                    let energy: f32 = chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32;
+                    on_chunk(&chunk, energy.sqrt());
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(stream);
+    if !stop.load(Ordering::Relaxed)
+        && let Ok(mut guard) = err_slot.lock()
+        && let Some(msg) = guard.take()
+    {
+        bail!("{msg}");
+    }
+
+    if !resampled_buf.is_empty() {
+        dc.process_in_place(&mut resampled_buf);
+        let energy: f32 =
+            resampled_buf.iter().map(|s| s * s).sum::<f32>() / resampled_buf.len() as f32;
+        on_chunk(&resampled_buf, energy.sqrt());
+    }
+
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -677,4 +937,40 @@ fn capture_linux_microphone_libav(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downmix_and_resampler_preserve_dc_and_length_across_chunked_streams() {
+        let stereo = [0.2f32, 0.6, 0.4, 0.8, 0.5, 0.5];
+        let mono = downmix_interleaved(&stereo, 2, |s| s);
+        assert_eq!(mono.len(), 3);
+        assert!((mono[0] - 0.4).abs() < 1e-6);
+        assert!((mono[1] - 0.6).abs() < 1e-6);
+        assert!((mono[2] - 0.5).abs() < 1e-6);
+
+        let mut r48 = MonoResampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            r48.push_mono(&vec![0.25f32; 480], &mut out);
+        }
+        assert!(out.len().abs_diff(1600) <= 2);
+        assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-5));
+
+        let mut r441 = MonoResampler::new(44_100, 16_000);
+        let mut out441 = Vec::new();
+        for _ in 0..10 {
+            r441.push_mono(&vec![0.5f32; 441], &mut out441);
+        }
+        assert!(out441.len().abs_diff(1600) <= 2);
+        assert!(out441.iter().all(|&s| (s - 0.5).abs() < 1e-5));
+
+        let mut dc = DcBlocker::new();
+        let mut sig = vec![0.8f32; 4_000];
+        dc.process_in_place(&mut sig);
+        assert!(sig.last().copied().unwrap().abs() < 0.05);
+    }
 }

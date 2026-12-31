@@ -2417,9 +2417,7 @@ impl Render for HubView {
                     "l" | "L" => this.dispatch_action(HubAction::Longshot, window, cx),
                     "n" | "N" => this.dispatch_action(HubAction::StickyNote, window, cx),
                     "p" | "P" => this.dispatch_action(HubAction::PinClipboard, window, cx),
-                    "v" | "V" if cfg!(target_os = "linux") => {
-                        this.dispatch_action(HubAction::VoiceNote, window, cx)
-                    }
+                    "v" | "V" => this.dispatch_action(HubAction::VoiceNote, window, cx),
                     "t" | "T" => this.dispatch_action(HubAction::Ocr, window, cx),
                     "c" | "C" => this.dispatch_action(HubAction::ColorPicker, window, cx),
                     "q" | "Q" => this.dispatch_action(HubAction::ScanQr, window, cx),

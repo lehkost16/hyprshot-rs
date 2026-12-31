@@ -32,5 +32,7 @@
   <string>Slate 需要「屏幕录制」权限以冻结画面截图、录制屏幕视频及拼接滚动长截图。</string>
   <key>NSInputMonitoringUsageDescription</key>
   <string>Slate 需要「输入监控」权限以在录屏时显示键位与鼠标操作浮层。</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Slate 需要「麦克风」权限以进行离线语音速记转写。</string>
 </dict>
 </plist>

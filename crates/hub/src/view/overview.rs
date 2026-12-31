@@ -225,36 +225,34 @@ impl HubView {
                                                     );
                                                 }),
                                             ))
-                                            .when(cfg!(target_os = "linux"), |row| {
-                                                row.child(studio_button(
-                                                    "stage-util-voice",
-                                                    t,
-                                                    if voice_active {
-                                                        "停止速记"
-                                                    } else {
-                                                        "语音速记"
-                                                    },
-                                                    Some(if voice_active {
-                                                        "stop.svg"
-                                                    } else {
-                                                        "mic.svg"
-                                                    }),
-                                                    Some("V"),
-                                                    if voice_active {
-                                                        ButtonVariant::Danger
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    ButtonSize::Md,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.dispatch_action(
-                                                            HubAction::VoiceNote,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                ))
-                                            }),
+                                            .child(studio_button(
+                                                "stage-util-voice",
+                                                t,
+                                                if voice_active {
+                                                    "停止速记"
+                                                } else {
+                                                    "语音速记"
+                                                },
+                                                Some(if voice_active {
+                                                    "stop.svg"
+                                                } else {
+                                                    "mic.svg"
+                                                }),
+                                                Some("V"),
+                                                if voice_active {
+                                                    ButtonVariant::Danger
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                                ButtonSize::Md,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.dispatch_action(
+                                                        HubAction::VoiceNote,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
                                     )
                                     .child({
                                         let hover_bg = t.ctl_hover();

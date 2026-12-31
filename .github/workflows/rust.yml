@@ -50,7 +50,7 @@ jobs:
             libcairo2-dev libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev \
             libxcursor-dev fonts-wqy-zenhei \
             libavcodec-dev libavformat-dev libavdevice-dev libswscale-dev libswresample-dev \
-            libavutil-dev libclang-dev libva-dev libpulse-dev
+            libavutil-dev libclang-dev libva-dev libpulse-dev libasound2-dev libpipewire-0.3-dev
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests

@@ -273,28 +273,6 @@ fn run_voice_worker(
     let mut session = asr::create_session(&models, lang);
     let mut acc = TranscriptAccumulator::default();
 
-    #[cfg(target_os = "linux")]
-    let capture_res = capture_linux_microphone(
-        debug,
-        stop_flag.clone(),
-        |chunk, rms| {
-            let events = session.push(chunk);
-            let changed = acc.apply(events);
-            if let Ok(mut guard) = state.lock() {
-                guard.audio_level = guard.audio_level * 0.45 + (rms * 6.5).clamp(0.0, 1.0) * 0.55;
-                if changed {
-                    let snap = acc.snapshot();
-                    guard.committed = snap.committed;
-                    guard.partial = snap.partial;
-                }
-            }
-        },
-        || {
-            set_phase(&state, VoicePhase::Listening);
-        },
-    );
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let capture_res = capture_cpal_microphone(
         debug,
         stop_flag.clone(),
@@ -314,12 +292,6 @@ fn run_voice_worker(
             set_phase(&state, VoicePhase::Listening);
         },
     );
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let capture_res: Result<()> = {
-        let _ = (&debug, &stop_flag);
-        bail!("当前平台暂未接入麦克风采集")
-    };
 
     if let Err(err) = capture_res {
         if !cancel_flag.load(Ordering::Relaxed) {
@@ -341,20 +313,6 @@ fn run_voice_worker(
         guard.final_text = Some(text);
         guard.finished = true;
     }
-}
-
-#[cfg(target_os = "linux")]
-fn default_microphone_source() -> String {
-    std::process::Command::new("pactl")
-        .arg("get-default-source")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && !s.ends_with(".monitor"))
-        .unwrap_or_else(|| "default".to_string())
 }
 
 struct DcBlocker {
@@ -383,7 +341,6 @@ impl DcBlocker {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn downmix_interleaved<T: Copy>(data: &[T], channels: usize, to_f32: fn(T) -> f32) -> Vec<f32> {
     let ch = channels.max(1);
     let frames = data.len() / ch;
@@ -400,7 +357,6 @@ fn downmix_interleaved<T: Copy>(data: &[T], channels: usize, to_f32: fn(T) -> f3
 }
 
 /// Streaming anti-aliased mono resampler (fractional boxcar integration for downsampling).
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 struct MonoResampler {
     src_rate: u32,
     dst_rate: u32,
@@ -409,7 +365,6 @@ struct MonoResampler {
     pending: Vec<f32>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl MonoResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
         let src = src_rate.max(1);
@@ -466,7 +421,6 @@ impl MonoResampler {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn format_cpal_error(err: &cpal::Error) -> String {
     match err.kind() {
         cpal::ErrorKind::PermissionDenied => "没有麦克风权限，请在系统设置中授权 Slate".to_string(),
@@ -475,7 +429,6 @@ fn format_cpal_error(err: &cpal::Error) -> String {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn build_typed_cpal_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -506,7 +459,6 @@ where
         .map_err(|e| anyhow::anyhow!(format_cpal_error(&e)))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn capture_cpal_microphone(
     debug: bool,
     stop: Arc<AtomicBool>,
@@ -528,6 +480,7 @@ fn capture_cpal_microphone(
     let src_rate = supported.sample_rate();
     let channels = usize::from(supported.channels()).max(1);
     let sample_format = supported.sample_format();
+    // Keep BufferSize::Default so PulseAudio avoids fixed-fragsize stalls (RustAudio/cpal#1387).
     let stream_cfg = supported.into();
 
     let (tx, rx) = sync_channel::<Vec<f32>>(64);
@@ -619,321 +572,6 @@ fn capture_cpal_microphone(
         let energy: f32 =
             resampled_buf.iter().map(|s| s * s).sum::<f32>() / resampled_buf.len() as f32;
         on_chunk(&resampled_buf, energy.sqrt());
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn capture_linux_microphone(
-    debug: bool,
-    stop: Arc<AtomicBool>,
-    mut on_chunk: impl FnMut(&[f32], f32),
-    mut on_ready: impl FnMut(),
-) -> Result<()> {
-    let source = default_microphone_source();
-    // Prefer `parec` (native PipeWire-Pulse / PulseAudio client) because ffmpeg's libavdevice
-    // pulse demuxer can produce clipped/garbled samples on PipeWire s32le sources.
-    match capture_linux_microphone_parec(&source, debug, stop.clone(), &mut on_chunk, &mut on_ready)
-    {
-        Ok(()) => return Ok(()),
-        Err(err) if err.downcast_ref::<ParecMissing>().is_some() => {
-            if debug {
-                eprintln!("parec not found, falling back to libav pulse input");
-            }
-        }
-        Err(err) => return Err(err),
-    }
-
-    capture_linux_microphone_libav(&source, debug, stop, on_chunk, on_ready)
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-struct ParecMissing;
-
-#[cfg(target_os = "linux")]
-impl std::fmt::Display for ParecMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("parec unavailable")
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl std::error::Error for ParecMissing {}
-
-#[cfg(target_os = "linux")]
-fn capture_linux_microphone_parec(
-    source: &str,
-    debug: bool,
-    stop: Arc<AtomicBool>,
-    on_chunk: &mut impl FnMut(&[f32], f32),
-    on_ready: &mut impl FnMut(),
-) -> Result<()> {
-    use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
-    use std::process::{Command, Stdio};
-
-    let mut child = match Command::new("parec")
-        .args([
-            "--raw",
-            "--format=float32le",
-            "--rate=16000",
-            // Capture stereo and downmix ourselves; some internal laptop mics spike DC in 1ch mode.
-            "--channels=2",
-            "--latency-msec=40",
-            "-d",
-            source,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(if debug {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        })
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(anyhow::Error::new(ParecMissing));
-        }
-        Err(err) => bail!("无法启动麦克风采集 ({err})"),
-    };
-
-    let mut stdout = child.stdout.take().context("无法读取麦克风音频流")?;
-    let fd = stdout.as_raw_fd();
-    on_ready();
-
-    // Feed 160 ms chunks (2,560 mono samples at 16 kHz).
-    const CHUNK_SAMPLES: usize = 2_560;
-    let mut raw_buf = [0u8; 8192];
-    let mut carry: Vec<u8> = Vec::with_capacity(8);
-    let mut pcm_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 2);
-    let mut dc = DcBlocker::new();
-
-    while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if rc == 0 {
-            continue;
-        }
-        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-            break;
-        }
-        match stdout.read(&mut raw_buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                carry.extend_from_slice(&raw_buf[..n]);
-                let usable = carry.len() - (carry.len() % 8);
-                for frame in carry[..usable].as_chunks::<8>().0 {
-                    let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-                    let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                    pcm_buf.push((l + r) * 0.5);
-                }
-                carry.drain(..usable);
-
-                while pcm_buf.len() >= CHUNK_SAMPLES {
-                    let mut chunk: Vec<f32> = pcm_buf.drain(..CHUNK_SAMPLES).collect();
-                    dc.process_in_place(&mut chunk);
-                    let energy: f32 = chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32;
-                    on_chunk(&chunk, energy.sqrt());
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-
-    if !pcm_buf.is_empty() {
-        dc.process_in_place(&mut pcm_buf);
-        let energy: f32 = pcm_buf.iter().map(|s| s * s).sum::<f32>() / pcm_buf.len() as f32;
-        on_chunk(&pcm_buf, energy.sqrt());
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn capture_linux_microphone_libav(
-    source: &str,
-    debug: bool,
-    stop: Arc<AtomicBool>,
-    mut on_chunk: impl FnMut(&[f32], f32),
-    on_ready: impl FnOnce(),
-) -> Result<()> {
-    use ffmpeg_next::codec;
-    use ffmpeg_next::ffi;
-    use ffmpeg_next::format::{self, Sample};
-    use ffmpeg_next::media::Type as MediaType;
-    use ffmpeg_next::software;
-    use ffmpeg_next::{ChannelLayout, frame};
-    use std::ffi::CString;
-    use std::ptr;
-    use std::sync::OnceLock;
-
-    static FFMPEG_MIC_INIT: OnceLock<Result<(), String>> = OnceLock::new();
-    FFMPEG_MIC_INIT
-        .get_or_init(|| {
-            ffmpeg_next::init().map_err(|e| e.to_string())?;
-            ffmpeg_next::device::register_all();
-            Ok(())
-        })
-        .clone()
-        .map_err(|e| anyhow::anyhow!("音频子系统初始化失败: {e}"))?;
-    ffmpeg_next::log::set_level(if debug {
-        ffmpeg_next::log::Level::Warning
-    } else {
-        ffmpeg_next::log::Level::Error
-    });
-
-    struct InterruptGuard {
-        ictx: format::context::Input,
-        stop_cb_ptr: *const AtomicBool,
-    }
-
-    impl Drop for InterruptGuard {
-        fn drop(&mut self) {
-            if !self.stop_cb_ptr.is_null() {
-                unsafe {
-                    (*self.ictx.as_mut_ptr()).interrupt_callback.callback = None;
-                    (*self.ictx.as_mut_ptr()).interrupt_callback.opaque = ptr::null_mut();
-                    drop(Arc::from_raw(self.stop_cb_ptr));
-                }
-                self.stop_cb_ptr = ptr::null();
-            }
-        }
-    }
-
-    unsafe extern "C" fn mic_interrupt_cb(opaque: *mut libc::c_void) -> libc::c_int {
-        if opaque.is_null() {
-            return 0;
-        }
-        let flag = unsafe { &*(opaque as *const AtomicBool) };
-        i32::from(flag.load(Ordering::Relaxed))
-    }
-
-    let in_fmt = unsafe { ffi::av_find_input_format(c"pulse".as_ptr()) };
-    anyhow::ensure!(!in_fmt.is_null(), "PulseAudio/PipeWire 输入不可用");
-
-    let stop_cb_ptr = Arc::into_raw(stop.clone());
-    let mut fmt_ctx = unsafe { ffi::avformat_alloc_context() };
-    if fmt_ctx.is_null() {
-        unsafe { drop(Arc::from_raw(stop_cb_ptr)) };
-        bail!("无法创建音频采集上下文");
-    }
-    unsafe {
-        (*fmt_ctx).interrupt_callback = ffi::AVIOInterruptCB {
-            callback: Some(mic_interrupt_cb),
-            opaque: stop_cb_ptr.cast_mut().cast(),
-        };
-    }
-
-    let source_cstr = CString::new(source)?;
-    let rc = unsafe {
-        ffi::avformat_open_input(&mut fmt_ctx, source_cstr.as_ptr(), in_fmt, ptr::null_mut())
-    };
-    if rc < 0 {
-        unsafe { drop(Arc::from_raw(stop_cb_ptr)) };
-        bail!("无法打开麦克风 ({source})");
-    }
-
-    let mut guard = InterruptGuard {
-        ictx: unsafe { format::context::Input::wrap(fmt_ctx) },
-        stop_cb_ptr,
-    };
-
-    let (stream_index, mut decoder) = {
-        let stream = guard
-            .ictx
-            .streams()
-            .best(MediaType::Audio)
-            .context("未找到可用麦克风音频流")?;
-        let idx = stream.index();
-        let dec = codec::context::Context::from_parameters(stream.parameters())?
-            .decoder()
-            .audio()?;
-        (idx, dec)
-    };
-
-    let src_layout = if decoder.channel_layout().bits() == 0 {
-        ChannelLayout::default(decoder.channels() as i32)
-    } else {
-        decoder.channel_layout()
-    };
-    let mut resampler = software::resampling::Context::get(
-        decoder.format(),
-        src_layout,
-        decoder.rate(),
-        Sample::F32(format::sample::Type::Planar),
-        ChannelLayout::MONO,
-        asr::SAMPLE_RATE,
-    )
-    .context("无法初始化 16kHz 音频重采样器")?;
-
-    on_ready();
-
-    const CHUNK_SAMPLES: usize = 2_560;
-    let mut pcm_buf: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 2);
-    let mut decoded = frame::Audio::empty();
-    let mut dc = DcBlocker::new();
-
-    for (stream, packet) in guard.ictx.packets() {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if stream.index() != stream_index {
-            continue;
-        }
-        if decoder.send_packet(&packet).is_err() {
-            continue;
-        }
-        while decoder.receive_frame(&mut decoded).is_ok() {
-            if decoded.channel_layout().bits() == 0 {
-                decoded.set_channel_layout(src_layout);
-            }
-            let mut resampled = frame::Audio::empty();
-            if resampler.run(&decoded, &mut resampled).is_err() {
-                continue;
-            }
-            let n = resampled.samples();
-            if n == 0 {
-                continue;
-            }
-            pcm_buf.extend_from_slice(&resampled.plane::<f32>(0)[..n]);
-            while pcm_buf.len() >= CHUNK_SAMPLES {
-                let mut chunk: Vec<f32> = pcm_buf.drain(..CHUNK_SAMPLES).collect();
-                dc.process_in_place(&mut chunk);
-                let energy: f32 = chunk.iter().map(|s| s * s).sum::<f32>() / chunk.len() as f32;
-                on_chunk(&chunk, energy.sqrt());
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-        }
-    }
-
-    if !pcm_buf.is_empty() {
-        dc.process_in_place(&mut pcm_buf);
-        let energy: f32 = pcm_buf.iter().map(|s| s * s).sum::<f32>() / pcm_buf.len() as f32;
-        on_chunk(&pcm_buf, energy.sqrt());
     }
 
     Ok(())
